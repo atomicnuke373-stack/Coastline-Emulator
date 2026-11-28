@@ -1,4 +1,4 @@
-COASTLINE EMULATOR — SUNSET LAUNCHER 0.1 LOCAL PREVIEW
+COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.1 PREVIEW
 
 Extract the whole ZIP to a folder, then open Coastline.exe.
 Press Play story and choose game_scarlett_master.exe from your own local game
@@ -11,6 +11,23 @@ are available; otherwise it uses the game's own upscaling. Download from NVIDIA
 fetches optional DLSS support through the included engine, or Use existing files
 lets you select sl.interposer.dll from an existing NVIDIA Streamline folder.
 No NVIDIA binaries are included in this ZIP.
+
+EMULATOR SETUP
+The home screen's Emulator setup button offers official dependency downloads.
+Select the Microsoft Visual C++ x64 runtime if needed. Download DLSS is optional;
+NVIDIA driver downloads opens the official driver page for your graphics card.
+Windows 11 includes .NET Framework and DirectX. Rust is not needed to play this ZIP.
+
+To compile source, expand Build from source and select Rustup and Microsoft C++
+Build Tools. Press Download selected, then Open downloads. The official installers
+and COASTLINE-SETUP.txt are under %LOCALAPPDATA%\Coastline\downloads\dependencies.
+The instructions explain Desktop development with C++, Windows SDK and the exact
+Rust 1.98.1 toolchain. The installers download more components when you run them;
+they are not full offline installations. Coastline does not run them automatically.
+
+Microsoft installers are checked for a valid Microsoft signature. Rustup is checked
+against Rust's published SHA-256. Cancel removes unfinished installer downloads.
+No game files or game executables are offered or downloaded.
 
 The launcher closes after starting the emulator to release its own memory. Open
 Coastline again for another session. It prevents a second start while this copy

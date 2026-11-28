@@ -20,8 +20,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Coastline Emulator")]
 [assembly: AssemblyProduct("Coastline Emulator")]
 [assembly: AssemblyDescription("Coastline native Windows emulator launcher")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
+[assembly: AssemblyFileVersion("0.1.1.0")]
 
 namespace Coastline
 {
@@ -196,6 +196,7 @@ namespace Coastline
         private readonly string root;
         private readonly string engine;
         private bool busy;
+        private CancellationTokenSource setupCancellation;
         public Launcher(string root)
         {
             this.root = Path.GetFullPath(root);
@@ -218,6 +219,17 @@ namespace Coastline
             }
             Control<Button>("Play").Click += async delegate { await Play(); };
             Control<Button>("Settings").Click += delegate { ShowSettings(); };
+            Control<Button>("Setup").Click += delegate { ShowSetup(); };
+            Control<Button>("SetupBack").Click += delegate { if (!busy) HideSetup(); };
+            Control<Button>("SetupRefresh").Click += delegate { RefreshSetup(); };
+            Control<Button>("SetupDownload").Click += async delegate { await DownloadDependencies(); };
+            Control<Button>("SetupCancel").Click += delegate { if (setupCancellation != null) { setupCancellation.Cancel(); Text("SetupStatus", "Cancelling download…"); } };
+            Control<Button>("SetupOpenDownloads").Click += delegate { OpenDependencyDownloads(); };
+            Control<Button>("SetupDlss").Click += async delegate { await DownloadDlss(true); };
+            Control<Button>("DriverPage").Click += delegate {
+                try { Process.Start(new ProcessStartInfo("https://www.nvidia.com/en-us/drivers/") { UseShellExecute = true }); }
+                catch (Exception ex) { Text("SetupStatus", "Could not open the NVIDIA website. " + ex.Message); }
+            };
             Control<Button>("Back").Click += delegate { if (!busy) HideSettings(); };
             Control<Button>("Save").Click += delegate { SaveSettings(); };
             Control<Button>("BrowseGame").Click += delegate { BrowseGame(); };
@@ -226,10 +238,10 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — local preview 0.1\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: b33896bcb23c\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — preview 0.1.1\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: b33896bcb23c\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
-                if (busy) { e.Cancel = true; Text("SettingsStatus", "Please wait for the current operation to finish."); }
+                if (busy) { e.Cancel = true; Text("SettingsStatus", "Please wait for the current operation to finish."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }
             };
             RefreshHome();
             if (error != null) Text("HomeStatus", error);
@@ -239,6 +251,70 @@ namespace Coastline
         {
             Text("HomeStatus", File.Exists(preferences.Game) ? "Your game is selected. Ready when you are." : "Choose your local game when you press Play.");
             Text("ResolutionStatus", preferences.Resolution + " · " + (preferences.AutomaticDlss && Engine.FindDlss(preferences, root).Length != 0 ? "DLSS Quality" : "Game upscaling"));
+        }
+        private void ShowSetup()
+        {
+            if (busy) return;
+            RefreshSetup();
+            Control<CheckBox>("SetupRuntime").IsChecked = Dependencies.RuntimeStatus().StartsWith("Not detected");
+            Text("SetupStatus", "Choose the downloads you need.");
+            Control<Grid>("MainSurface").Visibility = Visibility.Hidden;
+            Control<Border>("SetupPanel").Visibility = Visibility.Visible;
+            Control<CheckBox>("SetupRuntime").Focus();
+        }
+        private void HideSetup()
+        {
+            Control<Border>("SetupPanel").Visibility = Visibility.Collapsed;
+            Control<Grid>("MainSurface").Visibility = Visibility.Visible;
+            RefreshHome(); Control<Button>("Setup").Focus();
+        }
+        private void RefreshSetup()
+        {
+            Text("PlatformStatus", (Environment.OSVersion.Version.Build >= 22000 ? "Windows 11 detected. " : "This preview targets Windows 11 x64. ") + ".NET Framework is available. DirectX comes with Windows; keep your GPU driver current.");
+            Text("RuntimeStatus", Dependencies.RuntimeStatus());
+            Text("RustStatus", Dependencies.RustStatus());
+            Text("SetupDlssStatus", Engine.FindDlss(preferences, root).Length == 0 ? "Not installed. Game upscaling works without it." : "DLSS files found. You can download a fresh copy if needed.");
+            Control<Button>("SetupDlss").IsEnabled = !busy && File.Exists(engine);
+            if (!File.Exists(engine)) Text("SetupDlssStatus", "Extract or build the emulator first to use its DLSS downloader.");
+        }
+        private void SetupBusy(bool active, bool cancellable)
+        {
+            busy = active;
+            foreach (string name in new [] { "SetupBack", "SetupRefresh", "SetupDownload", "SetupDlss", "SetupOpenDownloads", "DriverPage" }) Control<Button>(name).IsEnabled = !active;
+            foreach (string name in new [] { "SetupRuntime", "SetupRust", "SetupBuildTools" }) Control<CheckBox>(name).IsEnabled = !active;
+            Control<Button>("SetupCancel").Visibility = active && cancellable ? Visibility.Visible : Visibility.Collapsed;
+        }
+        private void OpenDependencyDownloads()
+        {
+            try { Dependencies.WriteInstructions(root); Process.Start(new ProcessStartInfo(Dependencies.DownloadDirectory(root)) { UseShellExecute = true }); }
+            catch (Exception ex) { Text("SetupStatus", ex.Message); }
+        }
+        private async Task DownloadDependencies()
+        {
+            if (busy) return;
+            var selected = new List<DependencyPackage>();
+            if (Control<CheckBox>("SetupRuntime").IsChecked == true) selected.Add(Dependencies.Runtime);
+            if (Control<CheckBox>("SetupRust").IsChecked == true) selected.Add(Dependencies.Rust);
+            if (Control<CheckBox>("SetupBuildTools").IsChecked == true) selected.Add(Dependencies.BuildTools);
+            if (selected.Count == 0) { Text("SetupStatus", "Tick an installer above, or use Download DLSS for optional upscaling."); return; }
+            SetupBusy(true, true); setupCancellation = new CancellationTokenSource(); int completed = 0;
+            try
+            {
+                Dependencies.WriteInstructions(root);
+                using (var downloader = new DependencyDownloader())
+                {
+                    var progress = new Progress<string>(message => Text("SetupStatus", message));
+                    foreach (var package in selected)
+                    {
+                        Text("SetupStatus", "Downloading " + package.Name + "…");
+                        await downloader.DownloadAsync(package, root, progress, setupCancellation.Token); completed++;
+                    }
+                }
+                Text("SetupStatus", completed + " installer(s) downloaded and verified. Open downloads to install them and read the setup instructions.");
+            }
+            catch (OperationCanceledException) { Text("SetupStatus", "Cancelled. " + completed + " completed download(s) kept; incomplete files removed."); }
+            catch (Exception ex) { Text("SetupStatus", "Download stopped. " + completed + " completed download(s) kept. " + ex.Message); }
+            finally { setupCancellation.Dispose(); setupCancellation = null; SetupBusy(false, false); RefreshSetup(); }
         }
         private void ShowSettings()
         {
@@ -307,7 +383,7 @@ namespace Coastline
                     preferences.Game = chosen; preferences.Save(root);
                 }
                 var info = Engine.BuildStart(engine, preferences, root, true);
-                busy = true; Control<Button>("Play").IsEnabled = false; Control<Button>("Settings").IsEnabled = false;
+                busy = true; Control<Button>("Play").IsEnabled = false; Control<Button>("Settings").IsEnabled = false; Control<Button>("Setup").IsEnabled = false;
                 Text("PlayLabel", "Starting…"); Text("HomeStatus", "Starting your game. Coastline will close to free memory.");
                 using (var process = Process.Start(info))
                 {
@@ -320,18 +396,20 @@ namespace Coastline
             }
             catch (Exception ex)
             {
-                busy = false; Control<Button>("Play").IsEnabled = true; Control<Button>("Settings").IsEnabled = true;
+                busy = false; Control<Button>("Play").IsEnabled = true; Control<Button>("Settings").IsEnabled = true; Control<Button>("Setup").IsEnabled = true;
                 Text("PlayLabel", "Play story"); Text("HomeStatus", ex.Message);
             }
         }
-        private async Task DownloadDlss()
+        private async Task DownloadDlss(bool fromSetup = false)
         {
             if (busy) return;
-            if (Engine.IsRunning(engine)) { Text("SettingsStatus", "Close the game before changing its NVIDIA files."); return; }
-            if (!File.Exists(engine)) { Text("SettingsStatus", "Extract the whole Coastline ZIP first; the emulator is missing."); return; }
+            string status = fromSetup ? "SetupStatus" : "SettingsStatus";
+            if (Engine.IsRunning(engine)) { Text(status, "Close the game before changing its NVIDIA files."); return; }
+            if (!File.Exists(engine)) { Text(status, "Extract the whole Coastline ZIP first; the emulator is missing."); return; }
             busy = true;
+            if (fromSetup) SetupBusy(true, false);
             foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = false;
-            Text("SettingsStatus", "Downloading NVIDIA's DLSS files…");
+            Text(status, "Downloading NVIDIA's DLSS files…");
             try
             {
                 Directory.CreateDirectory(root); Directory.CreateDirectory(Path.Combine(root, "logs"));
@@ -346,13 +424,14 @@ namespace Coastline
                         process.Start(); process.BeginOutputReadLine(); process.BeginErrorReadLine(); process.WaitForExit(); return process.ExitCode;
                     }
                 });
-                if (exit != 0 || Engine.FindDlss(draft, root).Length == 0) throw new IOException("Download did not complete. Open logs for details, or use existing DLSS files.");
-                RefreshDlss(); Text("SettingsStatus", "DLSS support is ready.");
+                if (exit != 0 || Engine.FindDlss(fromSetup ? preferences : draft, root).Length == 0) throw new IOException("Download did not complete. Open logs in Settings for details, or use existing DLSS files.");
+                if (!fromSetup) RefreshDlss(); Text(status, "DLSS support is ready.");
             }
-            catch (Exception ex) { Text("SettingsStatus", ex.Message); }
+            catch (Exception ex) { Text(status, ex.Message); }
             finally
             {
                 busy = false;
+                if (fromSetup) { SetupBusy(false, false); RefreshSetup(); }
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = true;
             }
         }

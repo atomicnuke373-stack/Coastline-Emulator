@@ -17,6 +17,8 @@ settings.xml*
 /runtime/
 /captures/
 /screenshots/
+/downloads/
+*.partial
 *.rpf
 *.pak
 *.xvc

@@ -37,7 +37,7 @@
           <TextBlock Text="C" FontFamily="Arial Black" FontWeight="Black" FontSize="40" Foreground="{StaticResource Accent}" Margin="0,-5,15,0"/>
           <StackPanel><TextBlock Text="COASTLINE" FontSize="23" FontWeight="Bold"/><TextBlock Text="EMULATOR / NVIDIA" FontSize="11" Foreground="{StaticResource Muted}" Margin="1,3,0,0"/></StackPanel>
         </StackPanel>
-        <TextBlock Text="LOCAL PREVIEW 0.1" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
+        <TextBlock Text="PREVIEW 0.1.1" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
       </Grid>
       <Grid x:Name="Home" Grid.Row="1">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -60,7 +60,10 @@
               <TextBlock Grid.Column="2" Text="&#xE8A7;" FontFamily="Segoe MDL2 Assets" FontSize="19" VerticalAlignment="Center"/>
             </Grid>
           </Button>
-          <Button x:Name="Settings" Height="61" AutomationProperties.Name="Settings"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="19" Margin="0,0,14,0" VerticalAlignment="Center"/><TextBlock Text="Settings" FontSize="17" FontWeight="SemiBold"/></StackPanel></Button>
+          <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="146"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Button x:Name="Settings" Height="61" Padding="14,13" AutomationProperties.Name="Settings"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="18" Margin="0,0,10,0" VerticalAlignment="Center"/><TextBlock Text="Settings" FontSize="16" FontWeight="SemiBold"/></StackPanel></Button>
+            <Button x:Name="Setup" Grid.Column="2" Height="61" Padding="14,13" AutomationProperties.Name="Emulator setup"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="18" Margin="0,0,10,0" VerticalAlignment="Center"/><TextBlock Text="Emulator setup" FontSize="16" FontWeight="SemiBold"/></StackPanel></Button>
+          </Grid>
           <TextBlock x:Name="HomeStatus" Text="Choose your local game when you press Play." FontSize="12" Foreground="#E3D1D6" TextWrapping="Wrap" MinHeight="36" Margin="0,13,0,0" AutomationProperties.LiveSetting="Polite"/>
         </StackPanel>
       </Grid>
@@ -94,6 +97,44 @@
           <Button x:Name="Back" Content="Back" Grid.Column="1" Margin="0,0,12,0"/>
           <Button x:Name="Save" Content="Save settings" Grid.Column="2" Background="{StaticResource Accent}" Foreground="#251A28" BorderBrush="{StaticResource Accent}"/>
         </Grid>
+      </Grid>
+    </Border>
+    <Border x:Name="SetupPanel" Visibility="Collapsed" Background="#18151F" Padding="40,30">
+      <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel><TextBlock Text="Emulator setup" FontSize="30" FontWeight="SemiBold"/><TextBlock Text="Get the supporting software you need, directly from its creators." Foreground="{StaticResource Muted}" Margin="0,6,0,22" TextWrapping="Wrap"/></StackPanel>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><StackPanel>
+          <Border Background="#26202F" CornerRadius="12" Padding="20" Margin="0,0,0,18"><StackPanel>
+            <TextBlock Text="To play" FontSize="19" FontWeight="SemiBold"/>
+            <TextBlock x:Name="PlatformStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,6,0,15"/>
+            <CheckBox x:Name="SetupRuntime" Content="Microsoft Visual C++ runtime · x64" Foreground="#FFF4E9" FontSize="15"/>
+            <TextBlock x:Name="RuntimeStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12" Margin="20,6,0,16"/>
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <StackPanel Margin="0,0,16,0"><TextBlock Text="NVIDIA DLSS · optional" FontWeight="SemiBold"/><TextBlock x:Name="SetupDlssStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,5,0,0"/></StackPanel>
+              <Button x:Name="SetupDlss" Grid.Column="1" Content="Download DLSS" Padding="14,9"/>
+            </Grid>
+            <Button x:Name="DriverPage" Content="NVIDIA driver downloads ↗" HorizontalAlignment="Left" Padding="12,7" Margin="0,15,0,0" MinHeight="38" FontSize="12"/>
+          </StackPanel></Border>
+          <Expander x:Name="BuildOptions" Header="Build from source · optional" Foreground="#FFF4E9" FontSize="17" Margin="0,0,0,18">
+            <StackPanel Margin="20,15,0,0">
+              <TextBlock Text="Rust and C++ build tools are only needed to compile the source. You can play the packaged emulator without them." TextWrapping="Wrap" FontSize="13" Foreground="{StaticResource Muted}" Margin="0,0,0,16"/>
+              <CheckBox x:Name="SetupRust" Content="Rustup · Rust compiler and Cargo" Foreground="#FFF4E9" FontSize="15"/>
+              <TextBlock x:Name="RustStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12" Margin="20,6,0,15"/>
+              <CheckBox x:Name="SetupBuildTools" Content="Microsoft C++ Build Tools + Windows SDK" Foreground="#FFF4E9" FontSize="15"/>
+              <TextBlock Text="In Microsoft's installer, select Desktop development with C++. The full install downloads several GB. Setup instructions are saved with your downloads." TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12" Margin="20,6,0,0"/>
+            </StackPanel>
+          </Expander>
+          <TextBlock Text="Choose items, then download their installers. Open downloads to install them yourself. No game files or game executables are downloaded." Foreground="#E3D1D6" TextWrapping="Wrap" FontSize="12" Margin="0,0,0,12"/>
+        </StackPanel></ScrollViewer>
+        <StackPanel Grid.Row="2" Margin="0,12,0,0">
+          <TextBlock x:Name="SetupStatus" Text="Choose the downloads you need." Foreground="{StaticResource Accent}" TextWrapping="Wrap" MinHeight="38" Margin="0,0,0,10" AutomationProperties.LiveSetting="Polite"/>
+          <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Button x:Name="SetupBack" Content="Back" Padding="16,10" Margin="0,0,10,0"/>
+            <Button x:Name="SetupRefresh" Grid.Column="1" Content="Check again" Padding="16,10"/>
+            <Button x:Name="SetupCancel" Grid.Column="2" Content="Cancel download" HorizontalAlignment="Center" Visibility="Collapsed" Padding="12,10"/>
+            <Button x:Name="SetupOpenDownloads" Grid.Column="3" Content="Open downloads" Padding="16,10" Margin="0,0,10,0"/>
+            <Button x:Name="SetupDownload" Grid.Column="4" Content="Download selected" Padding="16,10" Background="{StaticResource Accent}" BorderBrush="{StaticResource Accent}" Foreground="#251A28"/>
+          </Grid>
+        </StackPanel>
       </Grid>
     </Border>
   </Grid>
