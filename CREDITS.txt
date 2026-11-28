@@ -1,0 +1,15 @@
+Coastline launcher source: GPL-3.0-or-later (see LICENSE).
+Original sunset artwork: generated specifically for this launcher with built-in
+image generation; prompt provenance is included with the launcher source.
+
+Emulator engine: local VIctory-NVIDIA / Neptune integration.
+VIctory-NVIDIA upstream: https://github.com/trustno1-coder/VIctory-NVIDIA
+Neptune source reviewed: https://github.com/zm0kiemedia/Neptune_VI
+Original authors' attribution, dependency licences and asset-policy exception
+are retained in the complete corresponding engine source archive.
+Engine source revision: b33896bcb23c8b791143877003b16c3004dd2346
+Engine SHA256: EA8E3FDC065D85F1AECC57A19509773A38659B1E24D429D4105888281D140C64
+
+Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
+binaries are not part of this package. Coastline is an emulator launcher and is
+not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.

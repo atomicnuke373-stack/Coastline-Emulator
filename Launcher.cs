@@ -1,0 +1,398 @@
+// Coastline launcher — GPL-3.0-or-later. No game assets or game code.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Markup;
+using System.Windows.Media.Imaging;
+using System.Xml;
+using System.Xml.Linq;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Coastline Emulator")]
+[assembly: AssemblyProduct("Coastline Emulator")]
+[assembly: AssemblyDescription("Coastline native Windows emulator launcher")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
+
+namespace Coastline
+{
+    public sealed class Preferences
+    {
+        public string Game = "";
+        public string Streamline = "";
+        public string Resolution = "1080p";
+        public bool AutomaticDlss = true;
+        public bool LowMemory = true;
+        public Preferences Copy() { return (Preferences)MemberwiseClone(); }
+        public static Preferences Load(string root)
+        {
+            string path = Path.Combine(root, "settings.xml");
+            if (!File.Exists(path)) return new Preferences();
+            using (var reader = XmlReader.Create(path, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }))
+            {
+                var x = XDocument.Load(reader).Root;
+                if (x == null || x.Name != "Coastline") throw new InvalidDataException("Unrecognised settings file.");
+                var p = new Preferences();
+                p.Game = (string)x.Element("Game") ?? "";
+                p.Streamline = (string)x.Element("Streamline") ?? "";
+                p.Resolution = (string)x.Element("Resolution") == "1440p" ? "1440p" : "1080p";
+                p.AutomaticDlss = (string)x.Element("AutomaticDlss") != "false";
+                p.LowMemory = (string)x.Element("LowMemory") != "false";
+                return p;
+            }
+        }
+        public void Save(string root)
+        {
+            Directory.CreateDirectory(root);
+            string path = Path.Combine(root, "settings.xml");
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var doc = new XDocument(new XElement("Coastline", new XAttribute("version", "1"),
+                new XElement("Game", Game), new XElement("Streamline", Streamline), new XElement("Resolution", Resolution),
+                new XElement("AutomaticDlss", AutomaticDlss ? "true" : "false"), new XElement("LowMemory", LowMemory ? "true" : "false")));
+            try
+            {
+                doc.Save(temp);
+                if (File.Exists(path)) File.Replace(temp, path, path + ".bak");
+                else File.Move(temp, path);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+    }
+
+    public static class Engine
+    {
+        public const string ExpectedGame = "game_scarlett_master.exe";
+        public static string Quote(string argument)
+        {
+            // Windows CommandLineToArgvW/CRT quoting, without a command shell.
+            var result = new StringBuilder("\"");
+            int slashes = 0;
+            foreach (char c in argument)
+            {
+                if (c == '\\') { slashes++; continue; }
+                if (c == '"') result.Append('\\', slashes * 2 + 1).Append('"');
+                else result.Append('\\', slashes).Append(c);
+                slashes = 0;
+            }
+            return result.Append('\\', slashes * 2).Append('"').ToString();
+        }
+        public static void ValidateGame(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) throw new InvalidDataException("Choose your local game executable in Settings.");
+            if (!String.Equals(Path.GetFileName(path), ExpectedGame, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Select " + ExpectedGame + " from your game folder.");
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var reader = new BinaryReader(file))
+            {
+                if (file.Length < 64 || reader.ReadUInt16() != 0x5A4D) throw new InvalidDataException("That file is not a Windows executable.");
+                file.Position = 60;
+                uint offset = reader.ReadUInt32();
+                if (offset > file.Length - 6) throw new InvalidDataException("The executable header is incomplete.");
+                file.Position = offset;
+                if (reader.ReadUInt32() != 0x00004550 || reader.ReadUInt16() != 0x8664)
+                    throw new InvalidDataException("The selected game must be an x64 executable.");
+            }
+        }
+        public static bool HasDlss(string path)
+        {
+            return !String.IsNullOrWhiteSpace(path) && File.Exists(Path.Combine(path, "sl.interposer.dll"))
+                && File.Exists(Path.Combine(path, "sl.dlss.dll")) && File.Exists(Path.Combine(path, "nvngx_dlss.dll"));
+        }
+        public static bool IsRunning(string executable)
+        {
+            string expected = Path.GetFullPath(executable);
+            foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(expected)))
+            {
+                using (process)
+                {
+                    try { if (!process.HasExited && String.Equals(process.MainModule.FileName, expected, StringComparison.OrdinalIgnoreCase)) return true; }
+                    catch (System.ComponentModel.Win32Exception) { }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            return false;
+        }
+        public static string FindDlss(Preferences p, string root)
+        {
+            string[] candidates = { p.Streamline, Path.Combine(root, "nvidia-sdk", "Streamline", "bin", "x64"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "nvidia-sdk", "Streamline", "bin", "x64") };
+            return candidates.FirstOrDefault(HasDlss) ?? "";
+        }
+        public static ProcessStartInfo CleanStart(string executable, string root)
+        {
+            var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = root };
+            foreach (string key in info.EnvironmentVariables.Keys.Cast<string>().ToArray())
+                if (key.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) info.EnvironmentVariables.Remove(key);
+            info.EnvironmentVariables["VICTORY_HOME"] = root;
+            return info;
+        }
+        public static ProcessStartInfo BuildStart(string executable, Preferences p, string root, bool createDirectories)
+        {
+            ValidateGame(p.Game);
+            if (!File.Exists(executable)) throw new FileNotFoundException("The emulator is missing. Extract the whole Coastline ZIP before opening it.", executable);
+            root = Path.GetFullPath(root);
+            string profile = Path.Combine(root, "profiles", p.Resolution == "1440p" ? "1440p" : "1080p");
+            string data = Path.Combine(root, "data");
+            string cache = Path.Combine(profile, "cache");
+            string logs = Path.Combine(root, "logs");
+            if (createDirectories) foreach (string dir in new [] { root, data, cache, logs }) Directory.CreateDirectory(dir);
+            var info = CleanStart(executable, root);
+            info.Arguments = "run " + Quote(Path.GetFullPath(p.Game)) + " --console " + (p.Resolution == "1440p" ? "series-x" : "series-s") + " --execute";
+            var env = info.EnvironmentVariables;
+            using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Coastline.preset"))
+            using (var reader = new StreamReader(stream))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (line.StartsWith("#") || line.Trim().Length == 0) continue;
+                    int split = line.IndexOf('=');
+                    if (split < 1 || !line.StartsWith("VICTORY_")) throw new InvalidDataException("Invalid embedded preset.");
+                    env[line.Substring(0, split)] = line.Substring(split + 1);
+                }
+            }
+            env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(Path.GetFullPath(p.Game));
+            env["VICTORY_DATA_DIR"] = data;
+            env["VICTORY_CACHE_DIR"] = cache;
+            env["VICTORY_MENU_FILE"] = Path.Combine(profile, "settings.txt");
+            env["VICTORY_LOG"] = "warn";
+            env["VICTORY_LOG_FILE"] = Path.Combine(logs, "engine-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
+            env["VICTORY_MENU_CONSOLE"] = p.Resolution == "1440p" ? "series-x" : "series-s";
+            env["VICTORY_MENU_RES"] = "1440";
+            env["VICTORY_MENU_FRAMEGEN"] = "0";
+            env["VICTORY_MENU_FPS"] = "1000";
+            env["VICTORY_MENU_FG_TYPE"] = "auto";
+            if (p.Resolution == "1440p") env["VICTORY_NATIVE_1440P"] = "1";
+            if (p.LowMemory)
+            {
+                env["VICTORY_WINDOW_KB"] = "256"; env["VICTORY_WINDOW_TAILS"] = "1";
+                env["VICTORY_TEXTURE_KEEP"] = "0"; env["VICTORY_WINDOWS_BAR_MB"] = "4096";
+            }
+            string dlss = p.AutomaticDlss ? FindDlss(p, root) : "";
+            env["VICTORY_MENU_DLSS"] = dlss.Length == 0 ? "off" : "quality";
+            if (dlss.Length != 0)
+            {
+                env["VICTORY_DLSS"] = "1"; env["VICTORY_DLSS_MODE"] = "quality";
+                env["VICTORY_STREAMLINE_DIR"] = dlss; env["VICTORY_STREAMLINE_PRESENT"] = "1";
+            }
+            return info;
+        }
+    }
+
+    public sealed class Launcher
+    {
+        private Window window;
+        private Preferences preferences;
+        private Preferences draft;
+        private readonly string root;
+        private readonly string engine;
+        private bool busy;
+        public Launcher(string root)
+        {
+            this.root = Path.GetFullPath(root);
+            engine = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "victory.exe");
+        }
+        private T Control<T>(string name) where T : FrameworkElement { return (T)window.FindName(name); }
+        private void Text(string name, string text) { Control<TextBlock>(name).Text = text; }
+        public Window Create()
+        {
+            string error = null;
+            try { preferences = Preferences.Load(root); }
+            catch (Exception ex) { preferences = new Preferences(); error = "Settings could not be read; the existing file has been kept. " + ex.Message; }
+            var assembly = Assembly.GetExecutingAssembly();
+            using (var source = assembly.GetManifestResourceStream("Coastline.window")) window = (Window)XamlReader.Load(source);
+            using (var artwork = assembly.GetManifestResourceStream("Coastline.sunset"))
+            {
+                var bitmap = new BitmapImage(); bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.DecodePixelWidth = 1672; bitmap.StreamSource = artwork; bitmap.EndInit(); bitmap.Freeze();
+                Control<Image>("Backdrop").Source = bitmap;
+            }
+            Control<Button>("Play").Click += async delegate { await Play(); };
+            Control<Button>("Settings").Click += delegate { ShowSettings(); };
+            Control<Button>("Back").Click += delegate { if (!busy) HideSettings(); };
+            Control<Button>("Save").Click += delegate { SaveSettings(); };
+            Control<Button>("BrowseGame").Click += delegate { BrowseGame(); };
+            Control<Button>("BrowseDlss").Click += delegate { BrowseDlss(); };
+            Control<Button>("DownloadDlss").Click += async delegate { await DownloadDlss(); };
+            Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
+            Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
+            Control<Button>("About").Click += delegate {
+                MessageBox.Show(window, "Coastline Emulator — local preview 0.1\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: b33896bcb23c\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+            };
+            window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
+                if (busy) { e.Cancel = true; Text("SettingsStatus", "Please wait for the current operation to finish."); }
+            };
+            RefreshHome();
+            if (error != null) Text("HomeStatus", error);
+            return window;
+        }
+        private void RefreshHome()
+        {
+            Text("HomeStatus", File.Exists(preferences.Game) ? "Your game is selected. Ready when you are." : "Choose your local game when you press Play.");
+            Text("ResolutionStatus", preferences.Resolution + " · " + (preferences.AutomaticDlss && Engine.FindDlss(preferences, root).Length != 0 ? "DLSS Quality" : "Game upscaling"));
+        }
+        private void ShowSettings()
+        {
+            draft = preferences.Copy();
+            Control<TextBox>("GamePath").Text = draft.Game;
+            Control<ComboBox>("Resolution").SelectedIndex = draft.Resolution == "1440p" ? 1 : 0;
+            Control<ComboBox>("Upscaling").SelectedIndex = draft.AutomaticDlss ? 0 : 1;
+            Control<CheckBox>("LowMemory").IsChecked = draft.LowMemory;
+            Text("SettingsStatus", ""); RefreshDlss();
+            Control<Grid>("MainSurface").Visibility = Visibility.Hidden;
+            Control<Border>("SettingsPanel").Visibility = Visibility.Visible;
+            Control<Button>("BrowseGame").Focus();
+        }
+        private void HideSettings()
+        {
+            Control<Border>("SettingsPanel").Visibility = Visibility.Collapsed;
+            Control<Grid>("MainSurface").Visibility = Visibility.Visible;
+            RefreshHome(); Control<Button>("Settings").Focus();
+        }
+        private string PickGame()
+        {
+            var picker = new OpenFileDialog { Title = "Choose your local game executable", Filter = "Game executable|game_scarlett_master.exe|Executable files|*.exe", CheckFileExists = true, Multiselect = false };
+            if (!String.IsNullOrEmpty(preferences.Game) && Directory.Exists(Path.GetDirectoryName(preferences.Game))) picker.InitialDirectory = Path.GetDirectoryName(preferences.Game);
+            if (picker.ShowDialog(window) != true) return null;
+            Engine.ValidateGame(picker.FileName); return Path.GetFullPath(picker.FileName);
+        }
+        private void BrowseGame()
+        {
+            try { string chosen = PickGame(); if (chosen != null) { draft.Game = chosen; Control<TextBox>("GamePath").Text = chosen; Text("SettingsStatus", "Game selected. Save settings to keep this choice."); } }
+            catch (Exception ex) { Text("SettingsStatus", ex.Message); }
+        }
+        private void BrowseDlss()
+        {
+            var picker = new OpenFileDialog { Title = "Choose sl.interposer.dll in your NVIDIA DLSS folder", Filter = "NVIDIA Streamline|sl.interposer.dll", CheckFileExists = true };
+            if (picker.ShowDialog(window) != true) return;
+            string folder = Path.GetDirectoryName(picker.FileName);
+            if (!Engine.HasDlss(folder)) { Text("SettingsStatus", "This folder needs sl.interposer.dll, sl.dlss.dll and nvngx_dlss.dll."); return; }
+            draft.Streamline = folder; RefreshDlss(); Text("SettingsStatus", "DLSS files selected. Save settings to keep this choice.");
+        }
+        private void RefreshDlss()
+        {
+            Text("DlssStatus", Engine.FindDlss(draft, root).Length == 0 ? "Not installed. Game upscaling is available." : "DLSS files found. Automatic mode will request DLSS Quality.");
+        }
+        private void SaveSettings()
+        {
+            if (busy) return;
+            try
+            {
+                if (!String.IsNullOrEmpty(draft.Game)) Engine.ValidateGame(draft.Game);
+                draft.Resolution = Control<ComboBox>("Resolution").SelectedIndex == 1 ? "1440p" : "1080p";
+                draft.AutomaticDlss = Control<ComboBox>("Upscaling").SelectedIndex == 0;
+                draft.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
+                draft.Save(root); preferences = draft.Copy(); HideSettings(); Text("HomeStatus", "Settings saved.");
+            }
+            catch (Exception ex) { Text("SettingsStatus", ex.Message); }
+        }
+        private async Task Play()
+        {
+            if (busy) return;
+            if (Engine.IsRunning(engine)) { Text("HomeStatus", "The emulator is already running. Close the game before starting another session."); return; }
+            try
+            {
+                if (!File.Exists(preferences.Game))
+                {
+                    string chosen = PickGame(); if (chosen == null) return;
+                    preferences.Game = chosen; preferences.Save(root);
+                }
+                var info = Engine.BuildStart(engine, preferences, root, true);
+                busy = true; Control<Button>("Play").IsEnabled = false; Control<Button>("Settings").IsEnabled = false;
+                Text("PlayLabel", "Starting…"); Text("HomeStatus", "Starting your game. Coastline will close to free memory.");
+                using (var process = Process.Start(info))
+                {
+                    if (process == null) throw new IOException("Windows could not start the emulator.");
+                    await Task.Delay(2000);
+                    if (process.HasExited) throw new IOException("The emulator stopped during startup (code " + process.ExitCode + "). Open Settings → Open logs for details.");
+                }
+                busy = false;
+                Application.Current.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                busy = false; Control<Button>("Play").IsEnabled = true; Control<Button>("Settings").IsEnabled = true;
+                Text("PlayLabel", "Play story"); Text("HomeStatus", ex.Message);
+            }
+        }
+        private async Task DownloadDlss()
+        {
+            if (busy) return;
+            if (Engine.IsRunning(engine)) { Text("SettingsStatus", "Close the game before changing its NVIDIA files."); return; }
+            if (!File.Exists(engine)) { Text("SettingsStatus", "Extract the whole Coastline ZIP first; the emulator is missing."); return; }
+            busy = true;
+            foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = false;
+            Text("SettingsStatus", "Downloading NVIDIA's DLSS files…");
+            try
+            {
+                Directory.CreateDirectory(root); Directory.CreateDirectory(Path.Combine(root, "logs"));
+                string log = Path.Combine(root, "logs", "dlss-setup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                int exit = await Task.Run(() => {
+                    var info = Engine.CleanStart(engine, root); info.Arguments = "get-dlss"; info.RedirectStandardOutput = true; info.RedirectStandardError = true;
+                    using (var writer = new StreamWriter(log, false, Encoding.UTF8))
+                    using (var process = new Process { StartInfo = info })
+                    {
+                        DataReceivedEventHandler save = delegate(object sender, DataReceivedEventArgs e) { if (e.Data != null) lock (writer) { writer.WriteLine(e.Data); writer.Flush(); } };
+                        process.OutputDataReceived += save; process.ErrorDataReceived += save;
+                        process.Start(); process.BeginOutputReadLine(); process.BeginErrorReadLine(); process.WaitForExit(); return process.ExitCode;
+                    }
+                });
+                if (exit != 0 || Engine.FindDlss(draft, root).Length == 0) throw new IOException("Download did not complete. Open logs for details, or use existing DLSS files.");
+                RefreshDlss(); Text("SettingsStatus", "DLSS support is ready.");
+            }
+            catch (Exception ex) { Text("SettingsStatus", ex.Message); }
+            finally
+            {
+                busy = false;
+                foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = true;
+            }
+        }
+        private void OpenFolder(string child)
+        {
+            try { string path = Path.Combine(root, child); Directory.CreateDirectory(path); Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+            catch (Exception ex) { Text("SettingsStatus", ex.Message); }
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            try
+            {
+                string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Coastline");
+                if (args.Length != 0)
+                {
+                    if (args.Length != 2 || args[0] != "--profile-dir" || !Path.IsPathRooted(args[1])) throw new ArgumentException("Usage: Coastline.exe [--profile-dir ABSOLUTE_PATH]");
+                    root = Path.GetFullPath(args[1]);
+                }
+                using (var instance = new Mutex(false, "Local\\Coastline-Launcher"))
+                {
+                    bool acquired;
+                    try { acquired = instance.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
+                    if (!acquired) { MessageBox.Show("Coastline is already open.", "Coastline"); return 1; }
+                    try
+                    {
+                        var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                        app.DispatcherUnhandledException += delegate(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e) {
+                            MessageBox.Show(e.Exception.Message, "Coastline", MessageBoxButton.OK, MessageBoxImage.Error); e.Handled = true;
+                        };
+                        var launcher = new Launcher(root); return app.Run(launcher.Create());
+                    }
+                    finally { instance.ReleaseMutex(); }
+                }
+            }
+            catch (Exception ex) { MessageBox.Show(ex.Message, "Coastline could not start", MessageBoxButton.OK, MessageBoxImage.Error); return 1; }
+        }
+    }
+}
