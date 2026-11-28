@@ -7,7 +7,7 @@ This repository contains **source code and original launcher artwork only**. Gam
 ## What's included
 
 - A native `Coastline.exe` launcher built from the C# and XAML in this repository.
-- The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `b33896bcb23c8b791143877003b16c3004dd2346`.
+- The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `6fbfb61a67903786c5dbfad78cfe4a1577b1a3b5`.
 - Play story, remembered local game location, 1080p and 1440p profiles, automatic DLSS Quality when available, and memory-saving defaults.
 - A saved **30-240 FPS limit** in Settings, defaulting to **60 FPS**, including for older settings files. It applies at the next game start, including startup screens.
 - **Emulator setup** on the home screen downloads official supporting software, with separate choices for playing and building from source.
@@ -16,7 +16,9 @@ This repository contains **source code and original launcher artwork only**. Gam
 
 The launcher closes after handing off to the emulator and prevents another start of the same packaged engine while it is running.
 
-**Prepare cached shaders** in Settings compiles pipelines recorded by previous sessions for the selected profile, using the same engine path and shader options as Play. This can move compilation caused by relocating the emulator ahead of gameplay. It uses two workers, displays progress, saves a local log, and can be cancelled without leaving its compiler children running. There are no shader downloads. A new profile needs a play session first; previously unseen scenes, resource loading and GPU stalls still need separate work. Preparation does not save other settings edits.
+**Play prepares previously used shaders automatically** before starting the game. The home screen shows progress and a Cancel preparation button; completed compatible work is reused on later launches. Preparation uses the game's exact engine path, adapter, profile and shader options, with two compiler workers. It can take several minutes after an update or relocation.
+
+For broader preparation, **Prepare all discovered shaders** in Settings compiles the full locally recorded pipeline catalogue, including pipelines not drawn with yet. This can take much longer. Both modes preserve completed work when cancelled and stop their compiler children. There are no shader downloads or bundled caches. A new profile needs a session to discover pipelines; unseen scenes, refused shaders, resource loading and GPU work can still cause stalls. Manual preparation does not save other settings edits. Per-session frame timing CSV files are saved alongside the engine logs.
 
 ## Emulator setup
 
@@ -49,7 +51,7 @@ Preferences, logs, saves and caches are under `%LOCALAPPDATA%\Coastline`. Previo
 
 ## Validation and current limits
 
-The launcher passed **76 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, FPS cap migration and persistence, shader preparation and child-process cancellation, profile selection and invalid-file handling. Dependency downloads passed **29 additional checks** covering redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. All three official installers were also downloaded and verified without running them. The original relocated local ZIP started the real engine and reached its opening player-selection screen; the launcher exited after handoff.
+The launcher passed **81 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, FPS cap migration and persistence, both shader-preparation modes and child-process cancellation, profile selection and invalid-file handling. Dependency downloads passed **29 additional checks** covering redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. Native UI checks verified automatic preparation, cancellation without starting the game, launch after preparation, and the full-catalogue option. All three official installers were also downloaded and verified without running them.
 
 ```powershell
 .\test.ps1 -EvidenceRoot "$env:TEMP\Coastline-tests"

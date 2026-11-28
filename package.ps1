@@ -3,11 +3,11 @@ param(
     [Parameter(Mandatory)][string]$DestinationRoot
 )
 $ErrorActionPreference = 'Stop'
-$expectedEngine = 'EA8E3FDC065D85F1AECC57A19509773A38659B1E24D429D4105888281D140C64'
-$sourceRevision = 'b33896bcb23c8b791143877003b16c3004dd2346'
+$expectedEngine = '77AB2556F2801B7D5643041AC90D8C59CBB24B5C445357D55286444E2723C202'
+$sourceRevision = '6fbfb61a67903786c5dbfad78cfe4a1577b1a3b5'
 $EngineRepository = (Resolve-Path -LiteralPath $EngineRepository).Path
 $DestinationRoot = [IO.Path]::GetFullPath($DestinationRoot)
-$name = 'Coastline-0.1.2-Windows-x64'
+$name = 'Coastline-0.1.3-Windows-x64'
 $package = Join-Path $DestinationRoot $name
 $archive = Join-Path $DestinationRoot ($name + '.zip')
 if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive)) { throw 'Package destination already exists; use a new destination for this build.' }
@@ -20,7 +20,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'build\Coastline.exe'),(Join-Pat
 Copy-Item -LiteralPath $engine -Destination (Join-Path $package 'engine\victory.exe')
 & git -C $EngineRepository archive --format=zip ('--output=' + (Join-Path $package 'source\engine-source.zip')) $sourceRevision
 if ($LASTEXITCODE -ne 0) { throw 'Engine source export failed.' }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $launcherSource = Join-Path $package 'source\launcher-source.zip'
 $sourceFiles = @('Launcher.cs','Dependencies.cs','ShaderPreparation.cs','Launcher.xaml','preset.env','app.manifest','Coastline.exe.config','build.ps1','test.ps1','package.ps1','.gitignore','README.txt','CREDITS.txt','LICENSE','art\sunset.jpg','art\provenance.json','tests\EngineProbe.cs','tests\LauncherTests.cs','tests\DependencyTests.cs')
 $zip = [IO.Compression.ZipFile]::Open($launcherSource,[IO.Compression.ZipArchiveMode]::Create)
@@ -32,7 +32,7 @@ try {
 $files = @(Get-ChildItem -LiteralPath $package -Recurse -File | ForEach-Object {
     [ordered]@{path=$_.FullName.Substring($package.Length+1).Replace('\','/');bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
 })
-$manifest = [ordered]@{name='Coastline Emulator';version='0.1.2-preview';design='Sunset';created_utc=[DateTime]::UtcNow.ToString('o');published=$false;engine_source_commit=$sourceRevision;engine_sha256=$expectedEngine;files=$files}
+$manifest = [ordered]@{name='Coastline Emulator';version='0.1.3-preview';design='Sunset';created_utc=[DateTime]::UtcNow.ToString('o');published=$false;engine_source_commit=$sourceRevision;engine_sha256=$expectedEngine;files=$files}
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $package 'package-manifest.json') -Encoding UTF8
 [IO.Compression.ZipFile]::CreateFromDirectory($package,$archive,[IO.Compression.CompressionLevel]::Optimal,$true)
 Get-Item -LiteralPath $archive | Select-Object FullName,Length

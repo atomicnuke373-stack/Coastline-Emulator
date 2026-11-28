@@ -19,18 +19,18 @@ namespace Coastline
             if (count.Success) return "Prepared " + count.Groups[1].Value + " of " + count.Groups[2].Value + " cached shaders · " + count.Groups[3].Value + " seconds";
             return null; // Full diagnostics belong in the log, not the launcher.
         }
-        public static bool HasCachedPipelines(ProcessStartInfo start)
+        public static bool HasCachedPipelines(ProcessStartInfo start, bool allDiscovered = false)
         {
             string cache = start.EnvironmentVariables["VICTORY_CACHE_DIR"];
             return !String.IsNullOrEmpty(cache) && File.Exists(Path.Combine(cache, "pipelines", "known-pipelines.bin"))
-                && File.Exists(Path.Combine(cache, "pipelines", "early-pipelines.txt"));
+                && (allDiscovered || File.Exists(Path.Combine(cache, "pipelines", "early-pipelines.txt")));
         }
 
         // Reuse precisely the game's executable path, cache and shader options.
         // The driver's cache can differ between copies of the same executable.
-        public static Task<int> RunAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel)
+        public static Task<int> RunAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel, bool allDiscovered = false)
         {
-            start.Arguments = "warm --jobs 2 --used";
+            start.Arguments = allDiscovered ? "warm --jobs 2" : "warm --jobs 2 --used";
             start.RedirectStandardOutput = true; start.RedirectStandardError = true;
             start.EnvironmentVariables["VICTORY_LOG_FILE"] = log + ".engine.log";
             return Task.Run(() => {

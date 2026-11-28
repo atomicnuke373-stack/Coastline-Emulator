@@ -74,6 +74,7 @@ internal static class LauncherTests
             string pipelineDir = Path.Combine(warm.EnvironmentVariables["VICTORY_CACHE_DIR"],"pipelines"); Directory.CreateDirectory(pipelineDir);
             File.WriteAllText(Path.Combine(pipelineDir,"known-pipelines.bin"),"synthetic fixture");
             Check(!ShaderPreparation.HasCachedPipelines(warm), "unused cache should not be prepared");
+            Check(ShaderPreparation.HasCachedPipelines(warm,true), "full catalogue preparation requires used pipelines");
             File.WriteAllText(Path.Combine(pipelineDir,"early-pipelines.txt"),"synthetic fixture");
             Check(ShaderPreparation.HasCachedPipelines(warm), "recorded pipelines not detected");
             string warmLog=Path.Combine(root,"warm-probe.log");
@@ -81,6 +82,13 @@ internal static class LauncherTests
             string probeText=File.ReadAllText(warmLog);
             Check(probeText.Contains("ARGCOUNT=4") && probeText.Contains("ARG0="+Convert.ToBase64String(Encoding.UTF8.GetBytes("warm"))) && probeText.Contains("ARG3="+Convert.ToBase64String(Encoding.UTF8.GetBytes("--used"))),"preparation did not use warm --jobs 2 --used");
             var failedWarm=Engine.BuildStart(probe,p,root,true); failedWarm.EnvironmentVariables["VICTORY_TEST_WARM"]="fail";
+            var allWarm=Engine.BuildStart(probe,p,root,true);
+            string allLog=Path.Combine(root,"warm-all.log");
+            Check(ShaderPreparation.RunAsync(allWarm,allLog,null,CancellationToken.None,true).GetAwaiter().GetResult()==0,"full catalogue process failed");
+            Check(File.ReadAllText(allLog).Contains("ARGCOUNT=3") && !File.ReadAllText(allLog).Contains("ARG3="),"full catalogue was restricted to previously used pipelines");
+            var playAfterWarm=Engine.BuildStart(probe,p,root,true);
+            Check(playAfterWarm.Arguments.StartsWith("run ") && !playAfterWarm.RedirectStandardOutput,"warm leaked arguments/redirection into play");
+            Check(playAfterWarm.EnvironmentVariables["VICTORY_FRAME_LOG"].EndsWith("-frames.csv"),"gameplay frame log missing");
             Check(ShaderPreparation.RunAsync(failedWarm,Path.Combine(root,"warm-failed.log"),null,CancellationToken.None).GetAwaiter().GetResult()==7,"preparation exit code was hidden");
             using(var cancel=new CancellationTokenSource())
             {

@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Coastline Emulator")]
 [assembly: AssemblyProduct("Coastline Emulator")]
 [assembly: AssemblyDescription("Coastline native Windows emulator launcher")]
-[assembly: AssemblyVersion("0.1.2.0")]
-[assembly: AssemblyFileVersion("0.1.2.0")]
+[assembly: AssemblyVersion("0.1.3.0")]
+[assembly: AssemblyFileVersion("0.1.3.0")]
 
 namespace Coastline
 {
@@ -170,7 +170,9 @@ namespace Coastline
             env["VICTORY_CACHE_DIR"] = cache;
             env["VICTORY_MENU_FILE"] = Path.Combine(profile, "settings.txt");
             env["VICTORY_LOG"] = "warn";
-            env["VICTORY_LOG_FILE"] = Path.Combine(logs, "engine-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
+            string session = "engine-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+            env["VICTORY_LOG_FILE"] = Path.Combine(logs, session + ".log");
+            env["VICTORY_FRAME_LOG"] = Path.Combine(logs, session + "-frames.csv");
             env["VICTORY_MENU_CONSOLE"] = p.Resolution == "1440p" ? "series-x" : "series-s";
             env["VICTORY_MENU_RES"] = "1440";
             env["VICTORY_MENU_FRAMEGEN"] = "0";
@@ -211,7 +213,11 @@ namespace Coastline
             engine = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "victory.exe");
         }
         private T Control<T>(string name) where T : FrameworkElement { return (T)window.FindName(name); }
-        private void Text(string name, string text) { Control<TextBlock>(name).Text = text; }
+        private void Text(string name, string text)
+        {
+            Control<TextBlock>(name).Text = text;
+            if (name == "PlayLabel") System.Windows.Automation.AutomationProperties.SetName(Control<Button>("Play"), text);
+        }
         public Window Create()
         {
             string error = null;
@@ -248,7 +254,7 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — preview 0.1.2\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: b33896bcb23c\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — preview 0.1.3\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: 6fbfb61a6790\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }
@@ -386,6 +392,7 @@ namespace Coastline
         }
         private async Task Play()
         {
+            if (busy && shaderCancellation != null) { shaderCancellation.Cancel(); Text("HomeStatus", "Stopping preparation…"); return; }
             if (busy) return;
             if (Engine.IsRunning(engine)) { Text("HomeStatus", "The emulator is already running. Close the game before starting another session."); return; }
             try
@@ -396,7 +403,21 @@ namespace Coastline
                     preferences.Game = chosen; preferences.Save(root);
                 }
                 var info = Engine.BuildStart(engine, preferences, root, true);
-                busy = true; Control<Button>("Play").IsEnabled = false; Control<Button>("Settings").IsEnabled = false; Control<Button>("Setup").IsEnabled = false;
+                busy = true; Control<Button>("Settings").IsEnabled = false; Control<Button>("Setup").IsEnabled = false;
+                if (ShaderPreparation.HasCachedPipelines(info))
+                {
+                    shaderCancellation = new CancellationTokenSource();
+                    Text("PlayLabel", "Cancel preparation");
+                    Text("HomeStatus", "Preparing cached shaders before play to reduce startup pauses. This may take a few minutes after an update.");
+                    string log = Path.Combine(root, "logs", "startup-preparation-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
+                    var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("HomeStatus", line); });
+                    // RunAsync changes its arguments and output redirection. Keep the
+                    // actual game's start information independent of the warm process.
+                    int exit = await ShaderPreparation.RunAsync(Engine.BuildStart(engine, preferences, root, true), log, progress, shaderCancellation.Token);
+                    if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open Settings → Open logs for details.");
+                    shaderCancellation.Dispose(); shaderCancellation = null;
+                }
+                Control<Button>("Play").IsEnabled = false;
                 Text("PlayLabel", "Starting…"); Text("HomeStatus", "Starting your game. Coastline will close to free memory.");
                 using (var process = Process.Start(info))
                 {
@@ -407,10 +428,16 @@ namespace Coastline
                 busy = false;
                 Application.Current.Shutdown();
             }
+            catch (OperationCanceledException) { Text("HomeStatus", "Preparation cancelled. Completed work is kept; your game has not started."); }
             catch (Exception ex)
             {
+                Text("HomeStatus", ex.Message);
+            }
+            finally
+            {
+                if (shaderCancellation != null) { shaderCancellation.Dispose(); shaderCancellation = null; }
                 busy = false; Control<Button>("Play").IsEnabled = true; Control<Button>("Settings").IsEnabled = true; Control<Button>("Setup").IsEnabled = true;
-                Text("PlayLabel", "Play story"); Text("HomeStatus", ex.Message);
+                Text("PlayLabel", "Play story");
             }
         }
         private async Task PrepareShaders()
@@ -426,15 +453,15 @@ namespace Coastline
                 selected.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
                 selected.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
                 var start = Engine.BuildStart(engine, selected, root, true);
-                if (!ShaderPreparation.HasCachedPipelines(start)) { Text("SettingsStatus", "No cached shaders for this profile yet. Play once, then return here."); return; }
+                if (!ShaderPreparation.HasCachedPipelines(start, true)) { Text("SettingsStatus", "No discovered shaders for this profile yet. Play once, then return here."); return; }
                 busy = true; shaderCancellation = new CancellationTokenSource();
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = false;
                 foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit" }) Control<Control>(name).IsEnabled = false;
                 Control<Button>("PrepareShaders").Content = "Cancel preparation";
-                Text("SettingsStatus", "Preparing cached shaders with two workers. Your game will not start during preparation.");
+                Text("SettingsStatus", "Preparing all discovered shaders with two workers. This can take a long time; cancel at any point to keep completed work.");
                 string log = Path.Combine(root, "logs", "shader-preparation-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
                 var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("SettingsStatus", line); });
-                int exit = await ShaderPreparation.RunAsync(start, log, progress, shaderCancellation.Token);
+                int exit = await ShaderPreparation.RunAsync(start, log, progress, shaderCancellation.Token, true);
                 if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open logs for details.");
                 Text("SettingsStatus", "Preparation finished. New scenes may still need shaders; see the preparation log for any failures.");
             }
@@ -446,7 +473,7 @@ namespace Coastline
                 busy = false;
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = true;
                 foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit" }) Control<Control>(name).IsEnabled = true;
-                Control<Button>("PrepareShaders").Content = "Prepare cached shaders";
+                Control<Button>("PrepareShaders").Content = "Prepare all discovered shaders";
             }
         }
         private async Task DownloadDlss(bool fromSetup = false)

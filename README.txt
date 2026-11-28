@@ -1,4 +1,4 @@
-COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.2 PREVIEW
+COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.3 PREVIEW
 
 Extract the whole ZIP to a folder, then open Coastline.exe.
 Press Play story and choose game_scarlett_master.exe from your own local game
@@ -17,13 +17,22 @@ Settings has a 30-240 FPS slider, saved between launches. The default is 60 FPS,
 including when upgrading older settings. It applies from the next game start,
 including startup screens. A cap is a maximum, not a promised gameplay rate.
 
-Prepare cached shaders uses shaders recorded by earlier sessions in the selected
-resolution profile. Use it after moving/updating Coastline to move that compilation
-before gameplay. It uses two compiler workers and may take several minutes. Cancel
-preparation stops its compiler processes; completed work remains cached. This does
-not download shaders or game files. New scenes still need their own shaders, and
-the button does not remove resource-loading or GPU stalls. Preparation logs are
-available through Open logs. Preparation does not save other settings changes.
+Play automatically prepares previously used shader pipelines before launching the
+game, using the same executable, resolution profile, adapter and cache. Progress
+appears on the home screen; Cancel preparation stops the compiler processes and
+keeps completed work. The game starts only after preparation succeeds. This may
+take several minutes after an update or moving Coastline; completed compatible
+work is skipped on subsequent launches.
+
+Settings -> Prepare all discovered shaders covers the entire locally recorded
+pipeline catalogue, including pipelines not drawn with yet. It can take much longer
+than normal pre-launch preparation. Two compiler workers limit concurrent work;
+cancellation is available throughout. This does not download shaders or game files.
+The emulator needs a prior session to discover pipelines: it cannot precompile
+every unseen scene on the first-ever launch. New scenes, rejected shaders, resource
+loading and GPU work can still cause stalls. Preparation logs and per-session frame
+timing CSV files are available through Open logs. Manual preparation uses the
+settings currently shown without saving other changes.
 
 EMULATOR SETUP
 The home screen's Emulator setup button offers official dependency downloads.
