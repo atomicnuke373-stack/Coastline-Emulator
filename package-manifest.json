@@ -1,0 +1,57 @@
+{
+  "name": "Coastline Emulator",
+  "version": "0.1.4-preview",
+  "design": "Sunset",
+  "created_utc": "2026-11-28T17:34:28.3284313Z",
+  "published": false,
+  "engine_source_commit": "cbed6f15b9c84e751f3656445b6cb6accb8ab9dd",
+  "engine_sha256": "1C5EEDDB0B8293F68A3ED658723441D051706284F7CFB10561A3383D5E51D4C2",
+  "upstream_release": "v2026.11.28.03",
+  "files": [
+    {
+      "path": "CHANGELOG.txt",
+      "bytes": 2636,
+      "sha256": "157352E275FCFBA7D535489EC6BD993EA7F4359A0034205837F473D9720F4617"
+    },
+    {
+      "path": "Coastline.exe",
+      "bytes": 270336,
+      "sha256": "172D967FA12C942A9B540AC38BDE5CA8E91381D4F2FB20412BD760E86937CA24"
+    },
+    {
+      "path": "Coastline.exe.config",
+      "bytes": 306,
+      "sha256": "A1368A56854AC3CDCEC33749B0E556CE656CE7BC855BEBC726132FD155E85B62"
+    },
+    {
+      "path": "CREDITS.txt",
+      "bytes": 1074,
+      "sha256": "FBA430FACC3E562A5900182370B308872921EC3E3C1240905BF9A420390F02F4"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 35149,
+      "sha256": "3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986"
+    },
+    {
+      "path": "README.txt",
+      "bytes": 5800,
+      "sha256": "3BF2CB19091B18A045B5CFE145376AADD6343D5A6069F1EFD7DB76CA754A0286"
+    },
+    {
+      "path": "engine/victory.exe",
+      "bytes": 16413696,
+      "sha256": "1C5EEDDB0B8293F68A3ED658723441D051706284F7CFB10561A3383D5E51D4C2"
+    },
+    {
+      "path": "source/engine-source.zip",
+      "bytes": 2682044,
+      "sha256": "3ECCF5CB7241AF43A202259DE003BAF16A9D1B85ACB1C0E70277B29C7C34E5AA"
+    },
+    {
+      "path": "source/launcher-source.zip",
+      "bytes": 241015,
+      "sha256": "30C3FD73FD11B258520D0E2FA7E7B114A11AEDBAEC89AE5D0D88549E30286EDC"
+    }
+  ]
+}
