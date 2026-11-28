@@ -1,0 +1,108 @@
+Deeper gameplay exploration, 27 November 2026
+===========================================
+
+Reached: prison corridors/common room and interview, playable robbery
+tutorial, later story scenes, coastal boat introduction and playable
+"Follow the plane" / "Collect the package" objectives. The package
+objective was not completed. The boat grounded once and the game recovered
+it through a short black transition. That transition is excluded from the
+two boat gameplay windows below. This was about 27.6 minutes of presents,
+including cutscenes and idle time between bounded control inputs.
+
+Build: original V6 integration from source 9a4650f, upstream v2026.11.27.5.
+SHA256: 903AB0C420E190BD62B72B93FEDC6D27BE7BED6413DF38CD16778EA26BD1242E
+The parallel buffer-creation experiment was not running. No code/settings
+change or new performance improvement is claimed by this exploration.
+Host: i7-13700KF, 32 GB RAM, RTX 5070 Ti 16 GB VRAM.
+Profile: Series S / 1080p output, DLSS Quality, LowMemory, frame generation
+off; VICTORY_PANEL=0 and VICTORY_STREAMLINE_PRESENT=1.
+This run does not test deeper gameplay at 1440p or on a 16 GB RAM machine.
+
+Results
+-------
+RAM is process resident working set in GiB, not whole-PC usage. Lowest FPS
+is the inverse of the longest individual frame, not a sustained rate.
+1% low is 1000 divided by the mean of the slowest ceil(1%) frame times.
+Windows are seconds after first present, not process launch. RAM was
+sampled every two seconds and aligned using UTC/present route anchors.
+
+Section / window             RAM mean/peak   Avg FPS  1% low  Lowest   Worst ms
+Prison route, 138-440          15.64 / 16.45    37.09     5.24    1.70     589.4
+Robbery tutorial, 572-889      18.28 / 19.10    30.20     9.84    2.10     475.9
+Boat cutscene, 1070-1190       16.18 / 16.94    31.61     5.71    1.98     505.6
+Boat play, 1220-1460           15.96 / 16.24    33.43     8.41    1.87     535.9
+Boat after recovery, 1520-1655  15.90 / 15.95    35.38    17.11    2.73     366.1
+
+Whole-run resident peak: 20.17 GiB. Private commit peak: 25.50 GiB.
+Robbery private commit: 23.27 GiB mean, 24.26 GiB peak.
+First boat window private commit: 21.92 GiB mean, 22.48 GiB peak.
+Lowest available physical RAM on this 32 GB host: 4.18 GiB.
+These results do not meet the goal of practical operation on a 16 GB PC.
+
+Whole-run lowest frame FPS: 0.219, a 4,564.1 ms initial-loading frame at
+43.094 seconds. Overall FPS includes fast menus/loading and is not used
+as gameplay FPS. The two boat windows differ in route/cache state; their
+difference is not an optimization gain. The prison window includes escort
+cutscenes/waits; the robbery window includes stationary aiming/idle time.
+UI snapshots occurred during this run. No build or diagnostic trace ran
+alongside it. This is exploratory evidence, not a matched benchmark.
+
+Frame-drop findings
+-------------------
+The initial 4.564-second gap logged zero pipeline wait and only 0.234 ms
+inside DXGI Present. Previous exact-binary diagnostic work identifies
+buffer-view preparation and global buffer-table lock contention in the
+initial loading path; see loading-stalls.txt. This new run did not capture
+a CPU/GPU scheduling trace, so its whole gap is not fully attributed.
+
+The longest five frames in the first boat window were 505.7-535.9 ms and
+all recorded pipeline waits of approximately 500-1001 ms. The later boat
+window's two >100 ms frames logged pipeline waits of 651 and 717 ms.
+These counters overlap across threads and must not be summed. They are
+strong evidence that pipeline availability is a contributor to these
+later hitches. DXGI Present on those frames remained around 0.25-0.29 ms.
+Safe pipeline preparation/cache scheduling is a follow-up target; simply
+shortening waits can omit rendering and is not an accepted improvement.
+
+Other stalls differ: the robbery's 475.9 ms frame had zero pipeline wait,
+while another 302.3 ms frame recorded 269.4 ms submission wait. A coastal
+transition frame took 797.4 ms with both submission and pipeline waits.
+There is no evidence that one fix will remove every kind of hitch, and
+this capture does not establish disk paging as the cause.
+
+Visual correctness and saves
+----------------------------
+The normal executable showed facial texture corruption in the opening
+and on later characters, plus excessive brightness in the robbery shop.
+This corrects the suspicion that the facial artifact was unique to the
+parallel-creation experiment. Its precise cause remains unisolated; that
+experiment stays disabled and its higher memory use remains a concern.
+Dropped rendering work is also present in the engine log, so FPS alone
+does not establish correct or complete rendering. Zero ERROR log lines
+were found, and no engine crash was observed. The final worker exit -1
+followed our deliberate owned-process stop, recorded in manual-stop.json.
+
+The test profile's autosave changed at 22:04:04 UTC. Before/after copies
+were retained; the later copy includes a per-file SHA256 manifest. The
+exact resume location has not been retested. No original installed-game
+save was overwritten. The boat objective was still unfinished when stopped.
+
+Evidence (relative to the parent workspace)
+------------------------------------------
+runtime-integration/series-s-quality/runs/20261127-214743-deeper-gameplay-1080/
+  frames.csv, frametime.csv, process.csv, engine.log, route.jsonl
+  run.json, stop.json, manual-stop.json, validation.json
+  deeper-play-report.json, deeper-play-report.txt
+performance-evidence/report-deeper-play.py and deeper-play-phases.json
+performance-evidence/deeper-play-save-before-20261127-214743/
+performance-evidence/deeper-play-save-after-20261127-221554/
+
+Frame continuity and numeric validity passed. The first boat window's
+FPS values were independently cross-checked with scripts/compare-v6.ps1.
+All work and evidence remain local; nothing was published.
+
+Follow-up: the 22:19-22:58 continuation reached Chapter 1 Gone Fishing and
+package collection, but did not finish the boat mission or create a new
+save. Load Game still showed only Autosave Prologue (2%) at 22:04. All 11
+save/profile files matched this run's backup. See prologue-frame-drops.txt
+for the complete captured-frame audit, save limitation and RAM/FPS results.

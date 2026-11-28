@@ -1,0 +1,200 @@
+Local performance review, 27 November 2026
+=========================================
+
+The latest 16 GB investigation, FPS lows and v2026.11.27.5 results are in
+ram16-research.txt. The preceding 1080p/1440p RAM pass is in ram-followup.txt.
+The measurements below describe the first version of -LowMemory (smaller
+windows only); the current preset also trims idle texture copies and uses
+bounded GPU-mapped windows when supported.
+
+Kept local at the user's request. The starting point is integration commit
+f55ebcaa20fe6baea030c1b57fd89e951794b24b, on NVIDIA upstream 10862a6.
+Upstream 0cef07e was subsequently merged locally: it adds the optional MFG
+Unlocker path, not a RAM fix. No mod DLL was downloaded or executed.
+This pass changes selected measured work, not all remaining emulation gaps.
+
+Changes
+-------
+
+1. Enable VICTORY_STREAMLINE_PRESENT with DLSS in play-foxhound.ps1.
+   Previously, the no-frame-generation benchmark path logged Streamline's
+   presentCommon warning: presents were invisible to its resource cleanup.
+   The existing proxy path was tested with 120 synthetic DLSS upscales and
+   presents, then a four-minute game run. Both succeeded without that error.
+   When frame generation already owns the swap chain this switch is redundant.
+
+2. Reduce dependency-planning work in host/card_steps.rs.
+   Dependency levels no longer allocate a boxed iterator for every fill.
+   Read-only fills repeat the same answer until a copy changes the graph;
+   those answers are cached and invalidated on each write. No commands or
+   dependencies are omitted. Zero-length copies retain their original scan
+   semantics. VICTORY_CARD_PLAN_CACHE=0 disables the memoization for comparison
+   while keeping the allocation-free scan.
+   A deterministic generated test compares both new paths with the previous
+   ordering over overlapping ranges, duplicates, intervening writes, empty
+   ranges and filtered step lists. All 432 GPU tests pass (36 ignored, including
+   the new explicitly invoked timing benchmark).
+
+   Synthetic 7,000-step dependency-stage timings, five rounds, medians:
+   - Fills only: about 165 -> 14 microseconds.
+   - One copy per 256 steps: about 559 -> 168 microseconds.
+   - One copy per 32 steps: about 2,752 -> 2,084 microseconds.
+   These are CPU microbenchmarks of one stage, not gameplay FPS gains.
+   Command: cargo test --release --locked -p victory-gpu
+     host::card_steps::tests::benchmark_dependency_levels -- --ignored --exact --nocapture
+
+3. Normal play-v6 launches no longer prepare frame-generation resources
+   while frame generation is off. -FrameGen still enables it at startup.
+   Use -FrameGenReady when live F1 switching from off to on is wanted; that
+   keeps the extra resources ready. This avoids the upstream standby memory
+   reservation in the normal non-FG profile. No measured RAM saving is claimed.
+
+4. The test wrapper accepts -SettingsFile with a JSON object of VICTORY_*
+   string overrides. It preserves the exact overrides in each run and records
+   process private memory, working set, CPU time and thread count every two
+   seconds. Nonzero worker exits now propagate as a failed test command.
+   The gameplay wrapper accepts -More for direct local experiments.
+
+5. Add -LowMemory to play-v6.ps1 and play-foxhound.ps1. It selects the
+   existing upstream 256 KiB memory windows and trimmed root-view tails
+   (VICTORY_WINDOW_KB=256, VICTORY_WINDOW_TAILS=1). The selected console,
+   output resolution and DLSS quality are unchanged. The choice survives
+   the F1 preload/restart path. Omit the switch to restore normal windows;
+   -More remains an explicit override. This is a measured preset for
+   existing allocator paths, not a new memory allocator.
+
+   The test wrapper now accepts -SeriesS and -LowMemory, records them, and
+   uses the corresponding profile's saves and cache. A synthetic invalid-PE
+   launch confirmed that a failed worker produces test exit code 1.
+
+Memory measurements
+-------------------
+
+Same diagnostic executable, Series X, 1440p output, DLSS Quality, FG off;
+four-minute opening runs, the same cell/window scene, no camera input.
+FPS below uses the 150-210 second interval from the first presented frame.
+
+                                  Standard       LowMemory
+Peak process-private commit        29.73 GiB      28.89 GiB
+Peak working set                   23.87 GiB      22.82 GiB
+Steady mean private commit         28.16 GiB      26.66 GiB
+Steady mean working set            21.26 GiB      19.93 GiB
+Rendered FPS                       27.63          26.83
+99th percentile frame interval     61.60 ms       63.63 ms
+
+Steady memory is the mean of two-second process samples from elapsed
+165-210 seconds (the process begins about 4-6 seconds before first present).
+The 19:39:04 and 19:43:12 census lines show memory-window storage falling
+from 3,552 to 2,202 MiB. The smaller
+windows increase the number of tracked copies, so the RAM saving has a
+CPU cost: this sample was about 3% slower. No missing geometry or new
+rendering faults were observed in the short visual check; both logs had
+zero ERROR lines. This does not validate every later game scene.
+
+Private commit is allocated backing-store demand, not physical RAM alone.
+Working set includes resident mapped/shared pages as well as private ones.
+The measurements must not be added to GPU VRAM usage. Do not use a forced
+process working-set trim to make Task Manager look smaller: it would not
+remove the committed allocations and could introduce page faults.
+
+Earlier release comparisons: standard Quality 27.54 FPS, Balanced 29.27
+FPS in the same steady interval; peak private commit 29.72 and 29.61 GiB.
+Balanced offers a resolution/quality trade-off, not a meaningful RAM fix.
+The planner's microbenchmark reduction did not establish a native FPS gain.
+
+Lower-RAM Series S option
+------------------------
+
+The final release build also completed a four-minute run with -SeriesS
+-LowMemory, DLSS Quality and FG off. Actual DLSS input/output sizes were
+1280x720 -> 1920x1080. This changes the title's console/detail settings and
+resolution; it is not an equal-quality comparison with Series X at 1440p.
+The cell scene was visually checked and camera input was observed working
+after the timed interval. One second of walking was also sent before the
+automatic stop, but no longer route was validated.
+
+                                  Standard X      Lower-RAM S
+Peak process-private commit        29.72 GiB       25.40 GiB
+Peak working set                   23.52 GiB       20.11 GiB
+Steady mean private commit         28.59 GiB       24.00 GiB
+Steady mean working set            21.06 GiB       17.41 GiB
+Rendered FPS                       27.54           32.12
+99th percentile frame interval     56.08 ms        43.92 ms
+
+Both are release builds with the planner optimization. The Series S run
+also includes upstream 0cef07e; that commit changes the optional mod
+launcher/menu, not the memory-window implementation. Cache/background
+conditions were not identical. Treat these as short observed runs, not a
+guaranteed improvement for every scene. Series S logged zero ERROR lines
+and stopped at the requested time, not because of an observed crash.
+
+Local launchers outside the source repository:
+- Launch-NVIDIA-V6.cmd: original 1440p picture settings plus -LowMemory.
+- Launch-NVIDIA-V6-Lower-RAM.cmd: 1080p Series S plus -LowMemory; separate
+  series-s-quality saves/cache copied from the local test profile.
+Removing -LowMemory restores standard memory windows. The original V6
+installation and its saves were not changed. Nothing was published.
+
+Final release verification: 455 tests passed, 0 failed, 36 ignored
+(432 GPU, 21 CLI unit, 2 CLI integration tests); asset policy 293 files OK;
+PowerShell parse and git diff whitespace checks passed. Existing compiler
+warnings remain, as documented by the integration review.
+Final executable SHA-256:
+9FD66FAB1613AD713461B89F418C6B37290BAA9A60D623FBFF370870AAB2BAD8
+
+What the logs point to
+---------------------
+
+CPU submission and memory synchronization are the main targets. In the earlier
+final run's late samples, frame intervals averaged about 37 ms, CPU preparation
+about 28 ms and copy-back work about 9 ms. Those counters overlap in wall time
+and must not be added. Present itself was about 0.25 ms, guest-frame waiting
+essentially zero. The frame cap was already lifted, so another FPS-unlock
+switch does not solve this workload.
+
+The latest detailed lines put substantial CPU time in refreshing GPU copies,
+comparing the title's writes under flights, write-watch queries, descriptor
+record scanning and planning card-side copies/fills. The planner change targets
+one of those costs. Larger gains need profiling and narrowing the bytes checked
+and copied, while retaining ordering between the title CPU and GPU.
+
+Memory pressure is material. The 32 GB machine had under 1 GB of free physical
+RAM and roughly 1 GB of commit headroom during an observed game sample. The
+four-minute present-fixed run peaked at 31,149 MiB process-private memory and
+24,740 MiB working set. RAM pressure and pipeline compilation coincide with
+some loading/cutscene hitches; this is evidence to investigate, not proof that
+every hitch is paging. Existing upstream pressure limits, staging reuse,
+scratch trimming and mapped pipeline-cache handling are already present.
+
+Shader translation is cached, but host pipeline creation still appears during
+scene transitions. Keep the executable at a stable path and preserve its cache
+for warm comparisons. The native preload/warm commands remain available.
+Warm-cache gameplay and cold loading must be reported separately.
+
+GPU work also matters: some late samples report the card busy around 95-97%.
+The DLSS Balanced experiment above changes resolution/image quality;
+frame generation changes displayed cadence and does not improve simulation FPS.
+Neither should be reported as a native FPS improvement from the planner patch.
+
+Remaining engineering priorities
+-------------------------------
+
+- Profile CPU preparation on this hybrid Intel CPU: refresh ranges, descriptor
+  scans, repeated heap lookups, worker wake-up delays and read-back overlap.
+  Change worker counts/affinity only with repeated controlled measurements;
+  fast-core selection and helper priority are already implemented upstream.
+- Track retained graphics allocations at scene cuts, then consider bounded
+  idle-list/upload retention under pressure. Preserve required GPU lifetimes;
+  aggressively shrinking pools can replace paging with allocation churn.
+- Improve warm-up coverage of pipelines actually used by later scenes and
+  measure compilation-induced stalls separately from steady frame times.
+- Investigate remaining dropped/unsupported shader work and the reported
+  unsupported texture read-back layout using a minimal synthetic reproducer.
+  Water/physics read-back and dependency barriers must not be disabled for FPS.
+- Validate longer routes, streaming transitions and visual correctness. The
+  short tests do not validate the full story, water traversal or ray tracing.
+  Upstream's known ray-tracing/light-estimation limitations remain.
+
+Raw local evidence is outside the source repository in ../performance-evidence
+and ../runtime-integration/series-x-quality/runs. The completed results there
+identify executable hashes, run windows and the limitations of each comparison.

@@ -1,0 +1,221 @@
+NVIDIA update integration, 28 November 2026
+==========================================
+
+Upstream release: v2026.11.28.01
+https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.28.01
+Upstream source: 63b902fe1720a5188ee79d94a88c8de0470f6349
+Previous upstream base: f3534e6 (v2026.11.27.5), 59 new commits.
+Previous local source: 97e065f02e5ac785d8db7505d5d2b1a1833dc1cf.
+Integrated source: 15d94edff83f789dc092e9821b64e07db65e102b,
+in the separate v6-update-20261128 worktree.
+Local only; no push, release or upload.
+
+What came from upstream
+-----------------------
+The launcher now enables texture-slot eviction, periodic command-allocator
+replacement and packed indirect-work budget buffers. The packing is scoped
+to the 256-byte CPU-mapped budget records, each previously taking a 64 KiB
+committed resource; the separately barriered GPU copies remain separate.
+Allocator replacement addresses retained driver allocations after loading.
+Eviction releases eligible idle texture copies under video-memory pressure,
+with in-flight references, re-creation and churn protection retained.
+
+Other relevant additions include pooled/lazy preludes, buffers prepared
+ahead of loading, descriptor-slot lifetime fixes, a pinned texture for
+aliased copies, corrected timestamp-slot reuse, pipeline-worker panic
+recovery, shader fixes and restored water lighting. Immediate presentation
+is used where supported, with a fallback if tearing-enabled Present fails.
+F1 adds Series S internal picture sizes tied to DLSS mode; output stays
+1080p. Our comparison keeps DLSS Quality, so it does not obtain a speed gain
+by silently selecting a lower internal resolution.
+
+Buffers prepared ahead can trade some retained memory for shorter loading;
+they are not a RAM reduction by themselves. The net effect of this release
+must be measured, including its restored rendering work.
+
+How local fixes were preserved
+------------------------------
+- Keep V6 per-successful-present CSV, startup exclusion, RAM reporting and
+  the cheaper default memory report. Include upstream percentile reporting
+  using those same successful-present timestamps. Record the actual result
+  of a fallback Present, including its call time.
+- Keep serialized buffer creation with shared readers as an opt-in, and
+  keep the compiler slow-work limit based on the configured worker count.
+- Route upstream's cold-list expiry through our bounded cleanup sweep,
+  preserving the 64-list reserve and maximum 64 destroyed per sweep.
+  Use its list-pool/allocator age when no local age is specified; explicit
+  VICTORY_LIST_IDLE_MS=0 disables this list expiry. Use one clock throughout.
+- Keep the optional capacity-one background cleanup worker. Upstream's
+  periodic unused scratch-chunk trim runs on that same path, outside pool
+  locks, rather than during list reset. Allocator replacement itself retains
+  upstream's submission retirement rules.
+- Preserve shader-cache fingerprints, cache error behavior and thread-local
+  digest reuse; register upstream's static samplers on both cache hits and
+  fresh translations.
+- Carry explicit frame-generation readiness and LowMemory through wrapper
+  restart arguments. Frame generation remains off for these benchmarks.
+- Add constant-time reclamation counters to the cheap memory report, so
+  allocator resets and texture evictions are visible without a full census.
+
+One automatically merged test needed a semantic correction: upstream made
+its three indirect records exactly fill the budget, while the old local
+expectation still assumed a remainder. It now expects zero extra dispatches
+until reset, and one after reset, in both VICTORY_INDIRECT_REST modes.
+
+Validation
+----------
+Workspace library tests with diagnostics: 1180 passed, 50 ignored.
+GPU tests with the combined memory options: 532 passed, 37 ignored on the
+repeat. The initial combined-options run had one failure in
+watch::many_askers_tests::no_write_is_lost_when_faults_take_no_lock. Ten
+isolated reruns on the new code and ten on the previous code all passed.
+The test and relevant tracking logic are unchanged (upstream only changed
+an equivalent modulo expression). Its intermittent failure remains
+unexplained; it is not hidden or claimed fixed by this integration.
+The explicit REST=1 indirect-budget test passed. The whole workspace's
+non-diagnostic all-targets check and release diagnostics build passed.
+Launcher PowerShell syntax checks passed.
+
+Final diagnostics executable SHA256:
+37BFFB37B33D467A72808C5D5755E426AF57E3C354B2236425426BC6F34BF469
+Exact executable/PDB backups: performance-evidence/victory-update-1128.*
+Previous executable remains backed up as victory-drops-reclaim.exe.
+
+Runtime comparison
+------------------
+1080p completed pair, previous -> updated:
+Average FPS: 31.02 -> 31.09; 1% low: 24.31 -> 24.61;
+lowest single-frame FPS: 21.02 -> 21.38 (47.57 -> 46.77 ms).
+Resident RAM: 14.07 -> 14.50 GiB steady, 16.66 -> 15.91 GiB peak.
+Private commit: 19.28 -> 19.26 GiB steady, 21.07 -> 21.16 GiB peak.
+Worst loading interval: 5.04 -> 3.05 seconds.
+Both measured windows have zero frames over 50 ms and zero ERROR lines.
+These results do not demonstrate a reduction in steady RAM or private
+commit. The resident peak is lower, but the private-commit peak is not.
+
+The first 1080p run was cold after the translator changes and is excluded:
+over 1300 pipelines remained pending at 193 s. The new executable's
+warm --jobs 4 --used then attempted 2784 previously used pipelines in 187 s;
+one had no host pipeline and none ended its worker process. The measured
+updated run followed that preparation. Newly translated shader cache
+entries were also copied to the isolated 1440p profile; that profile still
+has its own pipeline preparation. These are warm performance results,
+not a promise of the same first-run behavior immediately after updating.
+
+1440p completed pair, previous -> updated:
+Average FPS: 29.08 -> 28.96; 1% low: 20.56 -> 19.94;
+lowest single-frame FPS: 19.47 -> 17.29 (51.36 -> 57.85 ms).
+Resident RAM: 16.98 -> 16.76 GiB steady, 18.78 -> 18.43 GiB peak.
+Private commit: 22.91 -> 22.68 GiB steady, 24.62 -> 24.49 GiB peak.
+Worst loading interval: 4.82 -> 4.24 seconds.
+Frames over 50 ms in the measured window: 2 -> 6; over 100 ms: 0 -> 0.
+Both logs have zero ERROR lines. Memory is modestly lower in this pair,
+but average FPS is flat and the low-frame results are worse. This is not
+the large RAM or frame-rate gain sought, or proof of a repeatable change.
+
+The excluded cold 1440p run also had persistent pipeline waits. Its offline
+warm operation then attempted 1986 pipelines in 13 seconds, with zero
+no-host-pipeline results and zero worker crashes. Both resolutions' cold
+runs are retained; they are not concealed behind the warm comparison.
+
+Method and exclusions
+---------------------
+The predeclared method is performance-evidence/update-1128-plan.json.
+Each run lasts 225 seconds. FPS includes only complete present intervals
+between 150 and 210 seconds from the first successful present. Resident
+RAM and private commit are mean process samples at process age 165-210 s;
+peaks include loading through process age 210 s. These are different clocks,
+not a claim of exact per-frame memory alignment. Loading above is the worst
+single present interval in the first 90 seconds, not total loading time.
+1% low is 1000 divided by the mean of the slowest ceil(1%) frame times.
+Lowest FPS is 1000 divided by the longest frame time, not a sustained rate.
+
+Both sides were visually observed in the opening prison cell facing the
+window before measurement. No camera or movement input was supplied. The
+first 1440p control's screenshot output was truncated before inspection;
+it was retained and excluded for missing scene verification, then repeated.
+The excluded control recorded 26.86 average / 18.14 1% low / 16.25 lowest
+FPS, 17.98 GiB steady resident and 22.89 GiB private commit. This variation
+also reinforces why a single verified pair cannot establish small gains.
+
+Measured runs:
+- 1080p previous: 20261128-112129-update-before-1080
+- 1080p updated:  20261128-112535-update-after-1080
+- 1440p previous: 20261128-114000-update-before-1440-verified
+- 1440p updated:  20261128-114357-update-after-1440
+Roots: runtime-update-1128-before and runtime-update-1128, under their
+series-s-quality / series-x-quality profiles. Every completed run has a
+frame-drop audit and a CSV of all intervals over 50 ms, including loading.
+
+This is a whole-update comparison, including rendering fixes and launcher
+defaults, not a controlled experiment on each new memory feature. 1080p
+uses Series S detail and 1440p Series X detail; cross-resolution differences
+therefore include detail. Both use DLSS Quality and frame generation off.
+Test host: i7-13700KF, 32 GB RAM, RTX 5070 Ti with 16 GB VRAM.
+There is one verified paired run per resolution and no longer gameplay
+route in this update pass. No result certifies support for a whole 16 GB PC.
+
+What still drops frames
+----------------------
+Cold graphics-pipeline creation is a measured major contributor. Before
+offline warming, the updated 1080p capture had 587 intervals over 100 ms,
+576 associated with pipeline-wait counters; 1440p had 459, with 451 such
+associations. Warming previously used pipelines avoids doing that known
+work during this scene. New areas and changed graphics settings can still
+need pipelines; this is not a global elimination of shader stutter.
+
+After warming, the updated 1080p scene's worst interval is 46.773 ms at
+193.264 s: its associated counters include 32.553 ms CPU preparation,
+5.412 ms submission wait and 8.341 ms copyback. Pipeline wait is zero.
+The updated 1440p scene's six intervals over 50 ms are:
+end time (s) | interval ms | CPU prepare ms | submit wait ms | copyback ms
+188.433      | 50.669      | 18.395         | 26.332         | 5.938
+192.426      | 50.758      | 35.754         |  0.000         | 10.071
+197.954      | 52.054      | 13.813         | 31.210         | 5.177
+198.201      | 52.965      | 18.631         | 27.707         | 6.038
+203.212      | 57.849      | 17.346         | 23.686         | 6.634
+206.251      | 50.916      | 25.839         | 11.593         | 5.469
+All six have zero pipeline wait and zero swap-resize time. Present itself
+takes only 0.206-0.316 ms. The immediate targets are preparation/submission
+work and the waits around it, rather than another cache warm-up. These
+are overlapping counters across rendering threads, not exclusive causal
+breakdowns or proof of which individual resource caused each delay.
+
+Substantial loading pauses remain after warming: at 1080p the 3.052 s gap
+ends at 41.125 s, with 625.571 ms CPU preparation; at 1440p the 4.245 s gap
+ends at 43.615 s, with 1197.669 ms preparation and 113.597 ms submission
+wait. Pipeline wait and swap-resize time are zero for both. Much of each
+gap is outside these counters. Disk I/O, OS paging or a particular guest
+thread cannot be blamed from this capture alone. More detailed tracing
+of that unaccounted loading time is needed before a targeted fix.
+
+The last cheap memory samples confirm that reclamation actually ran:
+1080p: 3257 allocator resets, 624 prelude resets, 541 idle lists released,
+125.76 MiB cumulative spare scratch reclaimed.
+1440p: 3135 allocator resets, 664 prelude resets, 527 idle lists released,
+127.62 MiB cumulative spare scratch reclaimed.
+Texture evictions/rebuilds are zero in both. The texture-eviction feature
+was not exercised on this 16 GB VRAM host in these short scenes. These
+counters are cumulative work, not net memory savings and not sampled at
+exactly the same time as each slow frame. An allocator reset is not proof
+that driver memory immediately fell by a particular number of bytes.
+
+Local delivery and saved game
+-----------------------------
+The normal launcher and original v6-integration checkout/build remain on
+the previous version. The separate candidate is available using the root
+Launch-NVIDIA-V6-Update-Test.cmd. It selects the 1080p experimental memory
+profile with frame generation off and uses runtime-update-1128-play.
+That profile contains a copy of the real main save and the newly warmed
+1080p cache; it does not use the opening-scene benchmark save. Progress
+made there will belong to that separate profile. No benchmark process is
+left running. No publication, push or release was made.
+
+All 11 main save files still match the pre-existing preservation manifest;
+the 11 copied files match too. See update-1128-save-verification.json.
+This pass did not finish the prologue or create a Chapter 1 save, and it
+does not claim to fix every hitch or establish longer-route stability.
+
+Evidence: performance-evidence/update-1128-summary.json,
+update-1128-comparison.png, update-1128-manifest.json, the test/build/warm
+logs beginning update-1128-, and the raw run directories listed above.

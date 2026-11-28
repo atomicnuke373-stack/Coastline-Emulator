@@ -1,0 +1,54 @@
+# Coastline Emulator
+
+An experimental Windows Xbox Series emulator project with the native **Sunset** launcher. Coastline combines the previously tested local VIctory-NVIDIA / Neptune integration with a simple Windows interface.
+
+This repository contains **source code and original launcher artwork only**. Game files, executable downloads, saves, shader caches, captures and NVIDIA SDK binaries are not uploaded here. Supply your own supported local game files at runtime.
+
+## What's included
+
+- A native `Coastline.exe` launcher built from the C# and XAML in this repository.
+- The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `b33896bcb23c8b791143877003b16c3004dd2346`.
+- Play story, remembered local game location, 1080p and 1440p profiles, automatic DLSS Quality when available, and memory-saving defaults.
+- **Multiplayer — Coming soon**, displayed as a disabled placeholder. Multiplayer is not implemented.
+- Separate Coastline saves and settings, shared saves between resolution profiles, and separate shader caches.
+
+The launcher closes after handing off to the emulator and prevents another start of the same packaged engine while it is running.
+
+## Build on Windows
+
+Use Windows 11 x64, .NET Framework 4.8, Rust **1.98.1**, and the Visual Studio C++ build tools with a Windows SDK. The emulator's pinned toolchain and dependency lockfile are included.
+
+From a PowerShell terminal in this repository:
+
+```powershell
+.\build-all.ps1
+.\build\Coastline.exe
+```
+
+`build-all.ps1` compiles the launcher and emulator and places the engine in `build\engine\victory.exe`. Build output is ignored by Git. `build.ps1` compiles only the launcher for UI work.
+
+At first launch, select `game_scarlett_master.exe` from your local game folder. Settings can select existing NVIDIA Streamline files or download optional DLSS support directly through the engine's NVIDIA fetcher. No game is downloaded by Coastline.
+
+Preferences, logs, saves and caches are under `%LOCALAPPDATA%\Coastline`. Previous VIctory/Neptune progress is not imported automatically. The Windows ZIP prepared locally is separate from this source repository.
+
+## Validation and current limits
+
+The launcher passed **37 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, profile selection and invalid-file handling. A relocated local ZIP started the real engine and reached its opening player-selection screen; the launcher exited after handoff.
+
+```powershell
+.\test.ps1 -EvidenceRoot "$env:TEMP\Coastline-tests"
+```
+
+The bundled engine source preserves its tests and integration reports under `engine/`. The newer paired-lane GPU experiment has not completed live comparisons and is not included in this snapshot. This launcher does not establish improved gameplay FPS or practical operation with 16 GB of system RAM. The local preview was checked on one Windows 11 PC, not certified across all hardware.
+
+`package.ps1` records the packaging procedure for the original measured local preview. It requires that original engine Git worktree and its exact verified executable hash; it is not required for an ordinary source build.
+
+## Credits and licence
+
+Coastline launcher code is GPL-3.0-or-later. The emulator retains its original attribution, licence and documented format-table exception; see [`engine/docs/asset-policy.md`](engine/docs/asset-policy.md), [`LICENSE`](LICENSE), and [`CREDITS.txt`](CREDITS.txt).
+
+- VIctory-NVIDIA: <https://github.com/trustno1-coder/VIctory-NVIDIA>
+- Neptune source reviewed: <https://github.com/zm0kiemedia/Neptune_VI>
+- Original generated sunset artwork and its prompt provenance: [`art/`](art/).
+
+Coastline is an emulator project, not an official game release. It is not affiliated with Rockstar Games, Take-Two, Microsoft or NVIDIA.

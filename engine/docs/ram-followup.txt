@@ -1,0 +1,155 @@
+Further RAM reduction at 1080p and 1440p, 27 November 2026
+=======================================================
+
+Historical pass. See ram16-research.txt for the subsequent 16 GB research,
+FPS lows, frame-drop diagnosis and v2026.11.27.5 update measurements.
+
+Local follow-up to performance-review.txt and source commit 6e0a1b3.
+No publication. The Rust executable is unchanged, SHA256:
+9FD66FAB1613AD713461B89F418C6B37290BAA9A60D623FBFF370870AAB2BAD8
+
+Current -LowMemory policy
+-------------------------
+
+Keep VICTORY_WINDOW_KB=256 and VICTORY_WINDOW_TAILS=1, then add:
+
+VICTORY_TEXTURE_KEEP=0
+  Use the existing 1-5 second idle-copy policy instead of retaining texture
+  copies for ten minutes while VRAM has room. Only reconstructible copies
+  without in-flight or descriptor references qualify. Later reuse may need
+  another upload. This does not lower texture resolution or disable uploads.
+
+VICTORY_WINDOWS_BAR_MB=2048
+  Use up to 2 GiB of GPU-upload memory for eligible windows, avoiding their
+  CPU-side duplicate. The existing engine checks GPU upload support and
+  stops admitting windows when VRAM use would exceed 80% of its budget.
+  Unsupported/unsuccessful allocations fall back to the ordinary buffers.
+  This trades some VRAM for system RAM; it is not a 2 GiB total RAM limit.
+
+These paths already exist upstream. This change selects and measures them
+in the local launch preset; it does not add a new allocator or remove GPU
+synchronization. The RTX 5070 Ti test log reports GPU upload support=true.
+The selected console profile, output size, DLSS quality and detail settings
+remain unchanged. Frame generation remains off for the comparisons.
+
+1080p comparison
+----------------
+
+Same release executable, Series S, DLSS Quality, 1280x720 input to 1920x1080.
+Before: 20261127-194553-series-s-low-memory (smaller windows only).
+After:  20261127-195802-ram-trim-bar-1080 (all four settings above).
+
+                                   Before          After
+Steady mean private commit         24.00 GiB       20.58 GiB
+Steady mean working set            17.41 GiB       15.75 GiB
+Peak private commit                25.40 GiB       22.52 GiB
+Peak working set                   20.11 GiB       18.09 GiB
+Rendered FPS                       32.12           32.76
+P99 frame time                     43.92 ms        39.64 ms
+Frames over 100 ms in interval     0               0
+
+The setting pair saves about 3.42 GiB of steady private commit and 1.65 GiB
+of steady resident memory in this sample. It does not establish which of
+the two settings accounts for each part of the saving at 1080p.
+
+1440p comparison
+----------------
+
+Same release executable, Series X, DLSS Quality, 1706x960 input to 2560x1440.
+Before: 20261127-195355-ram-trim-1440 (small windows + short texture retention).
+After:  20261127-200552-ram-final-1440 (add GPU-mapped windows via the preset).
+
+                                   Before          After
+Steady mean private commit         24.75 GiB       23.75 GiB
+Steady mean working set            19.94 GiB       18.56 GiB
+Peak private commit                26.76 GiB       25.56 GiB
+Peak working set                   22.84 GiB       20.91 GiB
+Rendered FPS                       27.39           25.72
+P99 frame time                     62.76 ms        65.21 ms
+Frames over 100 ms in interval     0               2
+Worst frame time                   67.74 ms        516.83 ms
+
+GPU-mapped windows saved another 0.99 GiB of steady private commit and
+1.38 GiB of resident memory, but the first run averaged 6.1% lower FPS.
+Two adjacent frames took 516.83 and 498.36 ms. No ERROR lines or Streamline
+cleanup warnings were logged. Do not describe this run as hitch-free or
+as a native FPS improvement.
+
+Repeat: 20261127-201038-ram-repeat-1440, identical executable and settings:
+  steady private commit 23.98 GiB; steady working set 17.94 GiB;
+  peak private commit 25.77 GiB; peak working set 20.47 GiB;
+  rendered FPS 26.53; P99 65.66 ms; worst 71.27 ms;
+  zero frames over 100 ms, zero ERROR lines and zero cleanup warnings.
+No window activation/screenshot was requested during this repeat's timed
+scene interval. The two long stalls did not recur; their cause is unproven.
+The repeat still averaged 3.2% lower FPS than the trim-only run. Both results
+are retained: resident RAM fell by 1.38-2.00 GiB, with a measured 3.2-6.1%
+FPS cost. These runs are not sufficient to claim long-session stability.
+
+Decision: retain both settings in the opt-in -LowMemory policy requested
+for lower RAM, including both workspace launchers that already select it.
+At 1080p the sample showed similar/slightly higher FPS. At 1440p this is a
+RAM/performance tradeoff, not a free FPS win. To disable only GPU-mapped
+windows while keeping short texture retention and smaller windows, use:
+  -More @{VICTORY_WINDOWS_BAR_MB='0'}
+
+The earlier smaller-window-only 1440p diagnostic run (20261127-194009-
+memory-fine) used 26.66 GiB steady private commit and 19.93 GiB working set.
+The texture-trim-only release run above used 24.75/19.94 GiB. Shorter texture
+retention mainly reduced private commit in that comparison, not resident
+RAM; those two builds differ, so it is supporting evidence rather than an
+identical-binary A/B result. The mapped-window comparison above uses one
+identical release executable.
+
+Method and limits
+-----------------
+
+Windows, i7-13700KF, RTX 5070 Ti 16 GB, 32 GB system RAM. Four-minute game
+runs through opening cutscenes into the same cell/window scene. FPS uses
+complete frames 150-210 seconds from first present; steady memory averages
+process samples at 165-210 seconds elapsed, collected every two seconds.
+The small clock offset is unchanged across comparisons. Peaks include
+loading. The game was visually inspected in the measured scene.
+
+Private commit measures backing-store demand; working set measures resident
+pages, including mapped/shared pages. Neither is VRAM, and they must not be
+added together. No forced working-set trims or OS/pagefile changes were used.
+Warm caches/background conditions can vary. These samples are not a RAM
+ceiling or proof of an FPS improvement, and do not validate a long streaming
+route or the whole game. Existing unsupported shader/read-back paths remain.
+
+20261127-200214-ram-baseline-1440 closed its window before the interval ended:
+the engine logged lifecycle suspension and exited with code 0 after about
+152.5 seconds. It is excluded, not treated as a successful timed baseline.
+
+Use and rollback
+----------------
+
+Both workspace launchers already use -LowMemory and now select this policy:
+  ../Launch-NVIDIA-V6.cmd             Series X, 1440p output
+  ../Launch-NVIDIA-V6-Lower-RAM.cmd   Series S, 1080p output
+The 1080p launcher still uses its existing separate Series S save/cache.
+
+To restore only the previous smaller-window policy, add to play-v6.ps1:
+  -More @{VICTORY_TEXTURE_KEEP=''; VICTORY_WINDOWS_BAR_MB='0'}
+Removing -LowMemory restores all standard memory settings. Explicit -More
+settings override the preset for that launch; F1 restart preserves the
+-LowMemory switch, but does not carry arbitrary -More overrides.
+
+Evidence lives outside the repository under ../performance-evidence and
+../runtime-integration/{series-s-quality,series-x-quality}/runs. Run folders
+include exact settings, engine hashes, timing/memory CSVs and exit reasons.
+test-v6.ps1 now also records the launcher hash so changed defaults can be
+distinguished even when the engine executable is identical.
+
+Validation
+----------
+
+Completed 1080p and both final 1440p runs ended at the requested four-minute
+limit. The scenes inspected had no obvious new rendering corruption. The
+per-present CSV comparisons passed continuity and interval coverage checks;
+aggregate frametime CSV counters were checked separately for continuity and
+finite values. PowerShell parsing and git diff --check passed. This pass
+changes launcher settings, metadata and documentation only; the previously
+tested release executable and Rust code are unchanged (455 tests passed in
+the prior build). Long routes and later scene transitions remain untested.

@@ -1,0 +1,141 @@
+Initial loading stalls, 27 November 2026
+=======================================
+
+Base: v2026.11.27.5 plus the local V6 integration (9a4650f).
+Target: fewer long loading stalls, without dropping draws or weakening
+resource residency, lifetime, or memory-remapping protection.
+Test host: i7-13700KF, 32 GB RAM, RTX 5070 Ti with 16 GB VRAM.
+Nothing in these tests establishes compatibility with a 16 GB RAM PC.
+
+STATUS: the parallel-creation experiment is NOT accepted for normal play.
+One repeated run showed facial rendering corruption and higher memory use.
+Its cause is not yet isolated. The previous executable has been restored.
+The subsequent deeper-play run also showed facial corruption in that
+original executable. The artifact is therefore not specific to the
+experiment; higher memory use and incomplete correctness validation still
+prevent accepting the experimental change. See deeper-gameplay.txt.
+Source builds retain exclusive creation by default; the experimental path
+requires explicit VICTORY_PARALLEL_BUFFER_CREATION=1. Normal launchers do
+not set it. No performance improvement is claimed for the active build.
+
+Diagnosis
+---------
+The previous normal 1440p run had a 5,765 ms frame during initial loading.
+It logged about 2,860 MiB of buffer copies in that burst. Pipeline wait was
+zero and DXGI Present itself took 0.23 ms. Those counters overlap across
+threads and cannot be added to explain the complete frame.
+
+A separate diagnostics build captured two built-in timelines with zero
+lost events. In the first, a 3,856 ms frame's dependency chain included
+1,781 ms inside worker jobs that prepare buffer views and 771 ms in their
+batch coordination. The active GPU portion attributed to that chain was
+only about 5.7 ms. Diagnostic overhead means this run is not a benchmark.
+
+The largest worker jobs contained thousands of waits on the buffer table's
+read/write lock. Symbols from the exact diagnostic executable/PDB resolve
+the sampled stacks to shadow::lookup, through RwLock::read_contended and
+RwLock::write_contended. Although the generic timeline label says "a
+landing's job", these were victory-views workers preparing buffer views,
+not evidence that GPU read-back was the dominant cause.
+
+lookup held the global buffer table's write lock while allocating a GPU
+resource and waiting for residency/mapping. One allocation blocked all
+other buffer lookups, including already-created, unrelated buffers.
+
+Experimental change (disabled by default)
+----------------------------------------
+Each entry has a one-time published copy and its own creation mutex.
+Independent copies can be created concurrently under the table's shared
+read lock. Requests for the same copy still allocate it exactly once.
+Failed allocations remain retryable. The read guard stays held through
+creation and publication: unregister, replacement, and in-place memory
+invalidation still need the exclusive table lock and cannot race creation.
+Existing GPU residency/mapping waits, buffer sizes and copy contents stay
+in force. This is a scheduling improvement, not a RAM-cap reduction.
+
+Validation
+----------
+Release build passed. GPU unit/integration tests: 443 passed, 36 ignored.
+Four new concurrency tests cover duplicate creation, independent entries,
+allocation failure/retry, and exclusion/reset during invalidation.
+Normal release gameplay runs are recorded separately from diagnostic runs.
+The first 1080p and 1440p tests reached the expected opening scene, with no
+obvious corruption in the inspected frames. The repeated 1080p test showed
+large white/dark patches across a character's face at about 89 seconds.
+That run is rejected as an accepted optimization result. A short original-
+binary control did not show that full-face defect in its inspected frames,
+but exact cutscene frame matching was incomplete; causality remains open.
+The experiment is therefore withheld even though its unit tests pass.
+
+Follow-up control, 27 November at 21:47-22:15 UTC: the restored original
+903AB0C4 executable showed a similar facial artifact in the opening and
+strong face texture corruption on later characters. This is additional
+baseline evidence, not proof that the experimental path is correct.
+The longer run also reached playable boating; its results and different
+pipeline-wait stalls are recorded separately in deeper-gameplay.txt.
+
+Measurements (experimental rows are not accepted improvements)
+------------------------------------------------------------
+All RAM values below are resident working set in GiB. "Lowest" describes
+one frame in the settled scene, not the separate multi-second loading gap.
+
+Run / profile                 RAM steady/peak  Avg FPS  1% low  Lowest  Loading gap
+205307 old 1080p               15.52 / 17.81     33.67    23.58   20.35    4.082 s
+213156 old 1080p repeat        14.71 / 16.16     33.27    22.87   19.84    4.259 s
+212325 experimental 1080p      14.86 / 16.55     32.19    22.22   18.96    2.910 s
+213608 experimental repeat*    15.74 / 17.59     33.28    24.35   23.27    3.592 s
+205728 old 1440p               18.67 / 21.02     29.32    17.17   16.43    5.765 s
+212740 experimental 1440p      18.66 / 21.07     29.62    17.27   15.83    5.273 s
+
+* Facial artifact observed; all experimental rows remain unapproved for
+normal play. A brief UI capture occurred inside the experimental 1440p
+scene window, adding another limitation to its small FPS difference.
+The immediately adjacent old/new 1080p runs reduced the loading gap 15.7%,
+but private commit increased from 20.05 to 20.61 GiB steady (22.28 to
+22.63 GiB peak). The earlier experimental 1080p run had 20.54 / 22.58 GiB
+private commit. There is no demonstrated RAM reduction or broad FPS gain.
+No build/trace collection was run alongside these measured gameplay runs.
+
+Limits and next bottlenecks
+--------------------------
+The loading pause is not eliminated. Copying/preparing streamed assets,
+GPU resource creation, and the residency/mapping waits remain. The global
+mapping-fence queue is another candidate for profiling after this change;
+coalescing waits must prove that every new resource is mapped before use.
+Disabling those waits is not an acceptable optimization: this codebase
+records device losses when new GPU address mappings were not ready.
+
+This change does not remove the guest assets or their CPU/GPU shadow
+copies. The 16 GB goal needs actual allocation/duplication reductions,
+including enough room for Windows. A lower sampled resident working set
+alone is insufficient, especially if private commit has not fallen.
+
+Reports
+-------
+scripts/report-v6.ps1 includes process resident RAM, private commit, average
+FPS, 1% low FPS, and lowest single-frame FPS. It separates the settled scene
+(150-210 seconds after first present) from the first 90 seconds, which
+include menus/loading, and reports the whole-run worst frame. Early-run
+average FPS is strongly influenced by fast menu frames, not gameplay speed.
+RAM steady averages use 165-210 seconds after process launch; peaks include
+loading. Lowest single-frame FPS is 1000 / frame duration in milliseconds,
+not a sustained frame rate. Frame generation is off in all comparisons.
+
+The 1080p profile is Series S with DLSS Quality; 1440p is Series X with DLSS
+Quality. Their detail settings also differ, so comparing those rows does
+not isolate resolution alone. No Windows pagefile or security settings,
+unsafe copy shortcuts, or forced working-set trimming were used.
+
+Evidence files (workspace, outside the source tree)
+-------------------------------------------------
+performance-evidence/loading-timeline.40.json and .txt
+performance-evidence/loading-timeline.48.json and .txt
+performance-evidence/victory-loading-diagnostic.exe and .pdb
+performance-evidence/loading-concurrency-tests.log
+performance-evidence/loading-gpu-tests.log
+performance-evidence/loading-gated-gpu-tests.log
+runtime-integration/<profile>/runs/<run>/ram-fps-report.json and .txt
+
+The timeline trace is emulator instrumentation, not a kernel page-fault or
+disk trace. WPR could not start under the current Windows permissions;
+paging or storage contributions elsewhere have therefore not been ruled out.

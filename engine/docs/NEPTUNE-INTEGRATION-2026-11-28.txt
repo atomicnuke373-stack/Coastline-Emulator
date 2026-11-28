@@ -1,0 +1,139 @@
+Neptune comparison and local integration — 28 November 2026
+
+Source: https://github.com/zm0kiemedia/Neptune_VI
+Reviewed revision: b900c6467c17b488dc448cf7f81ecb248f6b0573
+Latest commit timestamp checked: 26 November 2026, 01:25:26 UTC.
+GitHub releases API returned no releases. The bundled original Neptune
+notes describe the 25 November evening build. A source update is not a
+published binary release.
+
+Our base: 6637bfc798077a371aae71f07043d3d9b1eede18, the tested V6 integration
+of VIctory-NVIDIA v2026.11.28.01. This is a separate local worktree/branch,
+neptune-integration. Neither prior build nor the main save is replaced.
+
+Scope and decision
+------------------
+Repository-wide inventory of tracked Rust, HLSL, configuration and scripts:
+201 Neptune files versus 274 in our base; 40 common files match, 126 common
+files differ, and 35 Neptune paths have no same-named counterpart. Names
+alone do not establish a missing feature. Review focused on the 22 Neptune
+commits, unique components and differences in rendering, texture layouts,
+shader translation, memory ownership, synchronization and launch settings.
+This is not a claim of exhaustive game compatibility or a line-by-line
+formal verification of both emulators.
+
+Keep our newer base. Neptune's older GPU/shader implementation is not a
+safe wholesale replacement for the current synchronization, layout and
+translation fixes. Their published FPS was measured in different scenes
+and on different hardware; it is not a matched comparison against us.
+
+Implemented
+-----------
+1. Small-texture span queries: stop before making an inverted BTreeMap
+   range when a texture/mip span is smaller than the 4096-byte header.
+   Tests cover tiny, empty, reversed, saturated and ordinary ranges.
+   Adapted from Neptune commit 7efb355.
+
+2. Additional GFX10.3 XOR texture addressing: generated Addrlib pattern
+   tables, pipe/bank addressing, and CPU tile/detile copies. Preserve our
+   newer size validation, overflow checks, depth-stride checks, short-read
+   rules, non-XOR cached tables and optimized ordinary copy runs.
+   Adapted from the Neptune base with its AMD/XTP attribution retained.
+   Share XOR tables across layouts instead of storing 168 bytes per clone.
+   Readback selects Series S or X from the actual emulated console, unlike
+   Neptune's hard-coded Series X. Unsupported MSAA/4KB_R_X are rejected
+   before readback allocations. This extends feedback/CPU-readback support;
+   it does not replace the GPU texture uploader or prove a visible fix for
+   every black surface. Resource defaults use base pipe/bank swizzle zero.
+
+3. Compiled shader bytecode reclamation, VICTORY_DROP_DXIL=1: retain shader
+   metadata, release cached DXIL after pipeline creation, reload from the
+   translation cache when another pipeline needs it. Arc references protect
+   concurrent driver calls and rectangle-geometry generation. A failed
+   reload can be retried. Tests cover release during another build, failed
+   reload, and eight simultaneous requests sharing one reload. Off by
+   default in the library; enable explicitly when evaluating RAM savings.
+   This is adapted from Neptune's pipeline memory work. Cumulative bytes
+   released are not physical-RAM savings; use measured resident/private
+   memory, and watch reload counts for a performance tradeoff.
+
+4. Sampled GPU command timings, VICTORY_GPU_TIME=1 (diagnostics builds),
+   VICTORY_GPU_TIME_EVERY=30 by default. Adapted from Neptune 6cc42d5 using
+   our existing labels. No new fence waits or DRED requirement. Read results
+   only after a host list's final submission completes, at reset. Bounded
+   pool of 64 heaps, 1024 timestamps per list, bounded labels/aggregation;
+   clear recycled results to avoid abandoned-list stale readings. Stop
+   timing at the cap instead of charging the unmeasured tail to one draw.
+   This measures intervals between markers, including intervening work;
+   partial samples are not per-frame totals or isolated shader durations.
+   Off during FPS comparisons. Neptune's unfenced global timestamp ring
+   was not imported.
+
+Already covered, or newer here
+-----------------------------
+* Thin multithreaded command recording; asynchronous submissions; relay
+  copy queues; parallel copyback; write-watch journaling and asking ranges
+  together. Our current journal already batches nearby 8 MiB gaps and
+  bounds requests to 1 GiB. Neptune's 64 MiB heuristic is not automatically
+  better on this CPU and workload.
+* Batched indirect draws and reused clamped records: our indirect/batch.rs
+  also maintains aggregate work budgets and scratch-resource transitions.
+* Old texture held until replacement ready: VICTORY_SHOW_NEW_LATER, with
+  newer alias/lifetime protections in our resource and descriptor code.
+* Ocean texture feedback: texback supports the formats already enabled in
+  the launcher; the newly ported XOR addressing closes a distinct gap.
+  Water/swimming/boats require an actual outdoor test before claiming fixed.
+* Lighting: our ambient estimate follows scene radiance, rooms, lamps and
+  time, with air/specular controls. Neptune's sky-derived constant lighting
+  and reflection clamps are older approximations. Neither establishes
+  working full ray tracing.
+* Float64 water shader operations, wave64 support, descriptor raw data,
+  mesh/vertex linking: present in newer translator paths here. Copying older
+  emit modules over them would lose fixes and validation.
+* Texture pools, resource eviction, idle list/allocator reclamation,
+  staging budgets and packed small allocations: already covered by newer
+  resource/pool/memory-stack code. Neptune's RAM32 settings were designed
+  around 32 GB, with the original build targeting 64 GB.
+* Agility/Windows 10 support, frametime output, on-screen diagnostics,
+  screenshots and input helpers: existing equivalents. No need for a
+  second overlay, pixel renderer or SDK loader.
+* Our launch scripts already isolate data/cache/config and control settings.
+  Preserve the current test scripts and FPS/RAM reporting.
+
+Not imported as an unverified optimization
+------------------------------------------
+* CLAMP_AFTER_WRITER: rewrites the title's argument buffer in place, learns
+  records across frames, and then executes them raw. It is not equivalent
+  to our bounded scratch-copy batching. Its per-record sanitizer does not
+  retain our aggregate budget semantics. Needs a separate correctness and
+  performance experiment, not a blind merge of the advertised FPS gain.
+* UM_TEXLOOK: skipping texture hashes using epochs can miss writes outside
+  notifications. Our diagnostic run actually logs texture changes without
+  write notifications; keep the existing initial/hot periodic checks.
+* UM_COALESCE_KB: copying unchanged gaps needs proof that every byte has a
+  current CPU copy and cannot overwrite a newer GPU result. Our current
+  relay/inflight tracking differs; no extra-gap uploads enabled.
+* CARD_WINDOW_UPLOAD: removes the persistent CPU side of transient windows
+  and changes their refresh/lifetime contract. Not a drop-in pool change
+  for our newer pending-flight and merge-under-writes logic.
+* NAN_GUARD: globally replaces NaNs/infinities in typed stores/colour output;
+  typed integer payloads and legitimate IEEE special values make this an
+  emulation-semantic change. No observed matched artifact justifies enabling
+  it here. Do not trade undefined-looking pixels for silent data changes.
+* DirectStorage stale-handle timeouts, raw/unchecked indirect modes, broad
+  skipped-copy/guard switches and old pool settings: do not override newer
+  synchronization or known-bad local experiments without an isolated test.
+* Heap census and overlays: existing cheap telemetry avoids the expensive
+  full memory census previously associated with stalls.
+* UM hardware spike tools are research probes, not runtime improvements;
+  current in-place/WARP/hardware probes already cover related mechanisms.
+* Discord presence is an unrelated external integration and is not added.
+
+Validation and limits
+---------------------
+See the workspace performance-evidence files and final report for exact
+build hashes, test totals, run settings and measured outcomes. Tests use
+separate copied benchmark data. A 32 GB PC with an RTX 5070 Ti 16 GB does
+not prove a usable 16 GB system, especially at 1440p. Opening-cell results
+do not prove completion of the prologue or whole-game rendering quality.
+No repository, release, issue or public fork was published.

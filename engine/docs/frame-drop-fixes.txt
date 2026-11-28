@@ -1,0 +1,195 @@
+Frame-drop investigation and fixes, 28 November 2026
+===================================================
+
+Local only. No publication. Base: v6-integration at 3504220.
+Host: i7-13700KF, 32 GB RAM, RTX 5070 Ti with 16 GB VRAM.
+The target remains a usable 16 GB RAM PC; these tests do not establish that.
+
+Confirmed findings
+------------------
+Initial loading: the buffer table's write lock covers host allocation,
+residency and mapping. Other threads cannot even find an existing buffer
+until that allocation finishes. Earlier symbol-resolved waits and the new
+40-second trace confirm the bottleneck. The new trace's 5430.1 ms title
+frame dependency chain includes 2342.35 ms creating buffer copies, 789.38 ms
+in worker jobs and 481.04 ms in worker coordination. These are timeline
+chain estimates, not a sum of the overlapping per-present CSV counters.
+Title-present boundaries in this trace are not identical to completed
+DXGI-present boundaries in frames.csv, especially with async submission.
+
+Gameplay cleanup: drops-control-late-timeline.215.txt captures a 76.2 ms
+title frame, including 30.76 ms in completed command-list destruction and
+6.30 ms in texture-resource cleanup. This identifies the concrete work
+inside the earlier 38.40 ms undivided cleanup span. The new substage spans
+separate these costs from texture staging, upload pools and buffer windows.
+
+Compiler starvation: slow_limit() used the CPU's unrestricted default
+worker count rather than VICTORY_PIPELINE_WORKERS or the limited-RAM cap.
+On this 24-logical-processor machine it permitted four speculative slow
+compiles even with only two general workers configured. Both workers could
+then be occupied when a newly requested draw needed another pipeline.
+The correction limits slow speculation to a quarter of the actual pool,
+at least one; two workers now allow one speculative slow compile. It does
+not increase worker count, shorten waits, skip draws or alter shaders.
+This is a confirmed scheduling defect, not proof that every previous river
+stall had that cause. The earlier river run still needs a matched replay.
+
+Other costs remain: texture refresh, command recording, and GPU submission
+bursts above 40 ms. A 56.1 ms frame included 20.25 ms generating statistics;
+additional substage timings narrowed this to the copy/memory report:
+23.06 ms in the 221-second capture and 19.80 ms in the 224-second capture.
+The live-buffer count took only 0.03 ms; it was not the cause. The full
+resource census walks every texture under locks and computes footprints
+even for textures without host copies. Routine diagnostics now report
+process RAM and system headroom without that census. Set
+VICTORY_MEMORY_CENSUS=1 for the full object census/address-space diagnostics,
+with their measured overhead. Per-present FPS and the external RAM samples
+remain enabled independently.
+There is no kernel scheduling/page-fault trace, so unmeasured time must not
+be labeled disk I/O, paging, or a driver defect without further evidence.
+
+Changes
+-------
+VICTORY_BUFFER_CREATION_READERS=1 keeps a shared table guard and uses one
+global creation mutex. New allocations remain serialized while published
+copies can be read. Removal, replacement and invalidation still require
+the exclusive table guard. Failed creation is retryable. The broader
+parallel-allocation experiment stays off. This new mode is also opt-in.
+
+VICTORY_ASYNC_LIST_RELEASE=1 schedules cold completed host-list and unused
+translator-list cleanup on one dedicated worker. Under memory pressure it
+also releases unused upload/scratch chunks there. The queue contains only
+a wake-up, with capacity one, never batches of retained resources. The
+worker selects expired entries under their existing pool locks and drops
+them outside those locks. GPU completion, idle age, reserve and batch
+limits are unchanged. Failed worker creation/disconnection falls back to
+synchronous cleanup. Live or submitted lists are not eligible.
+The final trace places a 14.25 ms upload-buffer release on victory-cold-lists;
+the submitting thread spent 0.006 ms scheduling cleanup. Texture-resource
+cleanup still took 8.00 ms on the submitting thread in that capture.
+System commit pressure was real: one loading sample logged only 594 MiB
+of remaining commit capacity despite 11270 MiB of free physical memory.
+No OS or pagefile settings were changed.
+
+The compiler limit uses the actual configured pool in every build.
+Diagnostic waits of at least 50 ms now record the title frame, pipeline
+key, wait duration/budget, queue state and readiness. This will identify
+which pipelines are missing on a subsequent river replay.
+
+The full-frame auditor also supports bounded tests without route.jsonl.
+It leaves UTC, scene observations and per-frame RAM alignment unknown in
+that case. It does not substitute process launch for first present.
+Every interval over 50 ms is exported, with full threshold counts and
+overlapping associated counters. A counter flag is not exclusive causality.
+
+Matched opening-scene results
+-----------------------------
+                            1080p control -> fixed       1440p control -> fixed
+Average FPS                 30.59 -> 30.61                28.42 -> 28.98
+1% low FPS                  17.89 -> 24.19                17.37 -> 19.79
+Lowest single-frame FPS     13.53 -> 22.53                12.77 -> 16.84
+Worst frame, ms             73.92 -> 44.39                78.34 -> 59.39
+Frames over 50 ms            17 -> 0                      25 -> 7
+Frames over 100 ms           0 -> 0                       0 -> 0
+Steady resident RAM, GiB     14.61 -> 13.71                16.79 -> 17.01
+Steady private commit, GiB   19.43 -> 19.41                22.84 -> 22.66
+Peak resident RAM, GiB       16.39 -> 15.24                19.05 -> 18.85
+Peak private commit, GiB     21.44 -> 21.32                24.57 -> 24.20
+Worst loading interval, s    5.44 -> 4.64                  5.88 -> 5.32
+
+The main gain is smoother lows, especially at 1080p, not a large increase
+in average FPS. The 1080p resident reduction is 0.91 GiB, but private commit
+is almost unchanged; this is not evidence of a similar reduction in
+committed memory. At 1440p, steady resident RAM increased slightly. A 16 GB
+whole PC remains unproven: even the 1080p process peaked at 15.24 GiB
+resident and 21.32 GiB private commit, before accounting for Windows and
+other applications. No working-set trimming or OS settings were used.
+
+Method: one final paired 60-second opening-cell window per resolution,
+150-210 seconds from first present, with no movement/camera input in the
+window. UI observations were before that window. FPS = frames / elapsed
+time; 1% low = 1000 / mean of the slowest ceil(1% of frames); lowest FPS =
+1000 / the worst single present interval, not the lowest one-second average.
+RAM steady means average samples at process age 165-210 seconds; peaks
+include loading but stop at process age 210 seconds. Those clocks are
+different and are not presented as exact per-frame RAM correlations.
+Loading is reported separately using the worst interval in the first
+90 seconds from first present. It is excluded from the gameplay FPS table.
+These are bounded trials, not repeated statistical estimates or a complete
+game replay. Later traversal can have different costs and cache behavior.
+
+1080p uses Series S detail and 1440p uses Series X detail, both DLSS Quality
+with frame generation off. Cross-resolution differences include detail
+settings. Both sides use two pipeline workers, a 4 GiB buffer-window cap,
+one staging spare, lazy backs, 5-second idle expiry, heap reclaim, soft
+views, panel off and the same warm profile caches. Control has readers=0,
+async release=0, memory census=1. Fixed has readers=1, async release=1,
+memory census=0. The comparison measures the combined changes, not their
+individual FPS contributions. Both sides already include the compiler
+worker-limit correction, so that correction's performance benefit is not
+quantified here. Broader parallel buffer creation remains off throughout.
+
+The 1440p control used the preceding binary with the same synchronous
+cleanup path. The final candidate adds scratch release inside the opt-in
+background worker. Both 1080p runs use the identical final binary. An
+earlier 1440p intermediate candidate is retained in the summary but is
+not substituted for the final candidate when reporting its better low.
+Detailed 1440p timeline captures start after 215 seconds, outside both
+measurement windows. The 1080p pair has no timeline capture configured.
+
+Final run directories, relative to runtime-ram-next/after:
+series-s-quality/runs/20261128-003901-drops-final-control-1080
+series-s-quality/runs/20261128-004319-drops-final-candidate-1080
+series-x-quality/runs/20261128-002315-drops-final-control-1440
+series-x-quality/runs/20261128-003419-drops-final-candidate2-1440
+
+Direct trace confirmation after fixes: the 221-second final reclaim trace
+places the 14.247 ms scratch release on victory-cold-lists, while scheduling
+on victory-submit takes 0.006 ms. Its texture cleanup still costs 7.995 ms.
+The 224-second final capture has a 0.91 ms copy report; the control's
+221-second capture had a 24.71 ms report. Background list destruction can
+still exceed 100 ms. Moving it off submission does not eliminate driver
+work or prove there is no cross-thread driver contention.
+
+Remaining work
+--------------
+Initial loading still contains multi-second gaps. Buffer creation and
+worker coordination have been identified; the narrower read-access mode
+does not remove the allocation cost. Some intervals contain unspanned
+time, which remains unattributed. Texture cleanup still spends about
+7-11 ms on the submitter, and GPU/recording bursts remain. Those resource
+lifetimes need separate review before more cleanup can safely move off
+submission. The river's earlier pipeline stalls need a matched traversal
+using the new pipeline-key diagnostics before claiming them resolved.
+All frames over 50 ms are retained in each run's all-slow-frames.csv and
+frame-drop-audit.json; recording every slow frame is not proof that every
+cause has been isolated. This patch does not fix every hitch in the game.
+
+Activation and validation
+-------------------------
+The tested optional settings are enabled in
+scripts/play-v6-memory-experiment.ps1, the isolated experimental 1080p
+launcher. It also explicitly disables the broader parallel-allocation
+mode and the diagnostic panel. Normal launchers retain opt-in defaults
+for shared buffer readers and asynchronous resource release. The actual
+worker-count correction and cheaper routine memory reports are default
+code fixes. VICTORY_MEMORY_CENSUS=1 restores full diagnostic reporting.
+
+496 diagnostic GPU tests passed, 36 ignored; release diagnostics build
+passed. New tests cover shared-table readers with serialized creation,
+bounded nonblocking cleanup while destruction is stalled, and preservation
+of a worker for requested pipelines with a two-worker pool.
+All final runs have zero engine ERROR lines and ended at their test limit.
+That is a bounded smoke test, not proof of all-game visual correctness.
+The frame-auditor fixtures pass with and without route anchors. All 11
+original main-save files match the pre-test SHA256 manifest. Tests use
+isolated old opening-scene saves; no new Chapter 1 save is claimed.
+
+Final diagnostics executable SHA256:
+B2BDA91FBBF751999830151ABB5C63499DDDCAD8F565C92C08616AE1020B3E0E
+Installed at target/release/victory.exe, with an exact executable/PDB backup
+in performance-evidence/victory-drops-reclaim.exe and .pdb outside this repo.
+Evidence also includes drops-final-summary.json, frame-drop-comparison.png,
+drops-reclaim-tests.txt, drops-reclaim-build.txt, detailed timeline files,
+drops-final-save-verification.json, and frame-drop-fixes-manifest.json.
+Nothing was pushed or published.

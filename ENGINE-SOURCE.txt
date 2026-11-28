@@ -1,0 +1,20 @@
+The engine/ directory is an exact source snapshot of the local measured
+VIctory-NVIDIA / Neptune integration at revision:
+b33896bcb23c8b791143877003b16c3004dd2346
+
+All 316 source files were exported from that revision and checked against the
+corresponding source archive in the local Coastline 0.1.0 preview. It contains
+the existing engine tests, integration notes, attribution and licence.
+
+Upstream NVIDIA fork: https://github.com/trustno1-coder/VIctory-NVIDIA
+Neptune source reviewed: https://github.com/zm0kiemedia/Neptune_VI
+
+The original preview engine executable has SHA256:
+EA8E3FDC065D85F1AECC57A19509773A38659B1E24D429D4105888281D140C64
+That executable is not stored in this repository. A local rebuild may have a
+different binary hash because build paths and toolchain conditions differ.
+
+The original engine asset policy contains one explicit exception for the
+BCPack format's constant tables. See engine/docs/asset-policy.md. No further
+game assets, executable files, extracted shaders, screenshots or caches have
+been imported. New unvalidated GPU experiments are outside this snapshot.

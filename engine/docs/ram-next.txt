@@ -1,0 +1,125 @@
+Further RAM reduction, 27 November 2026
+======================================
+
+Target: a practical 16 GB RAM PC at 1080p/1440p. Test host remains a
+32 GB i7-13700KF PC with an RTX 5070 Ti and 16 GB VRAM. A low process
+working set alone does not establish whole-machine 16 GB compatibility.
+
+Implementation
+--------------
+VICTORY_LAZY_BACK=1: internal translated lists acquire their next host
+command list at Reset rather than immediately after submission. Previously
+an idle recording retained an empty replacement and its driver's allocator.
+Every internal stream starts with Reset. Public title lists retain their
+old behavior. Submitted work keeps independent Detached ownership until
+GPU completion; only the existing completed-list pool supplies reuse.
+Repeated submission without another recording remains empty. Off by default.
+
+VICTORY_BACK_IDLE_MS=5000: expire unused internal translated lists after
+five seconds, retaining 64 for bursts and releasing at most 64 per sweep.
+This previously unbounded pool is separate from the completed host-list
+pool controlled by VICTORY_LIST_IDLE_MS. Destruction occurs outside its
+lock. Queued or actively translated recordings cannot enter this pool.
+Off by default; positive values are clamped to 1000..300000 ms.
+
+VICTORY_STAGING_SPARES=1: cap fully unused texture-upload blocks in system
+RAM at 64 MiB instead of 512 MiB. Live uploads and the existing 2500 ms
+reuse delay remain protected. The cap is stored on the pool itself so
+ordinary allocation cannot restore the larger VRAM-based allowance.
+Accepts 0..8 blocks; absent/invalid values retain 8, larger values cap at 8.
+The maximum spare-cache reduction is 448 MiB, not a promised process saving.
+
+Validation
+----------
+447 GPU library tests passed, 36 ignored, none failed. New coverage checks
+deferred Reset, resubmission, independent lifetime of detached work, public
+list behavior, bounded expiry and preservation of live/resting upload pieces.
+Release-with-diagnostics build used for scripted input and memory counters.
+The diagnostic controls themselves remain off unless explicitly requested.
+
+Evidence is under ../runtime-ram-next and ../performance-evidence.
+Tests use copies of the earlier opening save and caches. The user's
+Prologue autosave and normal profile data are untouched.
+
+Excluded trials
+---------------
+20261127-231932-ram-next-before-1080: non-diagnostics build, stopped early;
+it differed from the established benchmark build. No steady comparison.
+20261127-232444-ram-control-1080: pipeline warm-up; the default 150-210 s
+window still contained compilation stalls (14.67 FPS, 1% low 1.92, lowest
+1.87; 14.77 GiB steady RAM, 15.52 peak). It reached about 34 FPS later.
+Worst loading frame 6109.4 ms. Retained as loading evidence, excluded from
+warm steady-state comparisons. Two compilation workers trade loading speed
+for memory and should not be assumed adequate with cold pipelines.
+
+Measured warm comparisons
+------------------------
+1080p, Series S, DLSS Quality, frame generation off, stationary cell-window
+scene. FPS interval 150-210 seconds after first present; RAM 165-210 seconds
+after process launch. Peak includes loading; samples every two seconds.
+Both use the previous memory profile (soft views, 4 GiB mapped-window
+allowance, two pipeline workers, 5 s completed-list expiry, heap reclamation).
+The candidate adds the three changes described above.
+
+                        RAM GiB         FPS average / 1% low / lowest
+Control / 232942         15.30 / 16.69    29.36 / 18.43 / 15.75
+Candidate / 233555       14.80 / 16.54    30.59 / 17.65 / 12.52
+RAM columns: steady / peak. Private commit: control 20.00 / 21.80 GiB;
+candidate 19.54 / 21.36 GiB. Loading worst frame: 6107.4 / 5628.1 ms.
+This saves 0.50 GiB steady RAM but only 0.15 GiB peak. Average FPS rose,
+while the low-FPS figures worsened. This is not a frame-pacing improvement
+claim, and a single pair does not isolate each of the three changes.
+The candidate's worst scene frame was 79.875 ms: pipeline wait 0, submit
+wait 0, CPU preparation 15.583 ms, copyback 3.399 ms, Present 0.231 ms.
+The remaining time is not attributed by these counters; no paging cause
+has been established. No scene frame exceeded 100 ms in either run.
+
+1% low = 1000 / mean of the slowest ceil(1%) frame times. Lowest =
+1000 / longest frame, an instantaneous equivalent, not a sustained rate.
+The process alone still peaks above 16 GiB, before Windows and other apps.
+The 16 GB target remains unmet.
+
+1440p, Series X, DLSS Quality, frame generation off, same stationary scene.
+Final paired FPS interval 230-290 seconds; RAM 245-290 seconds. The later
+interval was set before candidate completion to exclude its screenshot
+check near 211 seconds and allow settling; both reports use that interval.
+
+                        RAM GiB         FPS average / 1% low / lowest
+Control / 234012         18.16 / 20.14    27.87 / 17.75 / 15.57
+Candidate / 234543       17.97 / 20.27    28.02 / 15.30 /  9.58
+Private commit: control 23.49 / 25.13 GiB; candidate 23.03 / 24.94 GiB.
+Loading worst frame: 7599.7 / 6312.3 ms (0.132 / 0.158 FPS equivalent).
+The 0.19 GiB resident saving and 0.46 GiB commit saving are modest. Peak
+resident RAM INCREASED by 0.13 GiB, and the 1% low fell about 14%; the
+candidate had a 104.353 ms gameplay frame. This is an unsuitable trade-off
+for the normal 1440p preset. No improvement in worst-frame pacing is claimed.
+That worst frame reported no pipeline or submit wait, 15.337 ms CPU
+preparation, 3.511 ms copyback and 0.229 ms Present. Its remaining time
+is unassigned by these counters; the optimization is not proven to have
+caused that individual hitch.
+
+Disposition and limits
+----------------------
+The three controls remain OFF/default in the normal presets. They are
+enabled only by the existing 1080p memory-experiment wrapper, whose prior
+two-worker / 4 GiB mapped-window assumptions also remain experimental.
+No 1440p memory wrapper is provided after the adverse result. The controls
+remain available for further controlled investigation. No forced working-set
+trim, reduced resolution/detail, shorter GPU lifetime or skipped pipeline
+wait was introduced. The parallel-buffer-creation experiment stays off.
+
+Both candidates and controls finished at their bounded test limits. The
+four logs contain no ERROR lines or host-command-list reset failures. The
+opening scene was visually inspected. This is one pair per resolution;
+long-session correctness, leak behavior and actual 16 GB hardware remain
+untested. Per-frame counters do not identify all CPU/scheduling time, and
+no paging trace was taken. Private commit fell by about 0.46 GiB at both
+resolutions, but the requested practical 16 GB target is still unmet.
+
+Candidate executable SHA-256 (release with diagnostics):
+B8E14005E50A657F8510083BA99B067B68905257C444ACDCDDC37A8F4B2F8101
+1080p control used 9F0A990D0EEFCF363102AE07878B51CBB82F9E49A0A0C4907D7B1C854447197A:
+it had the first two controls disabled, before deferred allocation was added.
+1440p control used the candidate executable with all three controls disabled.
+The previous normal executable (903AB0C4...) is preserved outside the repo
+as performance-evidence/victory-before-ram-next.exe. Nothing was published.

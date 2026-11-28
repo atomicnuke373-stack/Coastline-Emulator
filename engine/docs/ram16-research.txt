@@ -1,0 +1,169 @@
+16 GB RAM investigation, 27 November 2026
+=======================================
+
+Target: practical use on a 16 GB RAM PC; GPU/VRAM not yet known.
+Test host: i7-13700KF, 32 GB RAM, RTX 5070 Ti with 16 GB VRAM.
+The pre-update experiments below do NOT establish 16 GB compatibility.
+Normal 1080p/1440p launch settings remain unchanged.
+Later loading work is recorded in loading-stalls.txt. Its parallel-buffer
+experiment is withheld after a rendering defect and provides no proven RAM
+reduction; the previous executable was restored.
+
+Before upstream v2026.11.27.5
+---------------------------
+All opening-scene runs lasted four minutes, DLSS Quality, frame generation
+off. FPS covers complete frames 150-210 seconds after first present.
+RAM is the process resident working set, averaged 165-210 seconds; peak
+includes loading. Private commit and host headroom are also saved in the
+run evidence; resident RAM alone is not the whole machine's memory cost.
+
+                                      RAM GiB      Avg FPS  1% low  Lowest
+1080p current LowMemory, 195802         15.75        32.76    23.92   21.30
+1080p candidate, 203424                14.75        32.88    23.50   20.43
+1080p candidate repeat, 204439          14.89        33.17    24.41   18.18
+1440p current LowMemory, 200552          18.56        25.72     8.06    1.93
+1440p repeat, 201038                     17.94        26.53    14.70   14.03
+
+1% low = 1000 / average of the slowest ceil(1%) frame times. Lowest FPS =
+1000 / longest frame time, an instantaneous equivalent, not a sustained
+rate. Loading has multi-second gaps and is reported separately in JSON.
+
+Candidate peak RAM was 16.31 GiB, then 16.26 GiB on repeat, before allowing
+for Windows. Peak private commit was 21.56 / 21.71 GiB. It still fails the
+16 GB target. The 4 GiB mapped upload allowance relies on spare VRAM and
+must not be assumed to behave the same on an unknown smaller GPU.
+
+Candidate script: scripts/play-v6-memory-experiment.ps1, outside-repo
+Launch-NVIDIA-V6-Memory-Experiment.cmd. This uses Series S 1080p LowMemory,
+soft mapped views, 4 GiB GPU upload allowance, two pipeline workers, cold
+list expiry after five seconds and optional free Windows heap cache
+reclamation once a minute. WC_BAR is OFF. Arbitrary More overrides do not
+survive the launcher's F1 preload restart; close and relaunch the experiment
+wrapper to restore them. The normal launchers retain their own settings.
+
+Changes retained for investigation
+---------------------------------
+VICTORY_LIST_IDLE_MS: off by default. Expire only completed recycled lists,
+keep 64 for bursts, destroy at most 64 per sweep outside the pool lock.
+VICTORY_HEAP_RECLAIM=1: off by default. Background HeapOptimizeResources
+requests release of unused LFH pages. No forced working-set trimming.
+Observed calls took 9-13 ms and returned modest commit amounts; concurrent
+allocations affect before/after counts. This is not a multi-GiB fix alone.
+The benchmark now records total physical RAM and host free RAM/commit.
+
+Experimental WC_BAR had a readback-policy bug: it mapped small buffers
+which normally require readback, but the mapped path skipped it. Eligibility
+now requires the existing no-readback policy and size threshold. The first
+unfixed experiment (202245, 34.96 FPS) is excluded as an optimization claim:
+its draw count was different. The corrected mapped variant ran 29.14 FPS,
+1% low 21.72, lowest 17.23, steady RAM 14.55 GiB and peak 16.42 GiB. Rejected
+as the default because it costs performance and still exceeds the target.
+The sparse-level/in-place trial (203857) was worse: 17.39 FPS, 1% low 10.35,
+lowest 8.55, peak RAM 21.15 GiB, peak private commit 30.00 GiB. Rejected.
+
+The best candidate has two consistent timing runs but was not directly
+visually inspected; the corrected WC_BAR trial was inspected and showed the
+expected opening scene. Timing alone does not certify rendering correctness.
+
+Frame-drop evidence
+-------------------
+1440p run 200552, frames 9550/9551: 516.826 / 498.364 ms. Pipeline wait
+counters were 500.159 / 947.066 ms; DXGI Present 0.266 / 0.294 ms and no
+swap-chain resize. Pipeline wait totals can overlap across threads and are
+not additive wall-clock components. This strongly identifies pipeline
+preparation as the source of those half-second hitches. The repeat had no
+such hitch in the measured window. Other slow 1440p frames show 18-38 ms
+waiting for GPU submissions, plus CPU preparation and readback. These are
+different from the pipeline hitches. The multi-second loading gaps are not
+fully attributed by the available counters. No paging trace was collected,
+so blaming every drop on RAM/pagefile activity would be unsupported.
+
+Validation before upstream update: 435 GPU library tests passed, 36 ignored;
+release build passed. Engine SHA-256:
+3A84430F610E6A4E93D9C4FA988AD791C5F75533157E92F88083E9B4CA25E4DF
+Baseline engine: 9FD66FAB1613AD713461B89F418C6B37290BAA9A60D623FBFF370870AAB2BAD8
+Raw evidence: ../runtime-integration/*/runs and ../performance-evidence.
+
+Upstream update
+---------------
+v2026.11.27.5 points to f3534e6b09f113e369c3ade2a13ff3d711ce0cf1.
+It includes descriptor padding normalization and an ownerless view cap to
+stop a reported long-session memory leak, early upload address reservations
+and failure throttling, audio convolutions, VICTORY_HOME, and D3D12 startup
+compatibility. Integrated locally in merge a61314c; measurements below are
+separate from the pre-update numbers above. Four-minute runs cannot validate
+a 70-minute leak.
+https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.27.5
+https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation
+https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-heap_optimize_resources_information
+
+Completed v2026.11.27.5 integration checks
+---------------------------------------
+Updated executable SHA-256 (all three runs below):
+903AB0C420E190BD62B72B93FEDC6D27BE7BED6413DF38CD16778EA26BD1242E
+
+                              RAM GiB       Average   1% low   Lowest
+Profile / run time           steady / peak    FPS       FPS     FPS
+1080p LowMemory / 205307       15.52 / 17.81   33.67     23.58    20.35
+1440p LowMemory / 205728       18.67 / 21.02   29.32     17.17    16.43
+1080p experiment / 210149      14.68 / 16.01   32.37     24.75    23.55
+
+Private commit, steady / peak GiB: 1080p 20.26 / 22.24;
+1440p 23.85 / 25.90; experiment 19.66 / 21.26.
+RAM peaks are sampled every two seconds; a shorter transient may be missed.
+No frames above 100 ms in any of these three 150-210 second scene windows.
+Whole-run worst frames, including loading, were respectively 4081.6 ms
+(0.245 FPS equivalent), 5765.3 ms (0.173 FPS), and 4477.7 ms (0.223 FPS).
+Those loading gaps are real and are not included in the scene averages.
+
+The new 1440p run's worst scene frame was 60.869 ms, with 29.362 ms of GPU
+submission waits, 16.489 ms CPU preparation and zero pipeline wait. It is
+different from the previous half-second pipeline hitches. The update did
+not reproduce those hitches in this short window; this does not prove that
+pipeline hitches have been eliminated on new scenes or cold caches.
+
+1080p normal settings saved about 0.23 GiB steady versus run 195802. The
+experiment saved another 0.84 GiB versus the updated normal profile, at
+about 4% lower average FPS in this run. Its 1% low was higher, but one new
+run is not enough to establish a general frame-pacing improvement. 1440p's
+average FPS improved against the earlier two runs, while RAM was slightly
+higher than their range. Keep the memory experiment separate from defaults.
+
+The 16 GB target remains UNMET: the experimental process alone peaked at
+16.01 GiB, leaving no room for Windows, other processes, or a smaller GPU's
+shared-memory needs. Nothing here certifies 16 GB support at either output
+resolution. All measurements are on the 32 GB / 16 GB VRAM test host.
+Larger savings require work on live buffer mirrors and resource/driver
+allocations, with correct lifetime and synchronization, followed by tests
+on actual 16 GB hardware. The new leak fix also needs a long-session check.
+
+All three updated runs ended at their four-minute limit, had zero ERROR
+lines and zero Present-cleanup warnings, and showed the expected opening
+scene on visual inspection. No game input during measured windows. Saves
+and caches were reused within each profile; these are not cold-cache tests.
+The original V6 source/install and its save set remain separate.
+
+Validation: 480 tests passed (439 GPU, 13 core, 22 CLI, 2 CLI integration,
+4 DSP); 36 GPU tests ignored and 181 unrelated HLE tests filtered out.
+Release build passed. PowerShell parsing, a synthetic FPS outlier check,
+per-present continuity and aggregate CSV counter/finite-value checks passed.
+Warnings from upstream remain; no claim of a warning-free build.
+
+Reports and rollback
+--------------------
+scripts/test-v6.ps1 automatically writes ram-fps-report.json and .txt after
+completed tests of at least 220 seconds with a complete 150-210s interval.
+scripts/report-v6.ps1 -RunDir <run directory> reports existing evidence.
+The reports include average FPS, 1% low, worst-frame FPS, RAM, private
+commit, host RAM headroom and the worst loading/whole-run frame separately.
+Scene matching still requires visual inspection; incomplete intervals are
+refused. The lowest FPS is always labelled as a single-frame equivalent.
+
+Workspace launchers: Launch-NVIDIA-V6.cmd (1440p),
+Launch-NVIDIA-V6-Lower-RAM.cmd (1080p), and the separate
+Launch-NVIDIA-V6-Memory-Experiment.cmd. Their normal settings are unchanged;
+the executable now includes the upstream update plus local V6 changes.
+Previous executable: ../performance-evidence/victory-before-v2026.11.27.5.exe
+(3A84430F hash above). Older standard executable:
+../performance-evidence/victory-before-deep-ram.exe (9FD66FAB hash above).
+Nothing published or pushed.

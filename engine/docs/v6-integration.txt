@@ -1,0 +1,140 @@
+VIctory-NVIDIA + V6 integration
+=============================
+
+Base: trustno1-coder/VIctory-NVIDIA
+Initial comparison: ca9c75cd6d59b04a096746b313baed986608e63a
+Latest incorporated upstream: f3534e6b09f113e369c3ade2a13ff3d711ce0cf1 (v2026.11.27.5)
+Branch: v6-integration
+
+This branch keeps the NVIDIA fork's translator, Streamline/DLSS and frame
+generation paths, F1 menu, F3 panel, native launcher, memory management,
+software page views and I/O modes. Selected corrections are adapted from
+the installed AnyXboxX Launcher V6 combined source tree. Existing upstream
+licensing and credits apply; this is an integration, not a new emulator.
+
+The later upstream commit appeared during this work. Its Windows 10 D3D12
+runtime support, F1 preload repair, FSR download helper, native-launcher
+warm-up restart and mod-DLL notice have also been merged. These features
+remain upstream implementations; the bounded comparison wrapper runs with
+frame generation off and does not request a warm-up restart.
+
+The next update, 0cef07e, adds the optional MFG Unlocker download/load path
+and F1 option for older RTX cards. It has also been merged. The option stays
+off; this integration did not download or execute that third-party mod.
+That upstream update contains no RAM-reduction change.
+
+Changes carried over
+--------------------
+
+* BCPack: completed entropy lanes no longer consume the remaining lanes'
+  bytes at the end of a compressed block. Synthetic BC1 regression included.
+* Shader cache: entries have a key-bound checksum, damaged/wrong entries
+  are repaired, concurrent fills are serialized per stripe, and a failed
+  cache write does not discard a successfully translated gameplay shader.
+  Explicit warming reports write failures. The key uses the translator's
+  automatically discovered switches and host facts, distinguishing unset
+  from empty switch values. NVIDIA's precompile/translation APIs remain.
+* Frame waits: concurrent callers consume different ticks; unchanged
+  intervals preserve phase and rate changes wake waiting callers. NVIDIA's
+  millisecond/microsecond overrides, zero interval, timer log and counters
+  remain. The 60-FPS-only V6 override is superseded by NVIDIA's FPS control.
+* GameInput: history navigation follows the shared device stream, orders
+  timestamp ties and detects evicted neighbours of retained cursors.
+  Tests include NVIDIA's mouse alongside keyboard and controllers.
+  DualSense, one-pad mode and F1 input suppression remain.
+* XG: mip-tail mode/position reporting and array subresource tiling fixes;
+  optional VICTORY_XG_DLL comparison/service support. No Microsoft DLL is
+  included. The external-library comparison requires a locally supplied
+  DLL; ordinary synthetic layout tests do not need one.
+* DirectStorage: queued reads retain their file object through worker
+  completion, including after the title releases its reference. Dropped
+  pending reads release it. NVIDIA's newer file-handle/overlapped/direct
+  read implementation is preserved.
+* Measurements: VICTORY_FRAME_LOG writes V6-compatible per-present CSV.
+  VICTORY_FRAMETIME_DUMP writes a smaller summary schema for the counters
+  available in this base. Both measure intervals between successful DXGI
+  presents and exclude the time before first present. Later loading is
+  included and is reported separately from the settled scene. CPU/worker counters overlap in wall time;
+  they are attribution clues, not additive slices of a frame.
+* The two upstream indirect-budget tests now check the selected REST
+  behavior. The default still allows valid work after an oversized record.
+
+Running
+-------
+
+Build using the repository's pinned Rust toolchain:
+  cargo build --release --locked -p victory
+
+The normal launch wrapper:
+  pwsh -File scripts/play-v6.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+
+Add -LowMemory for smaller shared-memory copies at the same picture settings.
+The local Launch-NVIDIA-V6.cmd enables it. Omit it to restore upstream's
+window sizes. See performance-review.txt for measured memory/FPS trade-offs.
+Add -SeriesS to use the title's Series S settings and a separate profile;
+that changes output/detail as well as memory demand.
+
+It uses %LOCALAPPDATA%\victory-nvidia-v6\series-x-quality by default,
+with separate data, cache, settings and runs folders. Pass -RuntimeRoot to
+choose another root and -StreamlineDir to reuse an existing NVIDIA SDK.
+Use the upstream SDK download helper if Streamline is not installed.
+No existing saves are moved or imported automatically. Copy only the
+saves/storage subfolders from an existing profile into this profile's
+data/<title-id> directory (for example data/7952987A) while neither instance
+is running if you want the same state.
+
+Options include -SeriesS, -Dlss, -FrameGen and -FrameGenX. Use -FrameGenReady
+to reserve FG resources while off for live F1 switching; otherwise enable it
+at startup with -FrameGen. The default is
+Series X, 1440p output, DLSS Quality, frame generation off. F1 choices are
+stored independently for each console/DLSS profile. The native upstream
+launcher remains available too.
+
+Bounded test, with logs, engine hash, separate settings and frame generation off:
+  pwsh -File scripts/test-v6.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -Seconds 240
+  pwsh -File scripts/stop-v6.ps1
+
+The stop helper only stops the recorded test worker's matching engine;
+it does not stop other builds. The test schedules Enter after 15 seconds.
+If a profile/loading prompt needs a later confirmation, append 'Enter 1'
+to that run's keys.txt. A test is an opening-scene smoke test, not proof of
+full-game playability. Keep the game foreground for timing comparisons.
+
+Compare explicitly selected scene windows in compatible per-present logs:
+  pwsh -File scripts/compare-v6.ps1 -BeforeCsv before\frames.csv -AfterCsv after\frames.csv -BeforeStartSeconds 120 -AfterStartSeconds 120 -DurationSeconds 60
+
+Frame generation is not counted as rendered FPS. The helper validates
+continuous timing rows and reports actual coverage, percentiles and stalls.
+
+Integration decisions
+---------------------
+
+The V6 desktop launcher and its renderer-selection UI are not transplanted;
+the wrappers supply independent profiles, test stopping and CSV comparison
+around NVIDIA's own launcher/menu. Its old rendering-check binaries cannot
+validate this new source; use freshly built workspace tests instead.
+V6's scene-marker/screenshot route UI is not part of this branch. NVIDIA's
+diagnostics capture/replay remains available in its diagnostics build.
+
+V6's shared texture upload arena and older DirectStorage scheduler are not
+copied wholesale over NVIDIA's newer memory, submission and I/O design.
+An absent switch or a large source diff is not proof that an optimization
+is absent. Any further transplant needs an isolated reproducer/measurement.
+
+Verification and limits
+-----------------------
+
+See the accompanying local integration evidence for test counts, executable
+hashes and bounded runtime results. Strict upstream CI linting currently
+fails on pre-existing warnings (the first is texture.rs operator precedence);
+ordinary all-feature Clippy completes. Do not describe strict CI as green.
+The original NVIDIA snapshot also fails two indirect-budget tests without
+VICTORY_INDIRECT_REST=1; those expectations are corrected on this branch.
+
+The initial NVIDIA smoke test reached roughly 27-30 rendered FPS in the
+indoor sequence, with DLSS Quality and no frame generation. That is not a
+controlled speedup over V6: scenes, cache state, focus and settings differed.
+The tracker percentage, complete story, ray tracing and frame generation
+have not been independently verified by these tests.
+
+The subsequent local performance pass is documented in performance-review.txt.

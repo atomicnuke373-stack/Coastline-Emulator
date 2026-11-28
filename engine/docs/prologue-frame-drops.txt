@@ -1,0 +1,221 @@
+Prologue continuation and captured-frame audit, 27 November 2026
+===============================================================
+
+Progress and save status
+------------------------
+Reached Chapter 1, Gone Fishing: playable package collection and the later
+"Catch up to the plane" river objective. Package pickups were observed.
+Boat navigation repeatedly hit banks/piers, causing in-game failures and
+retries. One offered Skip Checkpoint was explicitly used at 22:44:25 UTC.
+This is not an uninterrupted or fully completed mission run.
+
+Saving later progress is NOT complete. Save Game was disabled during the
+mission. Load Game showed only "(Autosave) Prologue (2%)", dated 11/27/26
+22:04, with the prison-counsellor description. No Chapter 1 save appeared.
+All 11 save/profile files are byte-identical to the previous 22:15 backup.
+Reaching Chapter 1 in memory does not establish a completed-prologue save.
+
+The existing save was preserved in another SHA256-verified, 11-file backup.
+The capture was stopped deliberately at about 22:57:56 UTC; worker exit -1
+reflects that owned-process stop, not an observed engine crash. Further
+boat/checkpoint progress was not saved. Original installed-game saves were
+not overwritten. Nothing was published or pushed.
+
+Build and method
+----------------
+Both audited runs used the unchanged normal executable from V6 source
+9a4650f, including upstream v2026.11.27.5:
+903AB0C420E190BD62B72B93FEDC6D27BE7BED6413DF38CD16778EA26BD1242E
+The experimental parallel buffer-creation path was not running.
+Host: i7-13700KF, 32 GB RAM, RTX 5070 Ti with 16 GB VRAM.
+Series S / 1080p output, DLSS Quality, LowMemory; frame generation off.
+No deeper 1440p or actual 16 GB-PC test was performed in these two runs.
+Different routes/cache states prevent treating them as an optimization A/B.
+
+Every recorded interval was checked for positive finite timing, sequential
+frame numbers and agreement between frame duration and elapsed time.
+scripts/audit-frame-drops.py exports EVERY frame over 50ms to CSV, with all
+original counters, phase, surrounding route notes and nearest RAM sample.
+It also lists every cluster of frames over 100ms. Whole-run counts include
+menus, loading, cutscenes, idle observations and retries. Menus exceeding
+120 FPS must not be treated as gameplay speed.
+
+Some route notes describe intended movement, not successful movement.
+River notes initially said "return route" or "marina"; the map corrected
+the objective to "Catch up to the plane". Menus/recovery/collisions are
+labelled separately. Snapshots and an idle/window-state interval are part
+of this exploratory capture. Exact action-to-frame timing is not video.
+
+Captured run              Minutes   Frames   >50ms  >100ms >250ms >500ms >1s
+21:47 deeper gameplay       27.60     59,572  1,594     419    164     66    1
+22:19 continuation          38.82    106,377    871     200     67     22    1
+Both                       66.42    165,949  2,465     619    231     88    2
+
+These are slow present intervals. Omitted draws are a separate correctness
+issue; they are not the same thing as the slow frames counted above.
+
+RAM and FPS
+-----------
+RAM is process resident working set in GiB, not whole-PC usage or VRAM.
+Private commit is separate and must not be added to working set. RAM was
+sampled every two seconds; shorter peaks can be missed. Lowest FPS means
+1000 / longest individual frame, not a sustained rate. The 1% low is the
+inverse mean of the slowest ceil(1%) frame durations. Windows are seconds
+after first present, and include idle observation between bounded inputs.
+RAM alignment uses median UTC/present anchors; the continuation's anchor
+spread was 0.129 seconds, below its two-second sampling interval.
+
+Run / scene window              RAM mean/peak  Avg FPS  1% low  Lowest  Worst ms
+Earlier prison, 138-440          15.64 / 16.45   37.09     5.24    1.70    589.4
+Earlier robbery, 572-889         18.28 / 19.10   30.20     9.84    2.10    475.9
+Earlier boat, 1220-1460          15.96 / 16.24   33.43     8.41    1.87    535.9
+Continuation intro,180-340       15.15 / 15.92   31.53    10.34    3.39    295.0
+Package approach,350-620         14.87 / 14.94   31.70    19.17    5.90    169.5
+Package navigation,840-965       15.14 / 15.22   33.05    18.26   10.38     96.4
+Confirmed pickup,1075-1135       14.80 / 14.84   32.65    18.86   11.48     87.1
+Package after retry,1320-1430    14.92 / 14.95   33.47    19.56   10.94     91.4
+River after skip,1548-1660       15.16 / 15.25   28.85     8.14    1.96    509.7
+
+Continuation whole-run peaks: 17.85 GiB resident, 23.53 GiB private commit;
+minimum available host physical RAM: 5.29 GiB. Package-approach private
+commit was 20.49 GiB mean / 20.82 peak; river was 21.27 / 21.49 GiB.
+Earlier whole-run peaks: 20.17 GiB resident and 25.50 GiB private commit.
+The practical 16 GB target remains unmet at 1080p. Resolution alone does
+not remove CPU-side assets, mirrors, driver allocations or compile work.
+
+What happened, and where
+------------------------
+1. River entry/bend: strong evidence of pipeline-availability stalls.
+
+All 11 frames above 100ms in the 1548-1660s river window have large pipeline
+waits. Ten occur around the small bridge and left bend; one is later along
+the river. Continuation frame 68825 at 1557.410s took 509.684ms, logging
+500.317ms pipeline wait, 16.170ms preparation, no submission wait and only
+0.277ms inside DXGI Present. Frame 69017 at 1564.618s took 443.262ms with
+845.051ms pipeline wait. Frames 69025-69027 took 401.308, 140.377 and
+400.150ms while pipeline counters were 392.864, 500.412 and 500.856ms.
+
+pipeline/make.rs::ready queues unavailable pipelines and waits. Its default
+wait_budget is 500ms per title frame, shared across threads; a separate
+screen-pass category can wait longer. The half-second pattern is consistent
+with that policy. Counters overlap across threads and may cross present
+boundaries: 845ms is NOT added to the 443ms frame. Earlier boat stalls show
+the same pipeline-associated pattern.
+
+Caching already works: startup loaded a 28,146,718-byte host library and
+2,670 early-pipeline keys, with eight compiler workers. The last save held
+2,778 early keys and a 29,659,286-byte library. New scenes still introduce
+work. Improve existing prewarm/cache coverage and scheduling rather than
+proposing caching as a missing feature. Measure queue delay, creation/load
+time and first use per pipeline key. Simply shortening the wait can cause
+ready to return no pipeline and omit the draw; that is not an accepted fix.
+
+2. Initial loading: a different resource-preparation bottleneck.
+
+Continuation frame 6699 at 42.861s took 4,825.818ms: pipeline wait 0,
+preparation 729.629ms, submission wait 0, Present 0.241ms. The previous
+run's initial gap was 4,564.078ms. Available per-frame counters do NOT
+explain the entire gap. Calling all of it shader compilation, GPU rendering
+or paging would be unsupported.
+
+Separate exact-binary diagnostic traces previously located major loading
+work in buffer-view workers blocked by the global buffer-table lock,
+resource creation and residency/mapping preparation. A 3.856s traced frame
+included 1.781s of view-worker jobs and 0.771s of batch coordination; its
+attributed active GPU part was about 5.7ms. See loading-stalls.txt for the
+evidence and diagnostic-overhead caveat. This supports the improvement
+target, not complete attribution of these new loading gaps.
+
+3. Submission/completion and readback delays also occur.
+
+Continuation frame 10831 at 174.209s took 619.2ms with 593.6ms submission
+wait and zero pipeline wait. Frame 7876 at 84.005s took 558.1ms with 533.9ms
+submission wait. That counter includes fence and landing/completion waits
+(host.rs::SUBMISSION_US[1]); it does not prove useful GPU execution occupied
+the whole interval. Frame 9987 at 133.876s took 567.5ms with 563.4ms
+preparation and 551.7ms copyback, which overlap. Trace dependencies before
+changing batching/readback; removing required waits risks incorrect output.
+
+4. Menu/resume and checkpoint transitions have their own pauses.
+
+The continuation's three largest non-initial gaps were about 766, 764 and
+750ms around navigation pause/resume and save-list inspection. They logged
+zero pipeline wait, roughly 142-146ms preparation and sub-millisecond
+Present; their remaining latency is unattributed. They are retained in the
+audit and not presented as ordinary river gameplay. Collisions, failure
+screens and checkpoint reloads are likewise retained and labelled.
+
+5. Normal river FPS has significant CPU preparation cost between hitches.
+
+At 22:45:00-02 UTC the engine logged about 30.8ms per frame in submission
+preparation, including 9.1-9.4ms refreshing resource ranges. Of roughly
+12,841-13,796 refresh operations, 11,744-12,681 were already known to copy
+nothing. It reported 8.4-8.7ms GPU idle behind the submitting thread and
+73-75% busy by its own queue-clock measure. This is not external GPU
+telemetry, but identifies CPU refresh/dispatch overhead as a steady-FPS
+target. The GPU is not universally saturated. The summary's "0.0 on the
+GPU" field is a wait counter, not zero GPU work.
+
+Attribution limits
+------------------
+Of all 619 >100ms frames, a reproducible flag (counter at least the larger
+of 25ms or 40% of frame duration) marks 211 with pipeline waits, 151 with
+submission/completion waits, 25 with preparation, 2 with copyback and 1
+with DXGI Present. Flags overlap. 235 have no counter meeting the threshold.
+This is an association rule, NOT an exclusive causal partition. Every slow
+frame remains in all-slow-frames.csv, including those without attribution.
+No scheduling/page-fault/disk trace accompanied these normal long runs, so
+paging/storage contributions remain unproven. RAM reduction is valuable,
+but RAM has not been established as the cause of every drop. No error-level
+log lines appeared; warnings and omitted rendering work did.
+
+Prioritized improvements
+------------------------
+1. Pipeline readiness: identify late keys, prioritize imminent scene demand,
+   and verify warm-cache coverage on the SAME river route. Preserve screen
+   passes and count omitted draws alongside timings. Existing early queues
+   and slow-job throttling need measurement before changing worker counts.
+2. Submission preparation: profile the many no-copy refreshes, then coalesce
+   duplicate checks within a safe memory-generation interval. Preserve
+   write-watch, mapping invalidation, in-flight writes and descriptor
+   lifetime. Validate visual output as well as preparation time.
+3. Loading critical sections: safely reduce global allocation-lock duration.
+   The existing per-entry parallel-creation experiment remains off because
+   higher memory use and incomplete correctness validation prevent adopting
+   it. Bound concurrent creation and preserve publication/map-fence ordering.
+   This scheduling change alone does not remove multi-GiB asset duplication.
+4. Actual RAM savings: measure live allocations by owner (guest pages,
+   CPU/GPU mirrors, textures, upload/readback pools, completed command lists,
+   driver allocations). Reduce reconstructible duplicates; expire only
+   completed and unreferenced resources. Validate resident/private peaks,
+   VRAM budget and hard faults on actual 16 GB hardware. A 28-30 MB cache
+   file cannot explain away the multi-GiB gap. More GPU-upload memory is
+   not a universal answer while target VRAM is unknown.
+5. Correctness: the normal binary showed rectangular sky/cloud patches,
+   coloured vegetation and distorted pause backgrounds. Earlier continuous
+   play showed face corruption; inspected fresh-load faces were cleaner.
+   Causality remains unresolved. Logs also report unimplemented pipeline
+   methods at slots 0x218/0x1c8 and omitted ray-tracing passes lacking a
+   structure builder. Completing these paths may add work; omitted rendering
+   must not be credited as an FPS gain. Collision damage to the boat is not
+   used as evidence of a graphics bug.
+
+Evidence and validation
+-----------------------
+Relative to the parent workspace:
+runtime-integration/series-s-quality/runs/20261127-214743-deeper-gameplay-1080/
+runtime-integration/series-s-quality/runs/20261127-221901-prologue-completion-1080/
+  frames.csv, process.csv, engine.log, route.jsonl, run.json, stop.json
+  manual-stop.json, validation.json, deeper-play-report.json/.txt
+  all-slow-frames.csv, frame-drop-audit.json/.txt
+performance-evidence/audit-phases-deeper.json, audit-phases-continuation.json
+performance-evidence/prologue-continuation-phases.json
+performance-evidence/river-fps-crosscheck.json
+performance-evidence/prologue-save-preserved-20261127-225800/manifest.json
+
+The river window independently matched scripts/compare-v6.ps1: 3,230 frames
+over 111.959317s, 28.849765 FPS, 8.144679 1% low and 509.684ms worst.
+CSV/cluster counts reconcile with both full captures; input SHA256s are
+recorded in each audit. No Rust code, executable or launch setting changed
+for this report. The Python audit was exercised on both real captures.
+Outstanding gameplay work: finish the boat mission and verify a new save.
