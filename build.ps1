@@ -13,6 +13,7 @@ $arguments += '/resource:' + (Join-Path $PSScriptRoot 'art\sunset.jpg') + ',Coas
 $arguments += '/resource:' + (Join-Path $PSScriptRoot 'preset.env') + ',Coastline.preset'
 $arguments += Join-Path $PSScriptRoot 'Launcher.cs'
 $arguments += Join-Path $PSScriptRoot 'Dependencies.cs'
+$arguments += Join-Path $PSScriptRoot 'ShaderPreparation.cs'
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed.' }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Coastline.exe.config') -Destination $Output -Force

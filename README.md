@@ -9,11 +9,14 @@ This repository contains **source code and original launcher artwork only**. Gam
 - A native `Coastline.exe` launcher built from the C# and XAML in this repository.
 - The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `b33896bcb23c8b791143877003b16c3004dd2346`.
 - Play story, remembered local game location, 1080p and 1440p profiles, automatic DLSS Quality when available, and memory-saving defaults.
+- A saved **30-240 FPS limit** in Settings, defaulting to **60 FPS**, including for older settings files. It applies at the next game start, including startup screens.
 - **Emulator setup** on the home screen downloads official supporting software, with separate choices for playing and building from source.
 - **Multiplayer — Coming soon**, displayed as a disabled placeholder. Multiplayer is not implemented.
 - Separate Coastline saves and settings, shared saves between resolution profiles, and separate shader caches.
 
 The launcher closes after handing off to the emulator and prevents another start of the same packaged engine while it is running.
+
+**Prepare cached shaders** in Settings compiles pipelines recorded by previous sessions for the selected profile, using the same engine path and shader options as Play. This can move compilation caused by relocating the emulator ahead of gameplay. It uses two workers, displays progress, saves a local log, and can be cancelled without leaving its compiler children running. There are no shader downloads. A new profile needs a play session first; previously unseen scenes, resource loading and GPU stalls still need separate work. Preparation does not save other settings edits.
 
 ## Emulator setup
 
@@ -46,7 +49,7 @@ Preferences, logs, saves and caches are under `%LOCALAPPDATA%\Coastline`. Previo
 
 ## Validation and current limits
 
-The launcher passed **37 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, profile selection and invalid-file handling. Dependency downloads passed **29 additional checks** covering redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. All three official installers were also downloaded and verified without running them. The original relocated local ZIP started the real engine and reached its opening player-selection screen; the launcher exited after handoff.
+The launcher passed **76 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, FPS cap migration and persistence, shader preparation and child-process cancellation, profile selection and invalid-file handling. Dependency downloads passed **29 additional checks** covering redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. All three official installers were also downloaded and verified without running them. The original relocated local ZIP started the real engine and reached its opening player-selection screen; the launcher exited after handoff.
 
 ```powershell
 .\test.ps1 -EvidenceRoot "$env:TEMP\Coastline-tests"

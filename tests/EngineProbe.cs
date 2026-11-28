@@ -8,6 +8,15 @@ internal static class EngineProbe
     public static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--wait") { Console.WriteLine("READY"); Console.Out.Flush(); System.Threading.Thread.Sleep(30000); return 0; }
+        if (args.Length != 0 && args[0] == "warm" && Environment.GetEnvironmentVariable("VICTORY_TEST_WARM") == "cancel")
+        {
+            var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location,"--wait") {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true});
+            child.StandardOutput.ReadLine();
+            File.WriteAllText(Environment.GetEnvironmentVariable("VICTORY_TEST_CHILD_PID"),child.Id.ToString());
+            Console.WriteLine("Preparing fixture shaders"); Console.Out.Flush();
+            System.Threading.Thread.Sleep(30000); return 0;
+        }
+        if (args.Length != 0 && args[0] == "warm" && Environment.GetEnvironmentVariable("VICTORY_TEST_WARM") == "fail") return 7;
         Console.WriteLine("ARGCOUNT=" + args.Length);
         for (int i = 0; i < args.Length; i++) Console.WriteLine("ARG" + i + "=" + Encode(args[i]));
         foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())

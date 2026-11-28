@@ -4,6 +4,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -20,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Coastline Emulator")]
 [assembly: AssemblyProduct("Coastline Emulator")]
 [assembly: AssemblyDescription("Coastline native Windows emulator launcher")]
-[assembly: AssemblyVersion("0.1.1.0")]
-[assembly: AssemblyFileVersion("0.1.1.0")]
+[assembly: AssemblyVersion("0.1.2.0")]
+[assembly: AssemblyFileVersion("0.1.2.0")]
 
 namespace Coastline
 {
@@ -32,6 +33,8 @@ namespace Coastline
         public string Resolution = "1080p";
         public bool AutomaticDlss = true;
         public bool LowMemory = true;
+        public int FpsLimit = 60;
+        public static int ValidFps(int value) { return value >= 30 && value <= 240 ? value : 60; }
         public Preferences Copy() { return (Preferences)MemberwiseClone(); }
         public static Preferences Load(string root)
         {
@@ -47,6 +50,8 @@ namespace Coastline
                 p.Resolution = (string)x.Element("Resolution") == "1440p" ? "1440p" : "1080p";
                 p.AutomaticDlss = (string)x.Element("AutomaticDlss") != "false";
                 p.LowMemory = (string)x.Element("LowMemory") != "false";
+                int fps;
+                p.FpsLimit = Int32.TryParse((string)x.Element("FpsLimit"), NumberStyles.Integer, CultureInfo.InvariantCulture, out fps) ? ValidFps(fps) : 60;
                 return p;
             }
         }
@@ -57,7 +62,7 @@ namespace Coastline
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var doc = new XDocument(new XElement("Coastline", new XAttribute("version", "1"),
                 new XElement("Game", Game), new XElement("Streamline", Streamline), new XElement("Resolution", Resolution),
-                new XElement("AutomaticDlss", AutomaticDlss ? "true" : "false"), new XElement("LowMemory", LowMemory ? "true" : "false")));
+                new XElement("AutomaticDlss", AutomaticDlss ? "true" : "false"), new XElement("LowMemory", LowMemory ? "true" : "false"), new XElement("FpsLimit", ValidFps(FpsLimit))));
             try
             {
                 doc.Save(temp);
@@ -169,7 +174,9 @@ namespace Coastline
             env["VICTORY_MENU_CONSOLE"] = p.Resolution == "1440p" ? "series-x" : "series-s";
             env["VICTORY_MENU_RES"] = "1440";
             env["VICTORY_MENU_FRAMEGEN"] = "0";
-            env["VICTORY_MENU_FPS"] = "1000";
+            int fpsLimit = Preferences.ValidFps(p.FpsLimit);
+            env["VICTORY_MENU_FPS"] = fpsLimit.ToString(CultureInfo.InvariantCulture);
+            env["VICTORY_FRAME_INTERVAL_US"] = ((int)Math.Ceiling(1000000.0 / fpsLimit)).ToString(CultureInfo.InvariantCulture);
             env["VICTORY_MENU_FG_TYPE"] = "auto";
             if (p.Resolution == "1440p") env["VICTORY_NATIVE_1440P"] = "1";
             if (p.LowMemory)
@@ -197,6 +204,7 @@ namespace Coastline
         private readonly string engine;
         private bool busy;
         private CancellationTokenSource setupCancellation;
+        private CancellationTokenSource shaderCancellation;
         public Launcher(string root)
         {
             this.root = Path.GetFullPath(root);
@@ -232,16 +240,18 @@ namespace Coastline
             };
             Control<Button>("Back").Click += delegate { if (!busy) HideSettings(); };
             Control<Button>("Save").Click += delegate { SaveSettings(); };
+            Control<Slider>("FpsLimit").ValueChanged += delegate { Text("FpsLimitLabel", ((int)Control<Slider>("FpsLimit").Value).ToString(CultureInfo.InvariantCulture) + " FPS"); };
             Control<Button>("BrowseGame").Click += delegate { BrowseGame(); };
             Control<Button>("BrowseDlss").Click += delegate { BrowseDlss(); };
             Control<Button>("DownloadDlss").Click += async delegate { await DownloadDlss(); };
+            Control<Button>("PrepareShaders").Click += async delegate { await PrepareShaders(); };
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — preview 0.1.1\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: b33896bcb23c\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — preview 0.1.2\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: b33896bcb23c\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
-                if (busy) { e.Cancel = true; Text("SettingsStatus", "Please wait for the current operation to finish."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }
+                if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }
             };
             RefreshHome();
             if (error != null) Text("HomeStatus", error);
@@ -250,7 +260,7 @@ namespace Coastline
         private void RefreshHome()
         {
             Text("HomeStatus", File.Exists(preferences.Game) ? "Your game is selected. Ready when you are." : "Choose your local game when you press Play.");
-            Text("ResolutionStatus", preferences.Resolution + " · " + (preferences.AutomaticDlss && Engine.FindDlss(preferences, root).Length != 0 ? "DLSS Quality" : "Game upscaling"));
+            Text("ResolutionStatus", preferences.Resolution + " · " + Preferences.ValidFps(preferences.FpsLimit) + " FPS cap · " + (preferences.AutomaticDlss && Engine.FindDlss(preferences, root).Length != 0 ? "DLSS Quality" : "Game upscaling"));
         }
         private void ShowSetup()
         {
@@ -323,6 +333,8 @@ namespace Coastline
             Control<ComboBox>("Resolution").SelectedIndex = draft.Resolution == "1440p" ? 1 : 0;
             Control<ComboBox>("Upscaling").SelectedIndex = draft.AutomaticDlss ? 0 : 1;
             Control<CheckBox>("LowMemory").IsChecked = draft.LowMemory;
+            Control<Slider>("FpsLimit").Value = Preferences.ValidFps(draft.FpsLimit);
+            Text("FpsLimitLabel", Preferences.ValidFps(draft.FpsLimit).ToString(CultureInfo.InvariantCulture) + " FPS");
             Text("SettingsStatus", ""); RefreshDlss();
             Control<Grid>("MainSurface").Visibility = Visibility.Hidden;
             Control<Border>("SettingsPanel").Visibility = Visibility.Visible;
@@ -367,6 +379,7 @@ namespace Coastline
                 draft.Resolution = Control<ComboBox>("Resolution").SelectedIndex == 1 ? "1440p" : "1080p";
                 draft.AutomaticDlss = Control<ComboBox>("Upscaling").SelectedIndex == 0;
                 draft.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
+                draft.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
                 draft.Save(root); preferences = draft.Copy(); HideSettings(); Text("HomeStatus", "Settings saved.");
             }
             catch (Exception ex) { Text("SettingsStatus", ex.Message); }
@@ -398,6 +411,42 @@ namespace Coastline
             {
                 busy = false; Control<Button>("Play").IsEnabled = true; Control<Button>("Settings").IsEnabled = true; Control<Button>("Setup").IsEnabled = true;
                 Text("PlayLabel", "Play story"); Text("HomeStatus", ex.Message);
+            }
+        }
+        private async Task PrepareShaders()
+        {
+            if (shaderCancellation != null) { shaderCancellation.Cancel(); Text("SettingsStatus", "Stopping shader preparation…"); return; }
+            if (busy) return;
+            if (Engine.IsRunning(engine)) { Text("SettingsStatus", "Close the game before preparing shaders."); return; }
+            try
+            {
+                var selected = draft.Copy();
+                selected.Resolution = Control<ComboBox>("Resolution").SelectedIndex == 1 ? "1440p" : "1080p";
+                selected.AutomaticDlss = Control<ComboBox>("Upscaling").SelectedIndex == 0;
+                selected.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
+                selected.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
+                var start = Engine.BuildStart(engine, selected, root, true);
+                if (!ShaderPreparation.HasCachedPipelines(start)) { Text("SettingsStatus", "No cached shaders for this profile yet. Play once, then return here."); return; }
+                busy = true; shaderCancellation = new CancellationTokenSource();
+                foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = false;
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit" }) Control<Control>(name).IsEnabled = false;
+                Control<Button>("PrepareShaders").Content = "Cancel preparation";
+                Text("SettingsStatus", "Preparing cached shaders with two workers. Your game will not start during preparation.");
+                string log = Path.Combine(root, "logs", "shader-preparation-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
+                var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("SettingsStatus", line); });
+                int exit = await ShaderPreparation.RunAsync(start, log, progress, shaderCancellation.Token);
+                if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open logs for details.");
+                Text("SettingsStatus", "Preparation finished. New scenes may still need shaders; see the preparation log for any failures.");
+            }
+            catch (OperationCanceledException) { Text("SettingsStatus", "Preparation cancelled. Completed shader work is kept."); }
+            catch (Exception ex) { Text("SettingsStatus", ex.Message); }
+            finally
+            {
+                if (shaderCancellation != null) { shaderCancellation.Dispose(); shaderCancellation = null; }
+                busy = false;
+                foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = true;
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit" }) Control<Control>(name).IsEnabled = true;
+                Control<Button>("PrepareShaders").Content = "Prepare cached shaders";
             }
         }
         private async Task DownloadDlss(bool fromSetup = false)

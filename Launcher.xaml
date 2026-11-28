@@ -37,7 +37,7 @@
           <TextBlock Text="C" FontFamily="Arial Black" FontWeight="Black" FontSize="40" Foreground="{StaticResource Accent}" Margin="0,-5,15,0"/>
           <StackPanel><TextBlock Text="COASTLINE" FontSize="23" FontWeight="Bold"/><TextBlock Text="EMULATOR / NVIDIA" FontSize="11" Foreground="{StaticResource Muted}" Margin="1,3,0,0"/></StackPanel>
         </StackPanel>
-        <TextBlock Text="PREVIEW 0.1.1" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
+        <TextBlock Text="PREVIEW 0.1.2" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
       </Grid>
       <Grid x:Name="Home" Grid.Row="1">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -84,7 +84,13 @@
             <StackPanel Grid.Column="2"><TextBlock Text="Upscaling" FontWeight="SemiBold" Margin="0,0,0,8"/><ComboBox x:Name="Upscaling" AutomationProperties.Name="Upscaling"><ComboBoxItem Content="Automatic · DLSS Quality if available"/><ComboBoxItem Content="Game upscaling"/></ComboBox></StackPanel>
           </Grid>
           <TextBlock Text="1080p uses the lighter console profile. 1440p uses the higher-detail profile." Foreground="{StaticResource Muted}" FontSize="12" Margin="0,9,0,20" TextWrapping="Wrap"/>
+          <Grid MaxWidth="590" HorizontalAlignment="Left" Width="590" Margin="0,0,0,8"><TextBlock Text="Frame rate limit" FontWeight="SemiBold"/><TextBlock x:Name="FpsLimitLabel" Text="60 FPS" HorizontalAlignment="Right" Foreground="{StaticResource Accent}" FontWeight="SemiBold"/></Grid>
+          <Slider x:Name="FpsLimit" Minimum="30" Maximum="240" Value="60" TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="10" Width="590" HorizontalAlignment="Left" AutomationProperties.Name="Frame rate limit in FPS"/>
+          <Grid Width="590" HorizontalAlignment="Left" Margin="0,5,0,0"><TextBlock Text="30 FPS" FontSize="11" Foreground="{StaticResource Muted}"/><TextBlock Text="240 FPS" HorizontalAlignment="Right" FontSize="11" Foreground="{StaticResource Muted}"/></Grid>
+          <TextBlock Text="60 FPS by default. Lower the limit for steadier pacing. Applies on your next launch; a cap cannot remove loading pauses." Foreground="{StaticResource Muted}" FontSize="12" Width="590" HorizontalAlignment="Left" TextWrapping="Wrap" Margin="0,8,0,20"/>
           <CheckBox x:Name="LowMemory" Content="Use memory-saving defaults" Foreground="#FFF4E9" IsChecked="True" Margin="0,0,0,22"/>
+          <Button x:Name="PrepareShaders" Content="Prepare cached shaders" HorizontalAlignment="Left" Padding="14,10"/>
+          <TextBlock Text="After playing once, prepare shaders before your next session to reduce compilation pauses. Useful after an update or moving Coastline. May take several minutes; new scenes can still stutter." Foreground="{StaticResource Muted}" FontSize="12" Width="590" HorizontalAlignment="Left" TextWrapping="Wrap" Margin="0,8,0,20"/>
           <TextBlock Text="NVIDIA DLSS support" FontWeight="SemiBold" Margin="0,0,0,8"/>
           <TextBlock x:Name="DlssStatus" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,0,0,9" TextWrapping="Wrap"/>
           <StackPanel Orientation="Horizontal"><Button x:Name="DownloadDlss" Content="Download from NVIDIA" Margin="0,0,12,0"/><Button x:Name="BrowseDlss" Content="Use existing files…"/></StackPanel>

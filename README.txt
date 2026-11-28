@@ -1,4 +1,4 @@
-COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.1 PREVIEW
+COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.2 PREVIEW
 
 Extract the whole ZIP to a folder, then open Coastline.exe.
 Press Play story and choose game_scarlett_master.exe from your own local game
@@ -11,6 +11,19 @@ are available; otherwise it uses the game's own upscaling. Download from NVIDIA
 fetches optional DLSS support through the included engine, or Use existing files
 lets you select sl.interposer.dll from an existing NVIDIA Streamline folder.
 No NVIDIA binaries are included in this ZIP.
+
+FRAME RATE AND SHADER PREPARATION
+Settings has a 30-240 FPS slider, saved between launches. The default is 60 FPS,
+including when upgrading older settings. It applies from the next game start,
+including startup screens. A cap is a maximum, not a promised gameplay rate.
+
+Prepare cached shaders uses shaders recorded by earlier sessions in the selected
+resolution profile. Use it after moving/updating Coastline to move that compilation
+before gameplay. It uses two compiler workers and may take several minutes. Cancel
+preparation stops its compiler processes; completed work remains cached. This does
+not download shaders or game files. New scenes still need their own shaders, and
+the button does not remove resource-loading or GPU stalls. Preparation logs are
+available through Open logs. Preparation does not save other settings changes.
 
 EMULATOR SETUP
 The home screen's Emulator setup button offers official dependency downloads.
