@@ -1,0 +1,45 @@
+COASTLINE 0.1.4 PREVIEW — 28 NOVEMBER 2026
+
+Includes the current VIctory-NVIDIA release v2026.11.28.03, the previously
+integrated V6 and Neptune work, and Coastline's tested launcher improvements.
+
+New in this package
+- Upstream mouse/keyboard camera controls, F1 mouse release, editable key
+  bindings and sensitivity. Enable MOUSE AND KEYBOARD in F1 and restart.
+- Coastline reads that input choice on its next launch. Bindings are stored
+  under %LOCALAPPDATA%\Coastline\bindings.ini and are not overwritten on update.
+- Correct physical near/far camera distances in Streamline constants.
+- Optional DLSS input/CPU auditing and sampled GPU evaluation timing for
+  diagnosis. These measurements are off during ordinary play.
+- Updated source archives, exact engine provenance and package checksums.
+
+Retained
+- Sunset launcher, Play story, and disabled Multiplayer — Coming soon.
+- Official dependency downloads; no game downloads. Rust is only needed to
+  build from source, not to play the packaged emulator.
+- 1080p and 1440p profiles, DLSS Quality where available, memory-saving
+  defaults, and a saved 30–240 FPS slider that defaults to 60 FPS at startup.
+- Automatic preparation of previously used shaders before play, optional
+  full discovered-catalogue preparation, progress and cancellation.
+- V6/NVIDIA texture, shader, resource-lifetime and memory work already merged
+  into the accepted base. Neptune XOR texture/readback layouts, tiny-texture
+  span fix, shader-bytecode reclamation and bounded GPU profiling.
+
+Scope
+Latest sources checked for this package: VIctory-NVIDIA v2026.11.28.03,
+Neptune b900c646 (no published release), HotScarlett v0.1.0/b572828f.
+HotScarlett was reviewed, not merged wholesale. Its unchecked copy-back
+skipping and allocation experiments are not validated improvements here.
+The rejected deeper-frame-drop candidate and paired-lane GPU experiment
+are not enabled or included as performance fixes.
+
+The package does not claim that all stutters are fixed or that 16 GB system
+RAM is sufficient. DLSS Quality remains selected: the latest 1080p comparison
+showed 32.56 FPS average with a 5.72 FPS 1% low; Performance showed 32.78 and
+5.40. These were tests of the preceding DLSS candidate, not measurements of
+this combined release. The near/far correction has no proven FPS uplift.
+Frame generation remains off by default; DLSS Super Resolution is separate.
+
+No game executables/assets, saves, shader caches, recordings or NVIDIA SDK
+binaries are included. Corresponding engine and launcher source and licences
+are included in source/. Official optional dependencies download separately.

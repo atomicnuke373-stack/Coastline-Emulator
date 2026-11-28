@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Coastline Emulator")]
 [assembly: AssemblyProduct("Coastline Emulator")]
 [assembly: AssemblyDescription("Coastline native Windows emulator launcher")]
-[assembly: AssemblyVersion("0.1.3.0")]
-[assembly: AssemblyFileVersion("0.1.3.0")]
+[assembly: AssemblyVersion("0.1.4.0")]
+[assembly: AssemblyFileVersion("0.1.4.0")]
 
 namespace Coastline
 {
@@ -140,6 +140,30 @@ namespace Coastline
             info.EnvironmentVariables["VICTORY_HOME"] = root;
             return info;
         }
+        private static void ConfigureMouseKeyboard(ProcessStartInfo info, string profile, string root, bool createDirectories)
+        {
+            // The upstream play command reads this setting; Coastline launches run directly.
+            // Import only this opt-in input setting, preserving Coastline's tested render preset.
+            bool enabled = false;
+            string menu = Path.Combine(profile, "settings.txt");
+            if (File.Exists(menu))
+                foreach (string line in File.ReadLines(menu))
+                {
+                    int split = line.IndexOf('=');
+                    if (split >= 0 && line.Substring(0, split).Trim() == "VICTORY_MNK")
+                        enabled = line.Substring(split + 1).Trim() == "1";
+                }
+            info.EnvironmentVariables["VICTORY_MNK"] = enabled ? "1" : "0";
+            if (!enabled) return;
+            string bindings = Path.Combine(root, "bindings.ini");
+            if (createDirectories && !File.Exists(bindings))
+            {
+                using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream("Coastline.bindings"))
+                using (var output = new FileStream(bindings, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    source.CopyTo(output);
+            }
+            info.EnvironmentVariables["VICTORY_MNK_BINDINGS"] = bindings;
+        }
         public static ProcessStartInfo BuildStart(string executable, Preferences p, string root, bool createDirectories)
         {
             ValidateGame(p.Game);
@@ -193,6 +217,7 @@ namespace Coastline
                 env["VICTORY_DLSS"] = "1"; env["VICTORY_DLSS_MODE"] = "quality";
                 env["VICTORY_STREAMLINE_DIR"] = dlss; env["VICTORY_STREAMLINE_PRESENT"] = "1";
             }
+            ConfigureMouseKeyboard(info, profile, root, createDirectories);
             return info;
         }
     }
@@ -254,7 +279,7 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — preview 0.1.3\n\nSunset launcher with original generated artwork.\nPowered by the local VIctory-NVIDIA / Neptune integration.\nEngine source: 6fbfb61a6790\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — preview 0.1.4\n\nSunset launcher with original generated artwork.\nNVIDIA v2026.11.28.03 with the local V6 / Neptune integration.\nEngine source: cbed6f15b9c8\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }

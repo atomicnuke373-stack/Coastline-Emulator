@@ -2,17 +2,20 @@
 
 An experimental Windows Xbox Series emulator project with the native **Sunset** launcher. Coastline combines the previously tested local VIctory-NVIDIA / Neptune integration with a simple Windows interface.
 
+**0.1.4 preview** integrates VIctory-NVIDIA `v2026.11.28.03` controls and the local DLSS camera-constant correction. See [CHANGELOG.txt](CHANGELOG.txt) for the release scope and limitations. Changes that failed local performance comparisons remain experimental.
+
 This repository contains **source code and original launcher artwork only**. Game files, executable downloads, saves, shader caches, captures and NVIDIA SDK binaries are not uploaded here. Supply your own supported local game files at runtime.
 
 ## What's included
 
 - A native `Coastline.exe` launcher built from the C# and XAML in this repository.
-- The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `6fbfb61a67903786c5dbfad78cfe4a1577b1a3b5`.
+- The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `cbed6f15b9c84e751f3656445b6cb6accb8ab9dd`.
 - Play story, remembered local game location, 1080p and 1440p profiles, automatic DLSS Quality when available, and memory-saving defaults.
 - A saved **30-240 FPS limit** in Settings, defaulting to **60 FPS**, including for older settings files. It applies at the next game start, including startup screens.
 - **Emulator setup** on the home screen downloads official supporting software, with separate choices for playing and building from source.
 - **Multiplayer — Coming soon**, displayed as a disabled placeholder. Multiplayer is not implemented.
 - Separate Coastline saves and settings, shared saves between resolution profiles, and separate shader caches.
+- Upstream mouse/keyboard controls: enable **F1 → MOUSE AND KEYBOARD**, then close and restart through Coastline. F1 frees the cursor, and **KEY BINDINGS** edits keys and sensitivity. Bindings live in `%LOCALAPPDATA%\Coastline\bindings.ini` and survive updates; the toggle is per resolution profile.
 
 The launcher closes after handing off to the emulator and prevents another start of the same packaged engine while it is running.
 
@@ -51,7 +54,7 @@ Preferences, logs, saves and caches are under `%LOCALAPPDATA%\Coastline`. Previo
 
 ## Validation and current limits
 
-The launcher passed **81 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, FPS cap migration and persistence, both shader-preparation modes and child-process cancellation, profile selection and invalid-file handling. Dependency downloads passed **29 additional checks** covering redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. Native UI checks verified automatic preparation, cancellation without starting the game, launch after preparation, and the full-catalogue option. All three official installers were also downloaded and verified without running them.
+The launcher passed **90 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, FPS cap migration and persistence, both shader-preparation modes and child-process cancellation, profile selection and invalid-file handling. Dependency downloads passed **29 additional checks** covering redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. Native UI checks verified automatic preparation, cancellation without starting the game, launch after preparation, and the full-catalogue option. All three official installers were also downloaded and verified without running them.
 
 ```powershell
 .\test.ps1 -EvidenceRoot "$env:TEMP\Coastline-tests"
@@ -59,7 +62,7 @@ The launcher passed **81 assertions**, including real process argument handling,
 
 The bundled engine source preserves its tests and integration reports under `engine/`. The newer paired-lane GPU experiment has not completed live comparisons and is not included in this snapshot. This launcher does not establish improved gameplay FPS or practical operation with 16 GB of system RAM. The local preview was checked on one Windows 11 PC, not certified across all hardware.
 
-`package.ps1` records the packaging procedure for the original measured local preview. It requires that original engine Git worktree and its exact verified executable hash; it is not required for an ordinary source build.
+`package.ps1` records this release's packaging procedure. It requires the exact engine Git revision and verified executable hash; `-EngineBinary` supports a shared Cargo target directory. It is not required for an ordinary source build. The downloadable package includes the emulator executable and corresponding source; the Git repository retains source only.
 
 ## Credits and licence
 
@@ -67,6 +70,7 @@ Coastline launcher code is GPL-3.0-or-later. The emulator retains its original a
 
 - VIctory-NVIDIA: <https://github.com/trustno1-coder/VIctory-NVIDIA>
 - Neptune source reviewed: <https://github.com/zm0kiemedia/Neptune_VI>
+- Mouse/keyboard controls: <https://github.com/ItsMK1/VIctory-MnK-patches>, integrated through VIctory-NVIDIA.
 - Original generated sunset artwork and its prompt provenance: [`art/`](art/).
 
 Coastline is an emulator project, not an official game release. It is not affiliated with Rockstar Games, Take-Two, Microsoft or NVIDIA.

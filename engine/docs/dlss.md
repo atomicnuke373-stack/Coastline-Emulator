@@ -272,6 +272,31 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    0x887a0005. With `VICTORY_STREAMLINE_LOG=<folder>` Streamline's own log has
    the plugin's last words.
 
+## Measuring Super Resolution
+
+`VICTORY_DLSS_AUDIT=1` logs the first 32 evaluations and every 300th
+evaluation afterwards. Each sample records render/output sizes, jitter,
+motion-vector scale, exposure, reset, and CPU preparation/recording time.
+This is a sparse input audit, not a measurement of every frame's CPU cost.
+The first evaluation can include feature creation; report it separately.
+
+With a `diagnostics` build, `VICTORY_GPU_TIME=1` adds a sampled
+`DLSS Super Resolution` GPU interval around evaluation. The existing
+`VICTORY_GPU_TIME_EVERY` controls sampling. This interval excludes input
+preparation and does not measure an entire frame. Its category remains
+visible when the other command categories reach their limit.
+
+Keep both diagnostics off for FPS comparisons. Use the same executable,
+save, output resolution, frame cap and scene; verify the logged render
+size and actual mode. Report average FPS, 1% low, worst frame, and loading
+separately. A successful DLSS call alone does not validate image quality.
+
+The common camera constants put physical near/far distances in order,
+including when the source uses reversed depth and names the far plane
+first. The currently checked Streamline SR path does not consume those
+distances when motion vectors already include camera motion, so this
+correction is not evidence of an FPS or image-quality improvement.
+
 ## Limits
 
 - Motion vectors: blocks of wrong motion inside character silhouettes (likely

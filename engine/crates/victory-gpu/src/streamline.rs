@@ -1260,7 +1260,10 @@ pub(crate) fn submitted(id: u64) {
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    let camera = up.camera.planes_in_order();
+    static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let auditing = *AUDIT.get_or_init(|| std::env::var_os("VICTORY_DLSS_AUDIT").is_some_and(|v| v == "1"));
+    let began = auditing.then(std::time::Instant::now);
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
@@ -1291,13 +1294,30 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let prepare_ms = began.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| "DLSS Super Resolution".into());
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| "after DLSS evaluation".into());
+    let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
+    if auditing && (all <= 32 || all.is_multiple_of(300)) {
+        tracing::info!(
+            id, frame = crate::frame::current(),
+            render = ?camera.render, output = ?camera.output,
+            jitter = ?recorded.jitter, mvec_scale = ?recorded.mvec_scale,
+            reset = camera.reset, pre_exposure = up.pre_exposure,
+            frame_ms = up.frame_ms, prepare_ms,
+            total_cpu_ms = began.map(|t| t.elapsed().as_secs_f64() * 1000.0),
+            "DLSS input audit (CPU time, not GPU execution)"
+        );
+    }
     if all == 1 || recorded.changed {
         tracing::info!(
             render = ?camera.render,

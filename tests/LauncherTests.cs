@@ -151,6 +151,21 @@ internal static class LauncherTests
                 p.AutomaticDlss=false;
                 values=ReadProbe(Engine.BuildStart(probe,p,root,true));
                 Check(!values.ContainsKey("VICTORY_DLSS"), "explicit game upscaling ignored");
+                Check(values["VICTORY_MNK"] == "0" && !values.ContainsKey("VICTORY_MNK_BINDINGS"), "new mouse controls must be opt-in");
+                string menuFile = values["VICTORY_MENU_FILE"];
+                string bindingsFile = Path.Combine(root,"bindings.ini");
+                File.WriteAllText(menuFile,"VICTORY_MNK = 1\nVICTORY_FRAMEGEN=6\nVICTORY_MNK_BINDINGS=untrusted-path\n");
+                values=ReadProbe(Engine.BuildStart(probe,p,root,true));
+                Check(values["VICTORY_MNK"] == "1" && values["VICTORY_MNK_BINDINGS"] == bindingsFile,"saved F1 input toggle not applied to direct launch");
+                Check(values["VICTORY_FRAMEGEN"] == "0", "F1 input import leaked unrelated renderer settings");
+                Check(File.ReadAllText(bindingsFile).Contains("Sensitivity = 0.135"), "upstream bindings not installed");
+                File.WriteAllText(bindingsFile,"Sensitivity = 0.250\nRT = Mouse1\n");
+                Engine.BuildStart(probe,p,root,true);
+                Check(File.ReadAllText(bindingsFile) == "Sensitivity = 0.250\nRT = Mouse1\n", "custom bindings overwritten");
+                File.WriteAllText(menuFile,"VICTORY_MNK=1\nVICTORY_MNK=0\n");
+                values=ReadProbe(Engine.BuildStart(probe,p,root,true));
+                Check(values["VICTORY_MNK"] == "0" && !values.ContainsKey("VICTORY_MNK_BINDINGS"), "disabled input profile remained enabled");
+                Check(File.Exists(bindingsFile), "disabling input removed the custom bindings");
             }
             finally { Environment.SetEnvironmentVariable("VICTORY_KEYS",old); Environment.SetEnvironmentVariable("VICTORY_FRAME_INTERVAL_MS",oldInterval); }
             string[] complex = { "", "a b", "one\"two", "trailing\\", "slash\\\"quote", "& | % ; $`", "非ASCII Ω" };

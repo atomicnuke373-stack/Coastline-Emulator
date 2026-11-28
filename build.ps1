@@ -11,6 +11,7 @@ foreach ($reference in $references) { $arguments += '/reference:' + (Join-Path $
 $arguments += '/resource:' + (Join-Path $PSScriptRoot 'Launcher.xaml') + ',Coastline.window'
 $arguments += '/resource:' + (Join-Path $PSScriptRoot 'art\sunset.jpg') + ',Coastline.sunset'
 $arguments += '/resource:' + (Join-Path $PSScriptRoot 'preset.env') + ',Coastline.preset'
+$arguments += '/resource:' + (Join-Path $PSScriptRoot 'bindings.ini') + ',Coastline.bindings'
 $arguments += Join-Path $PSScriptRoot 'Launcher.cs'
 $arguments += Join-Path $PSScriptRoot 'Dependencies.cs'
 $arguments += Join-Path $PSScriptRoot 'ShaderPreparation.cs'

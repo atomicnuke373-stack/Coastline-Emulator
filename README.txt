@@ -1,4 +1,4 @@
-COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.3 PREVIEW
+COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.4 PREVIEW
 
 Extract the whole ZIP to a folder, then open Coastline.exe.
 Press Play story and choose game_scarlett_master.exe from your own local game
@@ -61,16 +61,24 @@ the program folder. Saves are shared between the two resolution profiles; their
 shader caches are separate. Existing VIctory/Neptune saves are left untouched and
 are not automatically imported. No saves or shader caches are included here.
 Changing the resolution in this launcher is the supported way to choose its next
-start; changes saved by the engine's F1 menu are not imported into this launcher.
+start. F1's MOUSE AND KEYBOARD choice is applied on the next Coastline launch;
+other F1 settings are not imported into this launcher.
+
+MOUSE AND KEYBOARD
+Press F1 in the game, enable MOUSE AND KEYBOARD, then close and restart through
+Coastline. F1 frees the cursor while the menu is open. KEY BINDINGS at the bottom
+of F1 edits keys, mouse buttons and sensitivity. Custom bindings are stored at
+%LOCALAPPDATA%\Coastline\bindings.ini and are preserved by updates. The input
+toggle is saved per resolution profile. It is off until you enable it.
 
 Requirements for this preview: Windows 11 x64, .NET Framework 4.8, a suitable
 Direct3D 12 GPU/driver, and your own supported game files. The package has been
 checked on this PC, not certified for every machine. Making gameplay practical
 on 16 GB of system RAM remains ongoing work. No new FPS claim is made here.
 
-The engine is the previously measured local VIctory-NVIDIA / Neptune integration
-from source commit b33896bcb23c8b791143877003b16c3004dd2346. Later GPU experiments
-are not promoted into this preview. Engine provenance and licences are included.
+The engine combines NVIDIA v2026.11.28.03 with the accepted V6/Neptune work
+and the DLSS correction, at cbed6f15b9c84e751f3656445b6cb6accb8ab9dd.
+See CHANGELOG.txt for included work, exclusions and validation limits.
 
 SOURCE AND BUILD
 Coastline source: source\launcher-source.zip. Extract it, then run build.ps1 using

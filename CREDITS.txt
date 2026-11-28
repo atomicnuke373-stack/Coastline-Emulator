@@ -5,10 +5,12 @@ image generation; prompt provenance is included with the launcher source.
 Emulator engine: local VIctory-NVIDIA / Neptune integration.
 VIctory-NVIDIA upstream: https://github.com/trustno1-coder/VIctory-NVIDIA
 Neptune source reviewed: https://github.com/zm0kiemedia/Neptune_VI
+Mouse/keyboard controls: https://github.com/ItsMK1/VIctory-MnK-patches
+Integrated through VIctory-NVIDIA v2026.11.28.03 (GPL-3.0).
 Original authors' attribution, dependency licences and asset-policy exception
 are retained in the complete corresponding engine source archive.
-Engine source revision: b33896bcb23c8b791143877003b16c3004dd2346
-Engine SHA256: EA8E3FDC065D85F1AECC57A19509773A38659B1E24D429D4105888281D140C64
+Engine source revision: cbed6f15b9c84e751f3656445b6cb6accb8ab9dd
+Engine SHA256: 1C5EEDDB0B8293F68A3ED658723441D051706284F7CFB10561A3383D5E51D4C2
 
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is

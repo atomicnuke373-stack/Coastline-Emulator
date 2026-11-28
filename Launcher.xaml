@@ -37,7 +37,7 @@
           <TextBlock Text="C" FontFamily="Arial Black" FontWeight="Black" FontSize="40" Foreground="{StaticResource Accent}" Margin="0,-5,15,0"/>
           <StackPanel><TextBlock Text="COASTLINE" FontSize="23" FontWeight="Bold"/><TextBlock Text="EMULATOR / NVIDIA" FontSize="11" Foreground="{StaticResource Muted}" Margin="1,3,0,0"/></StackPanel>
         </StackPanel>
-        <TextBlock Text="PREVIEW 0.1.3" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
+        <TextBlock Text="PREVIEW 0.1.4" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
       </Grid>
       <Grid x:Name="Home" Grid.Row="1">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>

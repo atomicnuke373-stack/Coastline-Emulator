@@ -286,7 +286,9 @@ fn report(keys: &[String], stamps: &[u64], frequency: u64) {
         let Some(ms) = interval(pair[0], pair[1], frequency) else {
             continue;
         };
-        let key = if agg.keys.len() < MAX_KEYS || agg.keys.contains_key(key) {
+        // Keep this one fixed category visible even when a busy scene has
+        // exhausted the shader-key budget. It adds at most one entry.
+        let key = if agg.keys.len() < MAX_KEYS || agg.keys.contains_key(key) || key == "DLSS Super Resolution" {
             key.as_str()
         } else {
             "other commands (key cap)"
@@ -305,7 +307,7 @@ fn report(keys: &[String], stamps: &[u64], frequency: u64) {
         agg.lists,
         rows.iter().map(|r| r.1.0).sum::<f64>()
     );
-    for (key, (ms, calls)) in rows.into_iter().take(20) {
+    for (_, (key, (ms, calls))) in rows.into_iter().enumerate().filter(|(i, (key, _))| *i < 20 || key == "DLSS Super Resolution") {
         tracing::info!("sampled GPU command: {ms:.3} ms across {calls} intervals: {key}");
     }
     agg.lists = 0;
