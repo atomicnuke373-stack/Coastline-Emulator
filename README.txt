@@ -33,24 +33,40 @@ Settings has a 30-240 FPS slider, saved between launches. The default is 60 FPS,
 including when upgrading older settings. It applies from the next game start,
 including startup screens. A cap is a maximum, not a promised gameplay rate.
 
-Play automatically prepares previously used shader pipelines before launching the
-game, using the same executable, resolution profile, adapter and cache. Progress
-appears on the home screen; Cancel preparation stops the compiler processes and
-keeps completed work. The game starts only after preparation succeeds. This may
-take several minutes after an update or moving Coastline; completed compatible
-work is skipped on subsequent launches.
+Play now prepares the full recorded pipeline catalogue before starting the game,
+including pipelines not previously used. This is the default for new and existing
+settings. In Settings -> Shader preparation -> Before Play, choose Previously used
+pipelines for a shorter pass. Full preparation can take a long time on the first
+pass or after an update; compatible completed work is reused on later launches.
 
-Settings -> Prepare all discovered shaders covers the entire locally recorded
-pipeline catalogue, including pipelines not drawn with yet. It can take much longer
-than normal pre-launch preparation. Two compiler workers limit concurrent work;
-cancellation is available throughout. This does not download shaders or game files.
-The emulator needs a prior session to discover pipelines: it cannot precompile
-every unseen scene on the first-ever launch. New scenes, rejected shaders, resource
-loading and GPU work can still cause stalls. Preparation logs and per-session frame
-timing and rendering-health CSV files are available through Open logs. The
-rendering-health log counts observed fallback paths; it is not an image-quality
-score. Manual preparation uses the
-settings currently shown without saving other changes.
+For more shader coverage, choose Settings -> Scan game files and prepare shaders.
+It first scans your selected local game folder for supported shader containers,
+then prepares the full recorded pipeline catalogue. The scan can run before first
+play and find translations that have not been recorded by gameplay. It does not
+invent unknown pipeline combinations or dynamically generated shaders. The scan
+and pipeline steps run as separate processes to release memory between steps.
+The current scanner recognizes DXBC and supported SGD5 records; it skips known
+media/texture extensions and files larger than 2 GiB. Failed translations and
+unreadable/oversized files are counted in its log. No shaders are downloaded.
+
+Prepare all discovered shaders still offers a catalogue-only pass. Both actions
+use the same executable, resolution profile, adapter, cache and shader options as
+gameplay. Compiler workers can be 1, 2 or 4; 2 remains the default. More workers
+may finish sooner but consume more CPU and memory, without increasing discovery
+coverage. The actions use the settings shown without saving unrelated changes.
+
+Cancel preparation stops the process tree and keeps completed compatible work.
+Cancelling automatic preparation also leaves the game stopped. Old pipeline
+crashes are retried when the relevant engine/driver/settings fingerprint changes;
+current crashes remain quarantined. Worker-start failures and incomplete worker
+output now stop preparation with an error instead of implying success. Progress
+distinguishes processed work from ready pipelines, refusals and compiler crashes.
+
+New scenes, rejected shaders, resource loading and GPU work can still cause stalls.
+Preloading targets compilation pauses; it does not add missing rendering features
+or establish a higher gameplay FPS. Open logs provides separate scan/pipeline logs,
+per-session frame timings and rendering-health CSVs. Rendering-health counts are
+observations of fallback paths, not an image-quality score.
 
 EMULATOR SETUP
 The home screen's Emulator setup button offers official dependency downloads.

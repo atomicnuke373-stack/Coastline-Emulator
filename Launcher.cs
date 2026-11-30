@@ -34,7 +34,10 @@ namespace Coastline
         public bool AutomaticDlss = true;
         public bool LowMemory = true;
         public int FpsLimit = 60;
+        public bool PrepareAllShaders = true;
+        public int ShaderWorkers = 2;
         public static int ValidFps(int value) { return value >= 30 && value <= 240 ? value : 60; }
+        public static int ValidShaderWorkers(int value) { return value == 1 || value == 2 || value == 4 ? value : 2; }
         public Preferences Copy() { return (Preferences)MemberwiseClone(); }
         public static Preferences Load(string root)
         {
@@ -52,6 +55,9 @@ namespace Coastline
                 p.LowMemory = (string)x.Element("LowMemory") != "false";
                 int fps;
                 p.FpsLimit = Int32.TryParse((string)x.Element("FpsLimit"), NumberStyles.Integer, CultureInfo.InvariantCulture, out fps) ? ValidFps(fps) : 60;
+                p.PrepareAllShaders = (string)x.Element("PrepareAllShaders") != "false";
+                int workers;
+                p.ShaderWorkers = Int32.TryParse((string)x.Element("ShaderWorkers"), NumberStyles.Integer, CultureInfo.InvariantCulture, out workers) ? ValidShaderWorkers(workers) : 2;
                 return p;
             }
         }
@@ -62,7 +68,8 @@ namespace Coastline
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var doc = new XDocument(new XElement("Coastline", new XAttribute("version", "1"),
                 new XElement("Game", Game), new XElement("Streamline", Streamline), new XElement("Resolution", Resolution),
-                new XElement("AutomaticDlss", AutomaticDlss ? "true" : "false"), new XElement("LowMemory", LowMemory ? "true" : "false"), new XElement("FpsLimit", ValidFps(FpsLimit))));
+                new XElement("AutomaticDlss", AutomaticDlss ? "true" : "false"), new XElement("LowMemory", LowMemory ? "true" : "false"), new XElement("FpsLimit", ValidFps(FpsLimit)),
+                new XElement("PrepareAllShaders", PrepareAllShaders ? "true" : "false"), new XElement("ShaderWorkers", ValidShaderWorkers(ShaderWorkers))));
             try
             {
                 doc.Save(temp);
@@ -277,6 +284,7 @@ namespace Coastline
             Control<Button>("BrowseDlss").Click += delegate { BrowseDlss(); };
             Control<Button>("DownloadDlss").Click += async delegate { await DownloadDlss(); };
             Control<Button>("PrepareShaders").Click += async delegate { await PrepareShaders(); };
+            Control<Button>("ScanShaders").Click += async delegate { await PrepareShaders(true); };
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
@@ -365,6 +373,9 @@ namespace Coastline
             Control<ComboBox>("Resolution").SelectedIndex = draft.Resolution == "1440p" ? 1 : 0;
             Control<ComboBox>("Upscaling").SelectedIndex = draft.AutomaticDlss ? 0 : 1;
             Control<CheckBox>("LowMemory").IsChecked = draft.LowMemory;
+            Control<ComboBox>("ShaderCoverage").SelectedIndex = draft.PrepareAllShaders ? 0 : 1;
+            int workers = Preferences.ValidShaderWorkers(draft.ShaderWorkers);
+            Control<ComboBox>("ShaderWorkers").SelectedIndex = workers == 1 ? 0 : workers == 4 ? 2 : 1;
             Control<Slider>("FpsLimit").Value = Preferences.ValidFps(draft.FpsLimit);
             Text("FpsLimitLabel", Preferences.ValidFps(draft.FpsLimit).ToString(CultureInfo.InvariantCulture) + " FPS");
             Text("SettingsStatus", ""); RefreshDlss();
@@ -412,6 +423,8 @@ namespace Coastline
                 draft.AutomaticDlss = Control<ComboBox>("Upscaling").SelectedIndex == 0;
                 draft.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
                 draft.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
+                draft.PrepareAllShaders = Control<ComboBox>("ShaderCoverage").SelectedIndex != 1;
+                draft.ShaderWorkers = SelectedShaderWorkers();
                 draft.Save(root); preferences = draft.Copy(); HideSettings(); Text("HomeStatus", "Settings saved.");
             }
             catch (Exception ex) { Text("SettingsStatus", ex.Message); }
@@ -430,16 +443,21 @@ namespace Coastline
                 }
                 var info = Engine.BuildStart(engine, preferences, root, true);
                 busy = true; Control<Button>("Settings").IsEnabled = false; Control<Button>("Setup").IsEnabled = false;
-                if (ShaderPreparation.HasCachedPipelines(info))
+                if (ShaderPreparation.HasCachedPipelines(info, preferences.PrepareAllShaders))
                 {
                     shaderCancellation = new CancellationTokenSource();
                     Text("PlayLabel", "Cancel preparation");
-                    Text("HomeStatus", "Preparing cached shaders before play to reduce startup pauses. This may take a few minutes after an update.");
+                    Text("HomeStatus", preferences.PrepareAllShaders
+                        ? "Preparing all discovered shader pipelines before play. The first full pass can take a long time; completed compatible work is reused."
+                        : "Preparing previously used shader pipelines before play. Completed compatible work is reused.");
                     string log = Path.Combine(root, "logs", "startup-preparation-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
                     var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("HomeStatus", line); });
                     // RunAsync changes its arguments and output redirection. Keep the
                     // actual game's start information independent of the warm process.
-                    int exit = await ShaderPreparation.RunAsync(Engine.BuildStart(engine, preferences, root, true), log, progress, shaderCancellation.Token);
+                    int exit = await ShaderPreparation.RunAsync(Engine.BuildStart(engine, preferences, root, true), log, progress, shaderCancellation.Token, preferences.PrepareAllShaders, preferences.ShaderWorkers);
+                    // A Cancel click can be queued after the worker's final
+                    // check but before this UI continuation resumes.
+                    shaderCancellation.Token.ThrowIfCancellationRequested();
                     if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open Settings → Open logs for details.");
                     shaderCancellation.Dispose(); shaderCancellation = null;
                 }
@@ -466,7 +484,12 @@ namespace Coastline
                 Text("PlayLabel", "Play story");
             }
         }
-        private async Task PrepareShaders()
+        private int SelectedShaderWorkers()
+        {
+            int selected = Control<ComboBox>("ShaderWorkers").SelectedIndex;
+            return selected == 0 ? 1 : selected == 2 ? 4 : 2;
+        }
+        private async Task PrepareShaders(bool scanGameFiles = false)
         {
             if (shaderCancellation != null) { shaderCancellation.Cancel(); Text("SettingsStatus", "Stopping shader preparation…"); return; }
             if (busy) return;
@@ -478,18 +501,24 @@ namespace Coastline
                 selected.AutomaticDlss = Control<ComboBox>("Upscaling").SelectedIndex == 0;
                 selected.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
                 selected.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
+                selected.ShaderWorkers = SelectedShaderWorkers();
                 var start = Engine.BuildStart(engine, selected, root, true);
-                if (!ShaderPreparation.HasCachedPipelines(start, true)) { Text("SettingsStatus", "No discovered shaders for this profile yet. Play once, then return here."); return; }
+                if (!scanGameFiles && !ShaderPreparation.HasCachedPipelines(start, true)) { Text("SettingsStatus", "No recorded pipelines for this profile yet. Use Scan game files and prepare shaders, or play once to discover pipelines."); return; }
                 busy = true; shaderCancellation = new CancellationTokenSource();
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = false;
-                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit" }) Control<Control>(name).IsEnabled = false;
-                Control<Button>("PrepareShaders").Content = "Cancel preparation";
-                Text("SettingsStatus", "Preparing all discovered shaders with two workers. This can take a long time; cancel at any point to keep completed work.");
-                string log = Path.Combine(root, "logs", "shader-preparation-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = false;
+                Control<Button>(scanGameFiles ? "PrepareShaders" : "ScanShaders").IsEnabled = false;
+                Control<Button>(scanGameFiles ? "ScanShaders" : "PrepareShaders").Content = "Cancel preparation";
+                Text("SettingsStatus", (scanGameFiles ? "Scanning game files, then preparing recorded pipelines" : "Preparing all discovered shader pipelines")
+                    + " with " + selected.ShaderWorkers + " workers. Cancel at any point to keep completed work.");
+                string log = Path.Combine(root, "logs", (scanGameFiles ? "deep-shader-preparation-" : "shader-preparation-") + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
                 var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("SettingsStatus", line); });
-                int exit = await ShaderPreparation.RunAsync(start, log, progress, shaderCancellation.Token, true);
+                int exit = scanGameFiles
+                    ? await ShaderPreparation.RunDeepAsync(start, Engine.BuildStart(engine, selected, root, true), log, progress, shaderCancellation.Token, selected.ShaderWorkers)
+                    : await ShaderPreparation.RunAsync(start, log + ".log", progress, shaderCancellation.Token, true, selected.ShaderWorkers);
+                shaderCancellation.Token.ThrowIfCancellationRequested();
                 if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open logs for details.");
-                Text("SettingsStatus", "Preparation finished. New scenes may still need shaders; see the preparation log for any failures.");
+                Text("SettingsStatus", "Preparation finished. Completed work is saved. Open logs for ready, failed or skipped counts; new scenes may still need shaders.");
             }
             catch (OperationCanceledException) { Text("SettingsStatus", "Preparation cancelled. Completed shader work is kept."); }
             catch (Exception ex) { Text("SettingsStatus", ex.Message); }
@@ -498,8 +527,11 @@ namespace Coastline
                 if (shaderCancellation != null) { shaderCancellation.Dispose(); shaderCancellation = null; }
                 busy = false;
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = true;
-                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit" }) Control<Control>(name).IsEnabled = true;
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = true;
+                Control<Button>("PrepareShaders").IsEnabled = true;
+                Control<Button>("ScanShaders").IsEnabled = true;
                 Control<Button>("PrepareShaders").Content = "Prepare all discovered shaders";
+                Control<Button>("ScanShaders").Content = "Scan game files and prepare shaders";
             }
         }
         private async Task DownloadDlss(bool fromSetup = false)

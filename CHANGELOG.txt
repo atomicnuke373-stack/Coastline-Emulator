@@ -1,3 +1,26 @@
+COASTLINE SHADER PREPARATION EXPERIMENT — 30 NOVEMBER 2026
+
+Built on the rendering-correctness branch, retaining its three rendering fixes
+and explicitly disclosed native WARP depth limitation.
+
+- Play prepares all recorded pipelines by default. Settings can select a shorter
+  previously-used-only pass; older settings receive the full-catalogue default.
+- Scan game files and prepare shaders adds a manual local shader-file scan,
+  followed by full recorded pipeline preparation. It can scan before first play.
+- Choose 1, 2 or 4 compiler workers, with 2 as the default. Scan and pipeline steps
+  use separate processes, share gameplay cache/options and preserve completed work.
+- Count new translations, cache reuse, failures, unreadable/oversized files and
+  pipeline outcomes separately. A processed item is not claimed to be ready.
+- Scope failed-pipeline quarantine to the current compatibility fingerprint so
+  translator/driver changes can retry old failures. Reject incomplete worker output
+  and worker-start errors instead of reporting a successful preparation.
+- Extend launcher and command-line regression gates before experimental packaging.
+
+This adds compilation preparation coverage, not a new rendering feature or a
+measured FPS improvement. New/dynamic shaders and unsupported formats still need
+runtime work. No game content, shader caches or NVIDIA binaries are bundled.
+Exact validation evidence and source revision accompany each generated package.
+
 COASTLINE 0.1.4 PREVIEW — 28 NOVEMBER 2026
 
 Includes the current VIctory-NVIDIA release v2026.11.28.03, the previously

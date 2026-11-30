@@ -40,6 +40,7 @@ $report = [ordered]@{
     required_warp_fixture = 'not-run'
     required_shader_fixture = 'not-run'
     required_loop_fixture = 'not-run'
+    required_preload_regressions = 'not-run'
     hardware_gpu_validated = $false
     gameplay_validated = $false
     success = $false
@@ -129,6 +130,34 @@ try {
     }
     Invoke-Attempt {
         Invoke-Checked 'rust-shader-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','host,diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+    }
+    Invoke-Attempt {
+        $report.required_preload_regressions = 'failed'
+        Invoke-Checked 'rust-preload-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory','--bin','victory','--','--test-threads=1') (Join-Path $root 'engine')
+        $preloadLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($preloadLog -notmatch 'test result: ok\. [1-9][0-9]* passed; 0 failed;') {
+            throw 'The preload regression stage did not execute passing tests.'
+        }
+        foreach ($test in @(
+            'warm::tests::failed_records_only_apply_to_the_current_fingerprint',
+            'warm::tests::selection_preserves_used_priority_and_resumes_successes',
+            'warm::tests::child_protocol_requires_every_requested_completion',
+            'warm::tests::child_protocol_rejects_wrong_order_and_invalid_records',
+            'warm::tests::child_failure_without_an_active_pipeline_is_infrastructure_error',
+            'warm::tests::missing_worker_executable_is_not_successful_preparation',
+            'warm::tests::real_worker_process_reports_only_observed_completions',
+            'warm::tests::worker_without_output_pipe_is_not_successful_preparation',
+            'shader::tests::embedded_containers_keep_runtime_hashes',
+            'translate::tests::shader_scan_counts_new_cached_and_failed_unique_containers',
+            'translate::tests::shader_scan_cache_write_failure_is_not_counted_as_ready',
+            'translate::tests::shader_scan_rejects_missing_roots_and_zero_workers',
+            'translate::tests::shader_scan_reports_locked_descendant_without_claiming_a_shader'
+        )) {
+            if ($preloadLog -notmatch ('test ' + [regex]::Escape($test) + ' \.\.\. ok')) {
+                throw "The required preload regression did not pass: $test"
+            }
+        }
+        $report.required_preload_regressions = 'passed'
     }
 
     # A successful broad suite may contain device-dependent skips. This fixture

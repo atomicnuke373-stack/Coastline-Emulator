@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -416,65 +416,188 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
     }
 }
 
-/// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
-    let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let paths = crate::default_paths(paths)?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let started = std::time::Instant::now();
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScanCounts {
+    files: usize,
+    translated: usize,
+    cached: usize,
+    failed: usize,
+    unreadable: usize,
+    oversized: usize,
+    corrupt: usize,
+}
+
+impl ScanCounts {
+    fn ready(&self) -> usize {
+        self.translated + self.cached
+    }
+
+    fn report(&self) {
+        // Stable progress record consumed by Coastline; ready never includes
+        // a rejected translation, failed cache write or corrupt packed record.
+        println!(
+            "shader scan: files={} ready={} translated={} cached={} failed={} unreadable={} oversized={} corrupt={}",
+            self.files, self.ready(), self.translated, self.cached, self.failed,
+            self.unreadable, self.oversized, self.corrupt
+        );
+    }
+}
+
+struct ScanState {
+    counts: ScanCounts,
+    failures: BTreeMap<String, (usize, String)>,
+    last_progress: std::time::Instant,
+}
+
+impl ScanState {
+    fn progress(&mut self) {
+        if self.last_progress.elapsed() >= std::time::Duration::from_secs(1) {
+            self.counts.report();
+            self.last_progress = std::time::Instant::now();
+        }
+    }
+}
+
+fn validate_scan_roots(paths: &[PathBuf]) -> Result<()> {
+    anyhow::ensure!(!paths.is_empty(), "no shader scan paths given");
+    for root in paths {
+        let metadata = std::fs::metadata(root)
+            .with_context(|| format!("opening shader scan path {}", root.display()))?;
+        anyhow::ensure!(
+            metadata.is_dir() || metadata.is_file(),
+            "shader scan path is not a file or directory: {}", root.display()
+        );
+        if metadata.is_dir() {
+            // WalkDir reports enumeration failures as iterator entries. Check
+            // the selected root explicitly instead of treating it as no shaders.
+            let _ = std::fs::read_dir(root)
+                .with_context(|| format!("enumerating shader scan directory {}", root.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn scan_precompile(
+    paths: &[PathBuf],
+    threads: usize,
+    compile: impl Fn(&[u8]) -> std::result::Result<bool, String> + Sync,
+) -> Result<ScanState> {
+    anyhow::ensure!(threads > 0, "shader scan needs at least one worker");
+    validate_scan_roots(paths)?;
     let seen = Mutex::new(HashSet::new());
-    let done = AtomicUsize::new(0);
-    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || !may_hold_shaders(entry.path())
-                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
-            {
+    let state = Mutex::new(ScanState {
+        counts: ScanCounts::default(),
+        failures: BTreeMap::new(),
+        last_progress: std::time::Instant::now(),
+    });
+    lock(&state).counts.report();
+    for root in paths {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.depth() == 0 => {
+                    return Err(error).with_context(|| format!("enumerating shader scan path {}", root.display()));
+                }
+                Err(error) => {
+                    eprintln!("shader scan could not enumerate a descendant: {error}");
+                    let mut state = lock(&state);
+                    state.counts.unreadable += 1;
+                    state.progress();
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
+            let size = match entry.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(error) => {
+                    eprintln!("shader scan could not inspect {}: {error}", entry.path().display());
+                    let mut state = lock(&state);
+                    state.counts.unreadable += 1;
+                    state.progress();
+                    continue;
+                }
             };
+            if size > MAX_FILE {
+                let mut state = lock(&state);
+                state.counts.oversized += 1;
+                state.progress();
+                continue;
+            }
+            let data = match std::fs::read(entry.path()) {
+                Ok(data) => data,
+                Err(error) if entry.depth() == 0 => {
+                    return Err(error).with_context(|| format!("reading shader scan file {}", entry.path().display()));
+                }
+                Err(error) => {
+                    eprintln!("shader scan could not read {}: {error}", entry.path().display());
+                    let mut state = lock(&state);
+                    state.counts.unreadable += 1;
+                    state.progress();
+                    continue;
+                }
+            };
+            {
+                let mut state = lock(&state);
+                state.counts.files += 1;
+                state.progress();
+            }
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
+                            let Some(bytes) = job.bytes() else {
+                                let mut state = lock(&state);
+                                state.counts.corrupt += 1;
+                                state.progress();
+                                continue;
+                            };
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
+                            let outcome = compile(&bytes);
+                            let mut state = lock(&state);
+                            match outcome {
+                                Ok(true) => state.counts.cached += 1,
+                                Ok(false) => state.counts.translated += 1,
                                 Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                    state.counts.failed += 1;
+                                    state.failures.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                                 }
                             }
+                            state.progress();
                         }
                     });
                 }
             });
         }
     }
-    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let state = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    state.counts.report();
+    Ok(state)
+}
+
+/// Every shader found into the cache runs translate from.
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    let paths = crate::default_paths(paths)?;
+    validate_scan_roots(&paths)?;
+    let cfg = victory_core::Config::load()?;
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let started = std::time::Instant::now();
+    let state = scan_precompile(&paths, threads, victory_hle::modules::d3d12x::precompile)?;
     println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
+        "{} shaders ready ({} translated now, {} reused), {} failed, {:.0} s; {} unreadable entries, {} oversized files, {} corrupt records",
+        state.counts.ready(), state.counts.translated, state.counts.cached,
+        state.counts.failed,
+        started.elapsed().as_secs_f64(),
+        state.counts.unreadable, state.counts.oversized, state.counts.corrupt
     );
-    for (why, (n, hash)) in failed {
+    for (why, (n, hash)) in state.failures {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     Ok(())
@@ -969,6 +1092,96 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    struct ScanDirectory(std::path::PathBuf);
+
+    impl ScanDirectory {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("victory-shader-scan-{}-{unique}-{next}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScanDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn empty_container(id: u8) -> Vec<u8> {
+        // An independently valid 32-byte DXBC header with no parts. Its hash
+        // differs by checksum bytes; the injected compiler supplies outcomes.
+        let mut bytes = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0".to_vec();
+        bytes[4] = id;
+        bytes
+    }
+
+    #[test]
+    fn shader_scan_counts_new_cached_and_failed_unique_containers() {
+        let dir = ScanDirectory::new();
+        let first = empty_container(1);
+        let second = empty_container(2);
+        let third = empty_container(3);
+        let carrier = [b"header".as_slice(), &first, &first, &second, &third, b"tail"].concat();
+        std::fs::write(dir.0.join("container.bin"), carrier).unwrap();
+        std::fs::write(dir.0.join("duplicate.bin"), &first).unwrap();
+        std::fs::write(dir.0.join("texture.PNG"), empty_container(4)).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let state = super::scan_precompile(std::slice::from_ref(&dir.0), 4, |bytes| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match bytes[4] {
+                1 => Ok(false),
+                2 => Ok(true),
+                3 => Err("unsupported fixture".to_owned()),
+                _ => panic!("a filtered media file reached the compiler"),
+            }
+        }).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(state.counts, super::ScanCounts {
+            files: 2, translated: 1, cached: 1, failed: 1, ..Default::default()
+        });
+        assert_eq!(state.counts.ready(), 2);
+        assert_eq!(state.failures["unsupported fixture"].0, 1);
+    }
+
+    #[test]
+    fn shader_scan_cache_write_failure_is_not_counted_as_ready() {
+        let dir = ScanDirectory::new();
+        let path = dir.0.join("shader.bin");
+        std::fs::write(&path, empty_container(1)).unwrap();
+        let state = super::scan_precompile(&[path], 1, |_| Err("writing shader cache entry fixture: access denied".to_owned())).unwrap();
+        assert_eq!(state.counts.ready(), 0);
+        assert_eq!(state.counts.failed, 1);
+        assert_eq!(state.failures["writing shader cache entry fixture: access denied"].0, 1);
+    }
+
+    #[test]
+    fn shader_scan_rejects_missing_roots_and_zero_workers() {
+        let dir = ScanDirectory::new();
+        let missing = dir.0.join("missing");
+        let error = super::scan_precompile(&[missing], 1, |_| panic!("compiler must not start")).err().unwrap();
+        assert!(error.to_string().contains("opening shader scan path"), "{error}");
+        let error = super::scan_precompile(&[dir.0.clone()], 0, |_| panic!("compiler must not start")).err().unwrap();
+        assert!(error.to_string().contains("at least one worker"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_scan_reports_locked_descendant_without_claiming_a_shader() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = ScanDirectory::new();
+        let path = dir.0.join("locked.bin");
+        std::fs::write(&path, empty_container(1)).unwrap();
+        let _locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+        let state = super::scan_precompile(std::slice::from_ref(&dir.0), 1, |_| panic!("unreadable shader reached compiler")).unwrap();
+        assert_eq!(state.counts.unreadable, 1);
+        assert_eq!(state.counts.files, 0);
+        assert_eq!(state.counts.ready(), 0);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

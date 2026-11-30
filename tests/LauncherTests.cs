@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Coastline;
 internal static class LauncherTests
 {
@@ -23,14 +24,128 @@ internal static class LauncherTests
         {
             string text = process.StandardOutput.ReadToEnd(); process.WaitForExit();
             Check(process.ExitCode == 0, "probe process failed");
-            var result = new Dictionary<string,string>();
-            foreach (string line in text.Split(new [] { '\r','\n' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                int split = line.IndexOf('='); string key = line.Substring(0,split), value = line.Substring(split+1);
-                result[key] = key == "ARGCOUNT" ? value : Encoding.UTF8.GetString(Convert.FromBase64String(value));
-            }
-            return result;
+            return DecodeProbe(text);
         }
+    }
+    private static Dictionary<string,string> DecodeProbe(string text)
+    {
+        var result = new Dictionary<string,string>();
+        foreach (string line in text.Split(new [] { '\r','\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            int split = line.IndexOf('=');
+            if (split < 1) continue;
+            string key = line.Substring(0,split), value = line.Substring(split+1);
+            if (key == "ARGCOUNT") result[key] = value;
+            else if (key.StartsWith("ARG") || key.StartsWith("VICTORY_")) result[key] = Encoding.UTF8.GetString(Convert.FromBase64String(value));
+        }
+        return result;
+    }
+    private static void CheckCancelledChildren(Task<int> task, CancellationTokenSource cancel, string pidFile)
+    {
+        var children = new List<Process>();
+        try
+        {
+            var timeout = Stopwatch.StartNew();
+            while (!File.Exists(pidFile) && timeout.ElapsedMilliseconds < 5000) Thread.Sleep(25);
+            Check(File.Exists(pidFile), "compiler child fixture did not start");
+            foreach (string id in File.ReadAllLines(pidFile)) children.Add(Process.GetProcessById(Int32.Parse(id)));
+            Check(children.Count == 2, "cancellation fixture must exercise multiple compiler children");
+            cancel.Cancel();
+            bool cancelled = false;
+            try { task.GetAwaiter().GetResult(); } catch (OperationCanceledException) { cancelled = true; }
+            Check(cancelled, "preparation cancellation was ignored");
+            foreach (var child in children) Check(child.WaitForExit(5000), "cancelling preparation left a compiler child running");
+        }
+        finally
+        {
+            cancel.Cancel();
+            foreach (var child in children)
+            {
+                if (!child.HasExited) { child.Kill(); child.WaitForExit(); }
+                child.Dispose();
+            }
+            try { task.Wait(10000); } catch (AggregateException) { }
+        }
+    }
+    private static ProcessStartInfo DeepProbe(string probe, Preferences p, string root, string trace)
+    {
+        var info = Engine.BuildStart(probe,p,root,true);
+        info.EnvironmentVariables["VICTORY_TEST_TRACE"] = trace;
+        return info;
+    }
+    private static void CheckDeepPreparation(string probe, Preferences p, string root, string gameDir)
+    {
+        string deepRoot = Path.Combine(root,"deep-preparation");
+        string trace = Path.Combine(deepRoot,"success.trace");
+        var scan = DeepProbe(probe,p,deepRoot,trace);
+        var warm = DeepProbe(probe,p,deepRoot,trace);
+        Check(!ShaderPreparation.HasCachedPipelines(warm,true), "deep preparation fixture must start without a recorded catalogue");
+        string log = Path.Combine(deepRoot,"success.log");
+        Check(ShaderPreparation.RunDeepAsync(scan,warm,log,null,CancellationToken.None,4).GetAwaiter().GetResult() == 0, "deep preparation failed without an existing catalogue");
+        Check(File.ReadAllLines(trace).SequenceEqual(new [] { "shaders:start", "shaders:end", "warm:start", "warm:end" }), "deep preparation did not finish the scan before warming pipelines");
+        var scanned = DecodeProbe(File.ReadAllText(log + ".scan.log"));
+        var warmed = DecodeProbe(File.ReadAllText(log + ".pipelines.log"));
+        Check(scanned["ARGCOUNT"] == "4" && scanned["ARG0"] == "shaders" && scanned["ARG1"] == gameDir && scanned["ARG2"] == "--jobs" && scanned["ARG3"] == "4", "deep scan did not pass the explicit game folder and selected workers as separate arguments");
+        Check(warmed["ARGCOUNT"] == "3" && warmed["ARG0"] == "warm" && warmed["ARG1"] == "--jobs" && warmed["ARG2"] == "4", "deep preparation did not warm the full catalogue after scanning");
+        var play = Engine.BuildStart(probe,p,deepRoot,true);
+        foreach (string key in new [] { "VICTORY_HOME", "VICTORY_GAME_DIR", "VICTORY_CACHE_DIR", "VICTORY_NATIVE_1440P", "VICTORY_WINDOWS_BAR_MB", "VICTORY_MENU_DLSS", "VICTORY_FIRSTLANE_PAIR" })
+            Check(scanned[key] == play.EnvironmentVariables[key] && warmed[key] == play.EnvironmentVariables[key], "deep preparation diverged from gameplay setting " + key);
+        Check(play.Arguments.StartsWith("run ") && !play.RedirectStandardOutput && !play.RedirectStandardError, "deep preparation changed the subsequent gameplay start");
+        foreach (bool missing in new [] { true, false })
+        {
+            string invalid = Path.Combine(deepRoot,missing ? "missing-game-folder" : "invalid-game-folder");
+            var invalidScan = DeepProbe(probe,p,deepRoot,invalid + ".trace");
+            var invalidWarm = DeepProbe(probe,p,deepRoot,invalid + ".trace");
+            if (missing) invalidScan.EnvironmentVariables.Remove("VICTORY_GAME_DIR");
+            else invalidScan.EnvironmentVariables["VICTORY_GAME_DIR"] = Path.Combine(deepRoot,"does-not-exist");
+            Reject(() => ShaderPreparation.RunDeepAsync(invalidScan,invalidWarm,invalid,null,CancellationToken.None).GetAwaiter().GetResult(), "deep preparation accepted a missing game folder");
+            Check(!File.Exists(invalid + ".trace"), "invalid folder started a scan using an implicit engine default");
+        }
+        foreach (bool failScan in new [] { true, false })
+        {
+            string failure = Path.Combine(deepRoot,failScan ? "scan-failure" : "pipeline-failure");
+            var failedScan = DeepProbe(probe,p,deepRoot,failure + ".trace");
+            var failedWarm = DeepProbe(probe,p,deepRoot,failure + ".trace");
+            if (failScan) failedScan.EnvironmentVariables["VICTORY_TEST_SCAN"] = "fail";
+            else failedWarm.EnvironmentVariables["VICTORY_TEST_WARM"] = "fail";
+            Check(ShaderPreparation.RunDeepAsync(failedScan,failedWarm,failure,null,CancellationToken.None).GetAwaiter().GetResult() == (failScan ? 9 : 7), "deep preparation hid the failed stage exit code");
+            Check(File.ReadAllLines(failure + ".trace").SequenceEqual(failScan ? new [] { "shaders:start" } : new [] { "shaders:start", "shaders:end", "warm:start" }), "deep preparation continued after a failed stage");
+            if (failScan) Check(!File.Exists(failure + ".pipelines.log"), "pipeline stage started after scan failure");
+        }
+        foreach (bool cancelScan in new [] { true, false })
+            using (var cancel = new CancellationTokenSource())
+            {
+                string cancelled = Path.Combine(deepRoot,cancelScan ? "scan-cancelled" : "pipeline-cancelled");
+                string pidFile = cancelled + ".pids";
+                var cancelledScan = DeepProbe(probe,p,deepRoot,cancelled + ".trace");
+                var cancelledWarm = DeepProbe(probe,p,deepRoot,cancelled + ".trace");
+                var active = cancelScan ? cancelledScan : cancelledWarm;
+                active.EnvironmentVariables[cancelScan ? "VICTORY_TEST_SCAN" : "VICTORY_TEST_WARM"] = "cancel";
+                active.EnvironmentVariables["VICTORY_TEST_CHILD_PID"] = pidFile;
+                string preserved = Path.Combine(active.EnvironmentVariables["VICTORY_CACHE_DIR"],"existing-cache.fixture");
+                File.WriteAllText(preserved,"keep existing cache");
+                var task = ShaderPreparation.RunDeepAsync(cancelledScan,cancelledWarm,cancelled,null,cancel.Token,4);
+                CheckCancelledChildren(task,cancel,pidFile);
+                Check(File.ReadAllLines(cancelled + ".trace").SequenceEqual(cancelScan ? new [] { "shaders:start" } : new [] { "shaders:start", "shaders:end", "warm:start" }), "deep preparation started another stage after cancellation");
+                Check(File.ReadAllText(preserved) == "keep existing cache", "cancelling deep preparation removed existing cache content");
+                if (cancelScan) Check(!File.Exists(cancelled + ".pipelines.log"), "pipeline stage started after scan cancellation");
+            }
+        foreach (bool deep in new [] { false, true })
+            using (var cancel = new CancellationTokenSource())
+            {
+                string cancelled = Path.Combine(deepRoot,deep ? "deep-pre-cancelled" : "warm-pre-cancelled");
+                var cancelledScan = DeepProbe(probe,p,deepRoot,cancelled + ".trace");
+                var cancelledWarm = DeepProbe(probe,p,deepRoot,cancelled + ".trace");
+                cancel.Cancel(); bool observed = false;
+                try
+                {
+                    var task = deep ? ShaderPreparation.RunDeepAsync(cancelledScan,cancelledWarm,cancelled,null,cancel.Token,4)
+                        : ShaderPreparation.RunAsync(cancelledWarm,cancelled,null,cancel.Token,true,4);
+                    task.GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException) { observed = true; }
+                Check(observed && !File.Exists(cancelled + ".trace"), "pre-cancelled preparation started a process");
+            }
     }
     public static int Main(string[] args)
     {
@@ -52,6 +167,7 @@ internal static class LauncherTests
             string game = Path.Combine(gameDir, Engine.ExpectedGame); File.Copy(probe, game, true);
             var p = new Preferences { Game=game };
             Check(p.FpsLimit == 60, "new installs must start capped at 60 FPS");
+            Check(p.PrepareAllShaders && p.ShaderWorkers == 2, "new installs must prepare all discovered shaders with two workers");
             p.Save(root); var loaded = Preferences.Load(root);
             Check(loaded.Game == game && loaded.Resolution == "1080p" && loaded.LowMemory, "settings round trip");
             p.Resolution = "1440p"; p.Save(root);
@@ -65,10 +181,33 @@ internal static class LauncherTests
                 File.WriteAllText(Path.Combine(migration,"settings.xml"), "<Coastline>"+setting+"</Coastline>");
                 Check(Preferences.Load(migration).FpsLimit == 60, "legacy or invalid FPS must use safe default");
             }
+            string shaderMigration = Path.Combine(root, "shader-migration"); Directory.CreateDirectory(shaderMigration);
+            foreach (string setting in new [] { "", "<ShaderWorkers>0</ShaderWorkers>", "<ShaderWorkers>-1</ShaderWorkers>", "<ShaderWorkers>3</ShaderWorkers>", "<ShaderWorkers>8</ShaderWorkers>", "<ShaderWorkers>bad</ShaderWorkers>", "<ShaderWorkers>999999999999</ShaderWorkers>", "<PrepareAllShaders>bad</PrepareAllShaders>" })
+            {
+                File.WriteAllText(Path.Combine(shaderMigration,"settings.xml"), "<Coastline>"+setting+"</Coastline>");
+                var migrated = Preferences.Load(shaderMigration);
+                Check(migrated.PrepareAllShaders && migrated.ShaderWorkers == 2, "legacy or invalid shader settings must use full preparation and safe workers");
+            }
+            p.PrepareAllShaders = false;
+            foreach (int workers in new [] { 1, 2, 4 })
+            {
+                p.ShaderWorkers = workers; p.Save(root);
+                var selected = Preferences.Load(root);
+                Check(!selected.PrepareAllShaders && selected.ShaderWorkers == workers, "shader preparation settings round trip");
+                var copied = selected.Copy(); copied.PrepareAllShaders = true; copied.ShaderWorkers = 1;
+                Check(!selected.PrepareAllShaders && selected.ShaderWorkers == workers, "draft shader settings changed saved preferences");
+            }
+            p.ShaderWorkers = 3; p.Save(root);
+            Check(Preferences.Load(root).ShaderWorkers == 2, "invalid in-memory worker count was saved without normalization");
+            p.PrepareAllShaders = true; p.ShaderWorkers = 2; p.Save(root);
+            Check(Preferences.Load(root).PrepareAllShaders, "full preparation preference was not persisted");
             p.FpsLimit = 60;
             var warm = Engine.BuildStart(probe,p,root,true);
-            Check(ShaderPreparation.DescribeProgress("83581 pipelines known, 0 made before (hash, GPU), 0 bad; 2785 to make, 2 processes") == "Preparing 2785 cached shaders with 2 workers…", "preparation status exposes diagnostics");
-            Check(ShaderPreparation.DescribeProgress("1000 of 2785, 32 s") == "Prepared 1000 of 2785 cached shaders · 32 seconds", "preparation progress count");
+            Check(ShaderPreparation.DescribeProgress("83581 pipelines known, 0 made before (hash, GPU), 0 bad; 2785 to make, 2 processes") == "Preparing 2785 recorded pipelines with 2 workers…", "preparation status exposes diagnostics");
+            Check(ShaderPreparation.DescribeProgress("1000 of 2785, 32 s") == "Processed 1000 of 2785 recorded pipelines · 32 seconds", "preparation progress must not count every processed pipeline as successfully prepared");
+            Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3") == "Scanning game files · 12 files · 9 shaders ready (4 new, 5 reused) · 2 failed · 1 unreadable, 3 oversized files", "scan progress hid failures or confused new translations with cached work");
+            Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3 corrupt=2") == "Scanning game files · 12 files · 9 shaders ready (4 new, 5 reused) · 2 failed · 1 unreadable, 3 oversized files · 2 corrupt records", "scan progress hid corrupt shader records");
+            Check(ShaderPreparation.DescribeProgress("7 prepared, 2 refused, 1 crashed; 10 of 12 processed in 4 s") == "Pipeline pass · 7 prepared · 2 refused · 1 compiler crashes · 10 of 12 processed", "preparation summary hid refused, crashed or unprocessed pipelines");
             Check(ShaderPreparation.DescribeProgress("shader hash aabbcc failed") == null, "raw shader diagnostics shown in UI");
             Check(!ShaderPreparation.HasCachedPipelines(warm), "empty shader cache was prepared");
             string pipelineDir = Path.Combine(warm.EnvironmentVariables["VICTORY_CACHE_DIR"],"pipelines"); Directory.CreateDirectory(pipelineDir);
@@ -86,6 +225,16 @@ internal static class LauncherTests
             string allLog=Path.Combine(root,"warm-all.log");
             Check(ShaderPreparation.RunAsync(allWarm,allLog,null,CancellationToken.None,true).GetAwaiter().GetResult()==0,"full catalogue process failed");
             Check(File.ReadAllText(allLog).Contains("ARGCOUNT=3") && !File.ReadAllText(allLog).Contains("ARG3="),"full catalogue was restricted to previously used pipelines");
+            foreach (bool all in new [] { false, true })
+                foreach (int workers in new [] { 1, 2, 4, 3 })
+                {
+                    string log = Path.Combine(root, "warm-workers-" + all + "-" + workers + ".log");
+                    Check(ShaderPreparation.RunAsync(Engine.BuildStart(probe,p,root,true),log,null,CancellationToken.None,all,workers).GetAwaiter().GetResult() == 0, "selected-worker preparation failed");
+                    var actual = DecodeProbe(File.ReadAllText(log));
+                    Check(actual["ARG0"] == "warm" && actual["ARG1"] == "--jobs" && actual["ARG2"] == (workers == 3 ? "2" : workers.ToString()), "worker setting did not reach the compiler command safely");
+                    Check(actual["ARGCOUNT"] == (all ? "3" : "4") && (all || actual["ARG3"] == "--used"), "worker setting changed preparation coverage");
+                    Check(actual["VICTORY_CACHE_DIR"] == allWarm.EnvironmentVariables["VICTORY_CACHE_DIR"] && actual["VICTORY_NATIVE_1440P"] == "1", "worker setting changed the profile or cache");
+                }
             var playAfterWarm=Engine.BuildStart(probe,p,root,true);
             Check(playAfterWarm.Arguments.StartsWith("run ") && !playAfterWarm.RedirectStandardOutput,"warm leaked arguments/redirection into play");
             Check(playAfterWarm.EnvironmentVariables["VICTORY_FRAME_LOG"].EndsWith("-frames.csv"),"gameplay frame log missing");
@@ -95,18 +244,10 @@ internal static class LauncherTests
                 string pidFile=Path.Combine(root,"warm-child.pid"); if(File.Exists(pidFile))File.Delete(pidFile);
                 var cancelledWarm=Engine.BuildStart(probe,p,root,true);
                 cancelledWarm.EnvironmentVariables["VICTORY_TEST_WARM"]="cancel"; cancelledWarm.EnvironmentVariables["VICTORY_TEST_CHILD_PID"]=pidFile;
-                var task=ShaderPreparation.RunAsync(cancelledWarm,Path.Combine(root,"warm-cancelled.log"),null,cancel.Token);
-                var timeout=Stopwatch.StartNew();
-                while(!File.Exists(pidFile) && timeout.ElapsedMilliseconds<5000)Thread.Sleep(25);
-                Check(File.Exists(pidFile),"compiler child fixture did not start");
-                using(var child=Process.GetProcessById(Int32.Parse(File.ReadAllText(pidFile))))
-                {
-                    cancel.Cancel();
-                    bool cancelled=false; try { task.GetAwaiter().GetResult(); } catch(OperationCanceledException) {cancelled=true;}
-                    Check(cancelled,"preparation cancellation was ignored");
-                    Check(child.WaitForExit(5000),"cancelling preparation left a compiler child running");
-                }
+                var task=ShaderPreparation.RunAsync(cancelledWarm,Path.Combine(root,"warm-cancelled.log"),null,cancel.Token,true,4);
+                CheckCancelledChildren(task,cancel,pidFile);
             }
+            CheckDeepPreparation(probe,p,root,gameDir);
             string malicious = Path.Combine(root, "bad-xml"); Directory.CreateDirectory(malicious);
             File.WriteAllText(Path.Combine(malicious, "settings.xml"), "<!DOCTYPE x [<!ENTITY e SYSTEM 'file:///not-read'>]><Coastline><Game>&e;</Game></Coastline>");
             Reject(() => Preferences.Load(malicious), "DTD was accepted");
