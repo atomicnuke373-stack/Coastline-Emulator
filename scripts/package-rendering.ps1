@@ -9,8 +9,33 @@ $Validation = [IO.Path]::GetFullPath($Validation)
 $Output = [IO.Path]::GetFullPath($Output)
 $evidence = Join-Path $Validation 'evidence'
 $report = Get-Content -LiteralPath (Join-Path $evidence 'validation.json') -Raw | ConvertFrom-Json
+if ($report.schema -ne 2) { throw 'Validation schema 2 with explicit depth conformance is required.' }
 if (!$report.success -or $report.depth_bounds_diagnostic -ne 'passed' -or $report.required_warp_fixture -ne 'passed' -or $report.required_shader_fixture -ne 'passed' -or $report.required_loop_fixture -ne 'passed') {
-    throw 'Successful validation, including the depth-bounds diagnostic and all three required WARP fixtures, is required.'
+    throw 'Successful required validation, including the native depth diagnostic and all three rendering fixtures, is required.'
+}
+if ($report.depth_conformance -notin @('conformant','known-warp-limitation')) { throw 'Depth conformance must be explicit; diagnostic success alone is insufficient.' }
+$strictDepthTest = 'pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws'
+$excluded = @($report.excluded_tests)
+if ($excluded.Count -ne 1 -or $excluded[0].package -ne 'victory-gpu' -or $excluded[0].name -ne $strictDepthTest -or $excluded[0].stage -ne 'rust-gpu-regressions' -or [string]::IsNullOrWhiteSpace($excluded[0].reason)) {
+    throw 'Exactly the recorded strict depth conformance test may be excluded from the broad GPU suite.'
+}
+$limitations = @($report.known_limitations)
+if ($report.depth_conformance -eq 'known-warp-limitation') {
+    if ($limitations.Count -ne 1 -or $limitations[0].id -ne 'warp-depth-bounds' -or $limitations[0].conformance_test -ne $strictDepthTest -or [string]::IsNullOrWhiteSpace($limitations[0].description)) {
+        throw 'The observed WARP limitation must be explicitly recorded.'
+    }
+    $depthNote = @"
+KNOWN DEPTH CONFORMANCE LIMITATION (NOT FIXED)
+This WARP device ignores native depth bounds when ordinary depth is disabled.
+The required diagnostic verified the exact native behaviour, device identity,
+resource/debug validity and production/native equivalence. This is not a passed
+depth conformance test. The strict test remains in source and is explicitly
+excluded once from the broad suite. The ALWAYS/no-write workaround was withdrawn
+because it suppressed required late pixel-shader UAV writes.
+"@
+} else {
+    if ($limitations.Count -ne 0) { throw 'Conformant depth results must not contain unsupported limitation claims.' }
+    $depthNote = 'Depth conformance: all specification assertions in the required WARP diagnostic passed.'
 }
 if (@($report.stages | Where-Object { !$_.success }).Count -ne 0) { throw 'The evidence contains unsuccessful stages.' }
 $revision = (& git -C $root rev-parse HEAD).Trim()
@@ -55,12 +80,14 @@ Source commit: $revision
 Rust toolchain: $($report.rust_toolchain)
 Engine profile/features: release / diagnostics
 
+$depthNote
+
 This package contains the exact binaries recorded in validation/validation.json
 and their corresponding source. It is an experimental branch build, not the
 previous measured release described by historical notes in the source archive.
 
-The depth-bounds diagnostic and required sparse-texture, partial-image-store
-and constant-trip-loop execution/readback fixtures passed on D3D12 WARP.
+The required sparse-texture, partial-image-store and constant-trip-loop
+execution/readback fixtures passed on D3D12 WARP. Depth status is stated above.
 Other device-dependent tests may have skipped; see the individual logs.
 Hardware GPU behaviour, gameplay performance and visual parity have not been
 validated by this build workflow. No game, saves, caches or optional NVIDIA
@@ -73,7 +100,7 @@ $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullNa
     [ordered]@{path=$_.FullName.Substring($stage.Length+1).Replace('\','/');bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
 })
 [ordered]@{
-    schema=1
+    schema=2
     name='Coastline Emulator'
     channel='rendering-experimental'
     source_commit=$revision
@@ -85,6 +112,9 @@ $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullNa
     required_shader_fixture=$report.required_shader_fixture
     required_loop_fixture=$report.required_loop_fixture
     depth_bounds_diagnostic=$report.depth_bounds_diagnostic
+    depth_conformance=$report.depth_conformance
+    known_limitations=$report.known_limitations
+    excluded_tests=$report.excluded_tests
     hardware_gpu_validated=$false
     gameplay_validated=$false
     release=$false

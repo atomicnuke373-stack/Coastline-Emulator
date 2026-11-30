@@ -3,12 +3,19 @@
 ## Rendering correctness branch
 
 This branch adds texture staging-coherence repairs, packed image-store support,
-bounded rendering-health telemetry and required Windows upload/readback fixtures.
+proven constant-trip shader-loop bounds, rendering-health telemetry and required
+Windows upload/readback fixtures.
 See [the implementation and validation record](engine/docs/rendering-correctness.md).
 Use `scripts/validate-rendering.ps1` and `scripts/package-rendering.ps1` to build
 an experimental package with its corresponding source and exact validation
 manifest. Gameplay performance, visual parity and full ray tracing still require
 separate validation. The 0.1.4 notes below describe the imported release base.
+
+**Known depth limitation:** The tested Windows WARP device ignored depth bounds
+when ordinary depth testing was disabled. An attempted ALWAYS/no-write workaround
+was withdrawn because it suppressed required late pixel-shader UAV writes. Production depth state remains
+native. The build records this conformance limitation explicitly; it does not
+claim a depth-bounds fix. The strict conformance test remains available separately.
 
 An experimental Windows Xbox Series emulator project with the native **Sunset** launcher. Coastline combines the previously tested local VIctory-NVIDIA / Neptune integration with a simple Windows interface.
 

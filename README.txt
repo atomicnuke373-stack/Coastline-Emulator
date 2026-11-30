@@ -5,6 +5,17 @@ BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
 
+The rendering changes address three specific faults:
+- Valid zero-filled texture updates no longer retain an older image merely
+  because the new pixels are zero; unreadable memory is handled separately.
+- Partial-channel texture stores map packed source values to the right channels,
+  including half-precision values and zero-filled omitted channels.
+- Statically proven constant-trip shader loops can use their required iteration
+  count, up to 4,096, instead of being cut off by the ordinary pixel-stage cap.
+  Unproven loops and explicit user overrides keep their existing limits.
+Rendering-health CSV observations help locate remaining fallback paths. This is
+not a full ray-tracing implementation or a measured visual-parity release.
+
 Extract the whole ZIP to a folder, then open Coastline.exe.
 Press Play story and choose game_scarlett_master.exe from your own local game
 folder. Coastline remembers that location. It never copies the game into the
@@ -84,6 +95,16 @@ validated only as recorded in validation/; the required graphics fixtures use
 D3D12 WARP, Microsoft's software device. They do not establish compatibility or
 performance on every graphics card. Making gameplay practical on 16 GB of system
 RAM remains ongoing work. No new FPS or visual-parity claim is made here.
+
+KNOWN DEPTH LIMITATION
+The tested Windows WARP device ignored depth bounds with ordinary depth testing
+disabled. The attempted ALWAYS/no-write workaround also lost required pixel-shader memory
+writes, so that production change was withdrawn. This build retains native
+depth state and delivers the texture-update, partial-store and proven-loop
+corrections. Validation records depth conformance separately, including the
+known WARP limitation and the strict test excluded from the broad software-GPU
+suite. That strict test remains available in source. See BUILD-INFO.txt and
+validation/validation.json for the actual result of this package's run.
 
 The imported engine combined NVIDIA v2026.11.28.03 with the accepted V6/Neptune
 work and the DLSS correction, at cbed6f15b9c84e751f3656445b6cb6accb8ab9dd.

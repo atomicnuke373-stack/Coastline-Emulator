@@ -24,40 +24,6 @@ disassembles half-precision cases. A separate explicitly invoked Windows fixture
 requires a D3D12 device and checks stored pixels. The existing translator source
 fingerprint invalidates older cached translations automatically.
 
-### Depth bounds with ordinary depth testing disabled
-
-Windows WARP execution exposed an inherited failure: a pipeline requesting
-depth bounds while ordinary depth testing was disabled did not reject pixels
-outside the bounds. Direct and replayed commands, newly created and loaded PSOs,
-and commands before and after PSO binding all reproduced it. Reading the depth
-buffer confirmed the expected stored value. An independent control with ordinary
-depth testing set to `ALWAYS` and depth writes set to `ZERO` produced the required
-accept/reject results.
-
-The failure and control are recorded in
-[Windows validation run 46468078488](https://github.com/atomicnuke373-stack/Coastline-Emulator/actions/runs/46468078488).
-The intended behaviour follows the
-[Microsoft depth-bounds specification](https://microsoft.github.io/DirectX-Specs/d3d/DepthBoundsTest.html);
-Microsoft's [sample](https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/Samples/Desktop/D3D12DepthBoundsTest/src/D3D12DepthBoundsTest.cpp)
-also enables bounds while disabling ordinary depth testing.
-
-The host now uses that equivalent ordinary-depth state for bounds-enabled,
-depth-disabled pipelines with a declared depth format and no forced sample
-count. Guest graphics state, stencil fields and shader early-depth flags remain
-unchanged. Unknown depth formats and forced-sample configurations retain their
-original descriptors. Both graphics and mesh stream construction apply the same
-helper. Changed host PSOs use a policy-version suffix in the pipeline library;
-the same policy also invalidates offline warm-success records.
-
-This addresses the demonstrated host interaction. It does not fix the separate
-deferred depth-plane conversion problem listed below. The Windows regression
-retains an unnormalized native diagnostic and checks the emulator's required
-output. Additional controls cover depth preservation, absent/read-only depth
-views and pixel UAV effects with early and late depth testing. Hardware and
-gameplay results remain separate from the WARP checks. Stencil descriptor fields
-are structurally checked; live stencil operations and NaNs stored in the depth
-buffer are not covered by this execution matrix.
-
 ### Proven fixed-length shader loops
 
 The existing pixel-stage watchdog can truncate a valid 256- or 512-iteration
@@ -125,6 +91,52 @@ Zero counts do not prove correct rendering. Nonzero counts identify cases to
 capture and reproduce. Existing contextual logs remain useful for resource and
 shader details. Disable optional file output when measuring its overhead.
 
+## Withdrawn depth workaround and known WARP limitation
+
+Windows WARP execution exposed an inherited failure: a pipeline requesting
+depth bounds while ordinary depth testing was disabled did not reject pixels
+outside the bounds. Direct and replayed commands, newly created and loaded PSOs,
+and commands before and after PSO binding all reproduced it. Reading the depth
+buffer confirmed the expected stored value. An independent control with ordinary
+depth testing set to `ALWAYS` and depth writes set to `ZERO` produced the required
+accept/reject results.
+
+The initial failure and visibility control are recorded in
+[Windows validation run 46468078488](https://github.com/atomicnuke373-stack/Coastline-Emulator/actions/runs/46468078488).
+The intended behaviour follows the
+[Microsoft depth-bounds specification](https://microsoft.github.io/DirectX-Specs/d3d/DepthBoundsTest.html);
+Microsoft's [sample](https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/Samples/Desktop/D3D12DepthBoundsTest/src/D3D12DepthBoundsTest.cpp)
+also enables bounds while disabling ordinary depth testing.
+
+Expanded execution in
+[Windows validation run 46475717318](https://github.com/atomicnuke373-stack/Coastline-Emulator/actions/runs/46475717318)
+rejected that workaround. The ALWAYS/no-write state corrected the visible pixels
+but suppressed required UAV writes from late pixel shaders on rejected pixels,
+with both writable and read-only depth views. The unmodified native control
+preserved those writes while incorrectly drawing the rejected pixels. Correct
+colour alone did not establish equivalent shader behaviour.
+
+**The production normalization and its cache policy were withdrawn.** Graphics
+and mesh pipelines again use the title's native depth state. ALWAYS/no-write
+remains only as a diagnostic control. This branch does not fix depth-bounds
+conformance or the separate deferred depth-plane conversion problem below.
+
+The original strict conformance test retains the specification's pixel/depth/UAV
+expectations and remains directly runnable. The broad WARP suite explicitly
+excludes that one test and records its name and reason. A separate required WARP
+diagnostic checks device identity, valid descriptors, pipeline creation/loading,
+command replay, actual depth values, pixel writes and the debug error queue. It
+compares production behaviour with independent native controls and reports either
+conformance or the specific observed WARP limitation; other discrepancies fail.
+No-DSV cases use an UNKNOWN-format PSO, as required by D3D12 validation.
+
+The validation manifest and BUILD-INFO distinguish the known limitation from
+successful rendering corrections. Experimental packaging requires the diagnostic
+to execute plus every other suite and targeted graphics gate to pass. It does
+not certify full depth conformance. Hardware and gameplay results remain
+unverified. Live stencil operations and NaNs stored in the depth buffer are not
+covered by this execution matrix.
+
 ## Validation commands
 
 Run from the repository root on Windows with the pinned toolchain available:
@@ -135,8 +147,22 @@ Run from the repository root on Windows with the pinned toolchain available:
 ```
 
 Packaging requires successful validation of the same committed source and checks
-the binary hashes. The experimental archive includes source and validation
-evidence. It excludes game data, saves, runtime caches and optional vendor SDKs.
+the binary hashes. The required depth diagnostic records conformance separately;
+the known WARP limitation described above is allowed only in the explicitly
+experimental package and is disclosed in its manifest and BUILD-INFO. The three
+new graphics fixtures and all other required suites must pass. The archive
+includes source and validation evidence. It excludes game data, saves, runtime
+caches and optional vendor SDKs.
+
+To run the strict depth-bounds conformance test separately on Windows:
+
+```powershell
+cd engine
+cargo +1.98.1 test --locked -p victory-gpu --features diagnostics pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws -- --exact --nocapture --test-threads=1
+```
+
+It still fails when the device exhibits the documented bounds-ignored behaviour;
+the diagnostic does not change those strict expectations.
 
 Portable compiler/format tests and production helper tests run in CI separately.
 The Windows-only backend has existing non-Windows compilation gaps; portable
@@ -148,6 +174,7 @@ helper tests do not claim that the whole GPU crate is supported on Linux.
 | --- | --- |
 | Placed writable views | Establish supported resource flags, aliases, ownership and view lifetime; prove actual writes/readbacks before enabling a new path. |
 | CPU/GPU ownership | Reproduce CPU writes following GPU writes to the same allocation or alias; track the actual latest generation. |
+| Depth bounds | Reproduce native behaviour on physical GPUs and implement a faithful repair preserving late pixel-shader effects; the withdrawn ALWAYS/no-write workaround is not equivalent on the tested WARP device. |
 | Depth and format conversions | Reproduce dependent same-list reads and incompatible copies; insert faithful conversions at the required use boundary. |
 | Shader joins and wave64 | Implement missing semantics exposed by stricter analysis; a global strict-mode toggle alone can remove currently drawing shaders. |
 | Sampling and numerical modes | Compare representative shaders against an independent reference before changing derivative/rounding behaviour. |

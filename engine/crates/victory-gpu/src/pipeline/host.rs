@@ -5,7 +5,6 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
@@ -861,37 +860,6 @@ impl HostPipeline {
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
-/// Host state policy is also part of the offline warm-success fingerprint.
-/// Changing a PSO's effective description must not reuse its previous name.
-pub(super) const DEPTH_BOUNDS_POLICY: &str = "depth-bounds-always-no-write-v1";
-
-/// Keep the title's disabled ordinary depth test as an unconditional pass
-/// with no writes while retaining depth bounds. The WARP device on Windows
-/// 2025 advertises depth bounds but ignores them when DepthEnable is false;
-/// the native ALWAYS/no-write control executes them correctly. Stencil and
-/// shader early-depth flags are unchanged. No declared depth target and TIR
-/// (forced samples) keep their original descriptors: those configurations
-/// must not acquire an enabled ordinary depth test.
-fn host_depth_bounds<'a>(
-    mut depth: D3D12_DEPTH_STENCIL_DESC1,
-    format: DXGI_FORMAT,
-    forced_samples: u32,
-    name: &'a str,
-) -> (D3D12_DEPTH_STENCIL_DESC1, Cow<'a, str>) {
-    if depth.DepthBoundsTestEnable.as_bool()
-        && !depth.DepthEnable.as_bool()
-        && format != DXGI_FORMAT_UNKNOWN
-        && forced_samples == 0
-    {
-        depth.DepthEnable = true.into();
-        depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        (depth, Cow::Owned(format!("{name}-{DEPTH_BOUNDS_POLICY}")))
-    } else {
-        (depth, Cow::Borrowed(name))
-    }
-}
-
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
@@ -922,12 +890,11 @@ fn graphics_depth_bounds_pipeline(
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let (depth, name) = host_depth_bounds(depth, d.DSVFormat, d.RasterizerState.ForcedSampleCount, name);
-    graphics_depth_bounds_stream(device, root, d, depth, &name)
+    graphics_depth_bounds_stream(device, root, d, depth, name)
 }
 
 /// The literal native stream constructor, also used by the diagnostic
-/// control to distinguish host policy from the runtime's original behaviour.
+/// control with an explicit native descriptor independent of guest decoding.
 fn graphics_depth_bounds_stream(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1043,7 +1010,6 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name)
     };
     if depth_bounds {
-        let (depth, name) = host_depth_bounds(g.depth1(), g.depth_format, g.rasterizer.ForcedSampleCount, name);
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
@@ -1051,7 +1017,7 @@ fn mesh_pipeline(
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
@@ -1060,7 +1026,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, &name)
+        stream_pipeline(device, &mut stream, name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -1269,57 +1235,45 @@ mod tests {
         return float4(p * 2.0 - 1.0, 0.5, 1.0);
     }";
 
-    #[test]
-    fn depth_bounds_host_state_preserves_guest_and_stencil() {
-        let mut g = GraphicsState::default();
-        g.depth_bounds = true;
-        g.depth.DepthEnable = false.into();
-        // Both values are ignored while guest depth is disabled. They must
-        // not become an active NEVER test or an enabled depth write.
-        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_NEVER;
-        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-        g.depth.StencilEnable = true.into();
-        g.depth.StencilReadMask = 0x35;
-        g.depth.StencilWriteMask = 0x72;
-        g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
-        g.depth.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_INCR;
-        let guest = g.depth1();
-        let (effective, name) = host_depth_bounds(guest, DXGI_FORMAT_D32_FLOAT, 0, "guest-pso");
-        assert_eq!(g.depth1(), guest, "host policy must not change guest state");
-        let mut expected = guest;
-        expected.DepthEnable = true.into();
-        expected.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        expected.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        assert_eq!(effective, expected, "every stencil and bounds field is preserved");
-        assert_eq!(name, format!("guest-pso-{DEPTH_BOUNDS_POLICY}"));
-        assert_eq!(host_depth_bounds(guest, DXGI_FORMAT_D32_FLOAT, 0, "guest-pso").1, name);
-
-        for (depth, format, forced) in [
-            (guest, DXGI_FORMAT_UNKNOWN, 0),
-            (guest, DXGI_FORMAT_D32_FLOAT, 1),
-            (guest, DXGI_FORMAT_D32_FLOAT, 4),
-            (D3D12_DEPTH_STENCIL_DESC1 { DepthBoundsTestEnable: false.into(), ..guest }, DXGI_FORMAT_D32_FLOAT, 0),
-            (D3D12_DEPTH_STENCIL_DESC1 { DepthEnable: true.into(), ..guest }, DXGI_FORMAT_D32_FLOAT, 0),
-        ] {
-            let (effective, name) = host_depth_bounds(depth, format, forced, "guest-pso");
-            assert_eq!(effective, depth);
-            assert_eq!(name, "guest-pso", "unchanged descriptors retain their cache identity");
-        }
-    }
-
     /// A graphics pipeline with `DepthBoundsTestEnable` loads back from the
     /// pipeline library and culls or passes fragments according to
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
     fn depth_bounds_pipeline_loads_and_filters_draws() {
+        run_depth_bounds_fixture(false);
+    }
+
+    /// Required software-device comparison. A precisely checked existing
+    /// WARP limitation is reported explicitly; it is never called conformance.
+    /// The strict specification test above remains available and unchanged.
+    #[test]
+    #[ignore = "requires explicitly selected D3D12 WARP and its debug layer"]
+    fn depth_bounds_warp_diagnostic() {
+        assert!(cfg!(feature = "diagnostics"), "enable diagnostics for this required WARP check");
+        assert!(crate::switch::on("VICTORY_D3D12_WARP"), "explicit WARP selection is required");
+        assert!(crate::switch::on("VICTORY_D3D12_DEBUG"), "the debug layer is required");
+        run_depth_bounds_fixture(true);
+    }
+
+    fn run_depth_bounds_fixture(warp_diagnostic: bool) {
         use windows::core::Interface;
 
         let Some(host) = host() else {
+            assert!(!warp_diagnostic, "the required WARP device is unavailable");
             return;
         };
         if !host.depth_bounds() {
+            assert!(!warp_diagnostic, "the required WARP device did not advertise depth bounds");
             eprintln!("no host depth bounds support; skipped");
             return;
+        }
+        if warp_diagnostic {
+            let warp = crate::host::warp_adapter().expect("a verified software adapter");
+            let warp = warp.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>().unwrap();
+            // SAFETY: querying the identity of two live D3D12/DXGI objects.
+            let (expected, actual) = unsafe { (warp.GetDesc1().unwrap().AdapterLuid, host.device.GetAdapterLuid()) };
+            assert_eq!(actual, expected, "the tested device must be the verified WARP adapter");
+            eprintln!("depth-bounds WARP adapter verified");
         }
         // Host submission drains InfoQueue into tracing. A callback retains
         // errors before that drain, including validation of no-DSV draws.
@@ -1371,6 +1325,7 @@ mod tests {
             assert!(debug.is_some(), "the requested D3D12 debug callback must be available");
         }
         let Some(dxc) = dxc() else {
+            assert!(!warp_diagnostic, "the required PC shader compiler is unavailable");
             eprintln!("no PC dxc.exe; skipped");
             return;
         };
@@ -1425,6 +1380,7 @@ mod tests {
         unsafe { g.read(21, (&raw const sub).cast()) };
         assert!(g.depth_bounds);
         assert!(!g.depth.DepthEnable.as_bool(), "guest depth must stay disabled");
+        assert_eq!(g.depth1(), sub.1, "guest decoding must preserve the native depth descriptor");
         assert!(g.describe().contains("depth-bounds"));
         g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
         g.targets.NumRenderTargets = 1;
@@ -1468,7 +1424,7 @@ mod tests {
         // ALWAYS with no depth writes should have the same ordinary depth-test
         // outcome, while retaining depth bounds. This distinguishes a runtime
         // interaction with DepthEnable from lost bounds state or stale depth.
-        let mut always_depth = g.depth1();
+        let mut always_depth = sub.1;
         always_depth.DepthEnable = true.into();
         always_depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         always_depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -1481,10 +1437,10 @@ mod tests {
         )
         .expect("always-pass/no-write depth control PSO made");
         let raw_pso = graphics_depth_bounds_stream(
-            &host.device, &root, &desc, g.depth1(), &format!("{name}-raw-native-depth-off"),
+            &host.device, &root, &desc, sub.1, &format!("{name}-raw-native-depth-off"),
         ).expect("unnormalized native depth-off diagnostic PSO made");
 
-        let uav_pipeline = |early: bool| {
+        let uav_pipeline = |early: bool, depth_format: DXGI_FORMAT| {
             let flag = if early { "[earlydepthstencil]" } else { "" };
             let source = format!(
                 "RWByteAddressBuffer hits : register(u0); {flag}
@@ -1496,17 +1452,21 @@ mod tests {
             let shader = compile(&dxc, dir.path(), &source, "ps_6_5");
             let mut desc = desc.clone();
             desc.PS = code(&shader);
+            desc.DSVFormat = depth_format;
             let name = super::super::library::name(
-                "graphics depth-bounds UAV test", &root_blob, &[&vs, &shader], &g.describe(),
+                "graphics depth-bounds UAV test", &root_blob, &[&vs, &shader],
+                &format!("{}; native DSV format {}", g.describe(), depth_format.0),
             );
-            let normalized = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+            let production = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
                 .expect("guest-depth-off UAV pipeline made");
-            let raw = graphics_depth_bounds_stream(&host.device, &root, &desc, g.depth1(), &format!("{name}-raw-native-depth-off"))
+            let raw = graphics_depth_bounds_stream(&host.device, &root, &desc, sub.1, &format!("{name}-raw-native-depth-off"))
                 .expect("unnormalized native UAV diagnostic pipeline made");
-            (normalized, raw)
+            (production, raw)
         };
-        let (late_uav, raw_late_uav) = uav_pipeline(false);
-        let (early_uav, raw_early_uav) = uav_pipeline(true);
+        let (late_uav, raw_late_uav) = uav_pipeline(false, DXGI_FORMAT_D32_FLOAT);
+        let (early_uav, raw_early_uav) = uav_pipeline(true, DXGI_FORMAT_D32_FLOAT);
+        let (late_no_dsv, _) = uav_pipeline(false, DXGI_FORMAT_UNKNOWN);
+        let (early_no_dsv, _) = uav_pipeline(true, DXGI_FORMAT_UNKNOWN);
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
@@ -1599,7 +1559,7 @@ mod tests {
         };
         // Four colour rows, four D32 rows (256-byte pitches), then sixteen
         // per-pixel UAV words. Retain actual depth and side effects as well
-        // as colour so the host normalization is checked beyond visibility.
+        // as colour so native behaviour is checked beyond visibility.
         let readback = make_buffer(2112, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let hits = make_buffer(64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
         let zeros = make_buffer(64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -1780,8 +1740,9 @@ mod tests {
             }
         }
         // Observe the unmodified native DepthEnable=false stream separately.
-        // Its reject result identifies runtimes needing the normalization;
-        // the production guest-off paths above retain strict reject/pass checks.
+        // The production guest-off paths above retain strict reject/pass checks
+        // in the conformance test; the WARP diagnostic compares both paths.
+        let mut raw_results = Vec::new();
         for (min, max, within) in [(0.6, 1.0, false), (0.4, 0.6, true)] {
             let (pixel, stored_depth, writes) = run_draw(min, max, false, true, true, false, &raw_pso);
             eprintln!("depth bounds raw-native depth-off [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, specification_colour={}", if within { 255 } else { 0 });
@@ -1790,22 +1751,26 @@ mod tests {
             if within {
                 assert_eq!(pixel, 255, "the raw native accepting control must draw");
             }
+            raw_results.push((min, max, pixel));
         }
+        let mut raw_uav_results = Vec::new();
         for (early, pipeline) in [(false, &raw_late_uav), (true, &raw_early_uav)] {
             for (min, max) in [(0.6, 1.0), (0.4, 0.6)] {
                 let (pixel, stored_depth, writes) = run_draw(min, max, false, true, true, false, pipeline);
                 eprintln!("depth bounds raw-native UAV early={early} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, writes={writes:x?}");
                 assert_eq!(stored_depth, 0.5);
+                raw_uav_results.push((early, min, max, pixel, writes));
             }
         }
         // Depth bounds without a bound DSV pass. Without early-depth flags a
         // rejected pixel still executes its UAV write; forced early depth
         // suppresses those writes. The guest's ordinary depth remains off.
         let mut uav_results = Vec::new();
-        for (early, pipeline) in [(false, &late_uav), (true, &early_uav)] {
+        for (early, pipeline, no_dsv) in [(false, &late_uav, &late_no_dsv), (true, &early_uav, &early_no_dsv)] {
             for (bind_depth, read_only) in [(true, false), (true, true), (false, false)] {
                 for (min, max, within) in [(0.6, 1.0, false), (0.4, 0.6, true)] {
                     let passes = within || !bind_depth;
+                    let pipeline = if bind_depth { pipeline } else { no_dsv };
                     let (pixel, stored_depth, writes) = run_draw(min, max, false, true, bind_depth, read_only, pipeline);
                     let expected_pixel = if passes { 255 } else { 0 };
                     let expected_write = if passes || !early { 0x13579BDF } else { 0 };
@@ -1813,6 +1778,53 @@ mod tests {
                     uav_results.push((early, bind_depth, read_only, min, max, pixel, stored_depth, writes, expected_pixel, expected_write));
                 }
             }
+        }
+        assert_eq!(results.len(), 18, "all created, cached and replayed controls must execute");
+        assert_eq!(raw_results.len(), 2);
+        assert_eq!(raw_uav_results.len(), 4);
+        assert_eq!(uav_results.len(), 12, "all writable/read-only/absent DSV cases must execute");
+        assert!(!g.depth.DepthEnable.as_bool(), "guest state remains unchanged after all draws");
+        for (_, _, _, _, _, _, stored_depth) in &results {
+            assert_eq!(*stored_depth, 0.5, "guest depth must remain unchanged");
+        }
+        for (_, _, _, _, _, _, stored_depth, _, _, _) in &uav_results {
+            assert_eq!(*stored_depth, 0.5, "guest depth must remain unchanged");
+        }
+        if let Some(debug) = &debug {
+            assert_eq!(debug.counts[1].load(Ordering::Relaxed), 0, "the depth-bounds fixture emitted D3D12 validation errors");
+        }
+        if warp_diagnostic {
+            // Equality alone is insufficient: independently require either
+            // the specification's complete output family or the exact native
+            // WARP bounds-ignored family already observed. Anything else is
+            // a new failure, never an accepted known limitation.
+            for (source, path, min, max, expected, pixel, _) in &results {
+                if *source == "depth-always-control" {
+                    assert_eq!(pixel, expected, "native ALWAYS control {path}: [{min}, {max}]");
+                } else {
+                    let raw = raw_results.iter().find(|(lo, hi, _)| lo == min && hi == max).unwrap();
+                    assert_eq!(*pixel, raw.2, "production {source}/{path} differs from raw native [{min}, {max}]");
+                }
+            }
+            for (early, bind_depth, read_only, min, max, pixel, _, writes, _, _) in &uav_results {
+                if *bind_depth {
+                    let raw = raw_uav_results.iter().find(|(e, lo, hi, _, _)| e == early && lo == min && hi == max).unwrap();
+                    assert_eq!((*pixel, *writes), (raw.3, raw.4), "production UAV differs from native: early={early} read_only={read_only} [{min}, {max}]");
+                } else {
+                    assert_eq!(*pixel, 255, "UNKNOWN-format no-DSV draws must pass");
+                    assert_eq!(*writes, [0x13579BDF; 16], "no-DSV draws must execute every pixel's UAV write");
+                }
+            }
+            let conformant = results.iter().all(|(_, _, _, _, expected, pixel, _)| expected == pixel)
+                && uav_results.iter().all(|(_, _, _, _, _, pixel, _, writes, expected_pixel, expected_write)| {
+                    pixel == expected_pixel && *writes == [*expected_write; 16]
+                });
+            let known = raw_results.iter().all(|(_, _, pixel)| *pixel == 255)
+                && raw_uav_results.iter().all(|(_, _, _, pixel, writes)| *pixel == 255 && *writes == [0x13579BDF; 16]);
+            assert!(conformant || known, "unrecognized WARP depth-bounds outputs; neither conformant nor the exact known native limitation");
+            let status = if conformant { "conformant" } else { "known-warp-limitation" };
+            eprintln!("depth-bounds WARP diagnostic: {status}; 36 draws checked");
+            return;
         }
         if results.iter().any(|(_, _, _, _, expected, pixel, depth)| expected != pixel || *depth != 0.5) {
             // SAFETY: a live device and message queue. Print directly so a test
@@ -1843,13 +1855,9 @@ mod tests {
             assert_eq!(pixel, expected, "{source}/{path}: depth 0.5 against bounds [{min}, {max}]");
         }
         for (early, bind_depth, read_only, min, max, pixel, stored_depth, writes, expected_pixel, expected_write) in uav_results {
-            assert_eq!(stored_depth, 0.5, "normalization must not enable depth writes");
+            assert_eq!(stored_depth, 0.5, "guest depth must remain unchanged");
             assert_eq!(pixel, expected_pixel, "early={early} DSV={bind_depth} read_only={read_only}: bounds [{min}, {max}]");
             assert_eq!(writes, [expected_write; 16], "early={early} DSV={bind_depth} read_only={read_only}: UAV effects at bounds [{min}, {max}]");
-        }
-        assert!(!g.depth.DepthEnable.as_bool(), "guest state remains unchanged after all draws");
-        if let Some(debug) = debug {
-            assert_eq!(debug.counts[1].load(Ordering::Relaxed), 0, "the depth-bounds fixture emitted D3D12 validation errors");
         }
         eprintln!("depth-bounds guest-off readback, cache, UAV, read-only DSV and no-DSV checks passed");
     }
