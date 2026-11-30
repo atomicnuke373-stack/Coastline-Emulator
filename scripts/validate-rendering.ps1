@@ -24,6 +24,7 @@ $report = [ordered]@{
     engine_features = @('diagnostics')
     regression_test_threads = 1
     fixture_configuration = [ordered]@{VICTORY_D3D12_WARP='1';VICTORY_WARP='1'}
+    debug_layer_fixtures = @('depth-bounds-diagnostic','required-partial-store-warp')
     stages = $stages
     failures = $failures
     depth_bounds_diagnostic = 'not-run'
@@ -90,7 +91,18 @@ try {
     }
     Remove-Item Env:VICTORY_D3D12_WARP,Env:VICTORY_WARP,Env:VICTORY_D3D12_DEBUG
     Invoke-Attempt {
-        Invoke-Checked 'rust-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-formats','-p','victory-shader','-p','victory-pipeline','-p','victory-gpu','--features','victory-gpu/diagnostics,victory-shader/diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+        Invoke-Checked 'rust-formats-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-formats','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+    }
+    # Separate Cargo invocations retain results from every crate when an
+    # earlier test fails. Their failures still fail the aggregate validation.
+    Invoke-Attempt {
+        Invoke-Checked 'rust-gpu-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics,victory-shader/diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+    }
+    Invoke-Attempt {
+        Invoke-Checked 'rust-pipeline-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-pipeline','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+    }
+    Invoke-Attempt {
+        Invoke-Checked 'rust-shader-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','host,diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
     }
 
     # A successful broad suite may contain device-dependent skips. This fixture
@@ -106,15 +118,17 @@ try {
         }
         $report.required_warp_fixture = 'passed'
     }
+    $env:VICTORY_D3D12_DEBUG = '1'
     Invoke-Attempt {
         $report.required_shader_fixture = 'failed'
         Invoke-Checked 'required-partial-store-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','diagnostics','emit::size_tests::partial_image_store_gpu_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
         $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
-        if ($fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
-            throw 'The required shader fixture did not execute exactly one passing test.'
+        if ($fixtureLog -notmatch 'partial-store execution/readback fixture passed' -or $fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+            throw 'The required shader fixture did not complete its execution/readback cases.'
         }
         $report.required_shader_fixture = 'passed'
     }
+    Remove-Item Env:VICTORY_D3D12_DEBUG
     Invoke-Attempt {
         $report.required_loop_fixture = 'failed'
         Invoke-Checked 'required-loop-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','diagnostics','emit::lower::loop_tests::constant_trip_loops_gpu_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')

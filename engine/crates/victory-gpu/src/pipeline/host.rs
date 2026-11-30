@@ -1389,6 +1389,22 @@ mod tests {
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         }];
         let (root, root_blob) = root_signature(&host.device, &params, &[], false).unwrap();
+        // The production root signature enables directly indexed heaps even
+        // when this shader only uses a root UAV. D3D12 requires both heaps to
+        // be bound before setting that signature (debug message 1419).
+        let make_heap = |kind| -> ID3D12DescriptorHeap {
+            // SAFETY: one valid shader-visible heap of the requested type.
+            unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                }).unwrap()
+            }
+        };
+        let views = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        let samplers = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 
         let mut g = GraphicsState::default();
         // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
@@ -1483,11 +1499,14 @@ mod tests {
             let name = super::super::library::name(
                 "graphics depth-bounds UAV test", &root_blob, &[&vs, &shader], &g.describe(),
             );
-            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
-                .expect("guest-depth-off UAV pipeline made")
+            let normalized = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+                .expect("guest-depth-off UAV pipeline made");
+            let raw = graphics_depth_bounds_stream(&host.device, &root, &desc, g.depth1(), &format!("{name}-raw-native-depth-off"))
+                .expect("unnormalized native UAV diagnostic pipeline made");
+            (normalized, raw)
         };
-        let late_uav = uav_pipeline(false);
-        let early_uav = uav_pipeline(true);
+        let (late_uav, raw_late_uav) = uav_pipeline(false);
+        let (early_uav, raw_early_uav) = uav_pipeline(true);
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
@@ -1653,6 +1672,7 @@ mod tests {
                 list.list.OMSetRenderTargets(1, Some(&rtv), false, bind_depth.then_some(&dsv));
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
+                list.list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
                 list.list.SetGraphicsRootSignature(&root);
                 list.list.SetGraphicsRootUnorderedAccessView(0, hits.GetGPUVirtualAddress());
                 list.list.SetPipelineState(pipeline);
@@ -1771,9 +1791,17 @@ mod tests {
                 assert_eq!(pixel, 255, "the raw native accepting control must draw");
             }
         }
+        for (early, pipeline) in [(false, &raw_late_uav), (true, &raw_early_uav)] {
+            for (min, max) in [(0.6, 1.0), (0.4, 0.6)] {
+                let (pixel, stored_depth, writes) = run_draw(min, max, false, true, true, false, pipeline);
+                eprintln!("depth bounds raw-native UAV early={early} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, writes={writes:x?}");
+                assert_eq!(stored_depth, 0.5);
+            }
+        }
         // Depth bounds without a bound DSV pass. Without early-depth flags a
         // rejected pixel still executes its UAV write; forced early depth
         // suppresses those writes. The guest's ordinary depth remains off.
+        let mut uav_results = Vec::new();
         for (early, pipeline) in [(false, &late_uav), (true, &early_uav)] {
             for (bind_depth, read_only) in [(true, false), (true, true), (false, false)] {
                 for (min, max, within) in [(0.6, 1.0, false), (0.4, 0.6, true)] {
@@ -1782,9 +1810,7 @@ mod tests {
                     let expected_pixel = if passes { 255 } else { 0 };
                     let expected_write = if passes || !early { 0x13579BDF } else { 0 };
                     eprintln!("depth bounds UAV early={early} DSV={bind_depth} read_only={read_only} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, writes={writes:x?}");
-                    assert_eq!(stored_depth, 0.5, "normalization must not enable depth writes");
-                    assert_eq!(pixel, expected_pixel, "early={early} DSV={bind_depth} read_only={read_only}: bounds [{min}, {max}]");
-                    assert_eq!(writes, [expected_write; 16], "early={early} DSV={bind_depth} read_only={read_only}: UAV effects at bounds [{min}, {max}]");
+                    uav_results.push((early, bind_depth, read_only, min, max, pixel, stored_depth, writes, expected_pixel, expected_write));
                 }
             }
         }
@@ -1815,6 +1841,11 @@ mod tests {
         for (source, path, min, max, expected, pixel, stored_depth) in results {
             assert_eq!(stored_depth, 0.5, "{source}/{path}: the depth clear must be visible");
             assert_eq!(pixel, expected, "{source}/{path}: depth 0.5 against bounds [{min}, {max}]");
+        }
+        for (early, bind_depth, read_only, min, max, pixel, stored_depth, writes, expected_pixel, expected_write) in uav_results {
+            assert_eq!(stored_depth, 0.5, "normalization must not enable depth writes");
+            assert_eq!(pixel, expected_pixel, "early={early} DSV={bind_depth} read_only={read_only}: bounds [{min}, {max}]");
+            assert_eq!(writes, [expected_write; 16], "early={early} DSV={bind_depth} read_only={read_only}: UAV effects at bounds [{min}, {max}]");
         }
         assert!(!g.depth.DepthEnable.as_bool(), "guest state remains unchanged after all draws");
         if let Some(debug) = debug {

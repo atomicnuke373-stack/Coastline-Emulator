@@ -6,14 +6,25 @@
 //! resource tracking and DXIL lowering, not a duplicate packing helper.
 
 use super::Lowered;
-use super::tests::{S_ENDPGM, lower_with};
+use super::tests::S_ENDPGM;
 use crate::ShaderError;
-use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+use crate::native::{
+    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+};
 
 fn lower_store(words: &[u32]) -> Result<Lowered, ShaderError> {
-    lower_with(
-        words,
-        vec![RootParam {
+    // Retain the original portable cases' 512-byte LDS allocation. The
+    // execution fixture below explicitly declares none because its store
+    // instructions have no LDS or cross-lane dependency.
+    lower_store_with_lds(words, true)
+}
+
+fn lower_store_with_lds(words: &[u32], lds: bool) -> Result<Lowered, ShaderError> {
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 256,
+        layout: vec![RootParam {
             root: RootType::Table,
             table_offset_dwords: 0,
             sgprs: 1,
@@ -21,7 +32,7 @@ fn lower_store(words: &[u32]) -> Result<Lowered, ShaderError> {
             user_data: 0,
             slot: 0,
         }],
-        vec![UsedResource {
+        used: vec![UsedResource {
             kind: ResourceType::Uav,
             root: RootType::Table,
             table_offset_dwords: 0,
@@ -31,7 +42,27 @@ fn lower_store(words: &[u32]) -> Result<Lowered, ShaderError> {
             user_data: 0,
             slot: 0,
         }],
-    )
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (u32::from(lds) << 15) | (2 << 1),
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = crate::ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = crate::structure::structure(&p)?;
+    let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = crate::io::raise(&p, &native)?;
+    super::lower(&super::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
 }
 
 /// A one-thread 2D store. Only supplied VGPRs are initialized, so reading
@@ -60,6 +91,26 @@ const STORE_2D: u32 = 0xF020_1008;
 /// materializes USER_VIEW_ADDRESS user data that the table-only runner
 /// cannot supply.
 pub(in crate::emit) fn partial_store_shader(mask: u32, d16: bool) -> crate::emit::HostShader {
+    let shader = lower_store_with_lds(&partial_store_program(mask, d16), false)
+        .expect("GPU store fixture translates");
+    assert_eq!(
+        shader.wave_size, None,
+        "the fixture has no cross-lane dependency"
+    );
+    crate::emit::HostShader {
+        stage: crate::native::HwStage::Cs,
+        dxil: shader.dxil,
+        user_data: shader.user_data,
+        samplers: shader.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: shader.root_cbvs,
+        root_srvs: shader.root_srvs,
+        root_uavs: shader.root_uavs,
+        root_indexed_views: Vec::new(),
+    }
+}
+
+fn partial_store_program(mask: u32, d16: bool) -> Vec<u32> {
     let mut words = program(STORE_2D, 15, false, &[9.0f32.to_bits(); 4]);
     assert_eq!(words.pop(), Some(S_ENDPGM));
     let values = if d16 {
@@ -75,17 +126,31 @@ pub(in crate::emit) fn partial_store_shader(mask: u32, d16: bool) -> crate::emit
         0x0002_0300 | u32::from(d16) << 31,
         S_ENDPGM,
     ]);
-    let shader = lower_store(&words).expect("GPU store fixture translates");
-    crate::emit::HostShader {
-        stage: crate::native::HwStage::Cs,
-        dxil: shader.dxil,
-        user_data: shader.user_data,
-        samplers: shader.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: shader.root_cbvs,
-        root_srvs: shader.root_srvs,
-        root_uavs: shader.root_uavs,
-        root_indexed_views: Vec::new(),
+    words
+}
+
+#[test]
+fn gpu_store_fixture_does_not_require_an_unrelated_wave_size() {
+    use crate::dxbc::{Container, FourCC};
+    let wave_range = |dxil: &[u8]| {
+        let container = Container::parse(dxil).unwrap();
+        let psv = container.part(FourCC::PSV0).unwrap().data;
+        // PSV runtime-info size, followed by min/max lane counts at
+        // runtime-info offsets16 and20, independent of emitted IR text.
+        assert_eq!(u32::from_le_bytes(psv[..4].try_into().unwrap()), 48);
+        let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+        let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+        (min, max)
+    };
+    for d16 in [false, true] {
+        for mask in 1..=15 {
+            let words = partial_store_program(mask, d16);
+            let old = lower_store(&words).expect("LDS-declaring control translates");
+            assert_eq!(old.wave_size, Some(32));
+            assert_eq!(wave_range(&old.dxil), (32, 32));
+            let shader = partial_store_shader(mask, d16);
+            assert_eq!(wave_range(&shader.dxil), (0, u32::MAX));
+        }
     }
 }
 

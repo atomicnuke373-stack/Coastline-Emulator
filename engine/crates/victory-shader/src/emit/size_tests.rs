@@ -302,13 +302,16 @@ fn partial_image_store_gpu_readback() {
                 validator.validate(&mut shader.dxil.clone()).expect("store fixture DXIL validates");
             }
             let views = [View::TextureUav(1, 1)];
+            eprintln!("partial-store execution mask={mask:#x} d16={d16}");
             let outputs = run(&shader, &views);
             assert!(!outputs.is_empty(), "no D3D12 adapter executed the store fixture");
             for (label, got) in outputs {
                 assert_eq!(got, expected.map(f32::to_bits), "{label}: mask={mask:#x} d16={d16}");
             }
+            eprintln!("partial-store readback mask={mask:#x} d16={d16}: passed");
         }
     }
+    eprintln!("partial-store execution/readback fixture passed");
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
