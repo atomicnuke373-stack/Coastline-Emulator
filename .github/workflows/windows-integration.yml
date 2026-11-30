@@ -1,0 +1,60 @@
+name: Coastline integration build
+
+on:
+  push:
+    branches: [build/verified-fixes-20261130]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coastline-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  formats:
+    name: Portable decoder regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Run decoder and texture format tests
+        working-directory: engine
+        run: cargo test --locked -p victory-formats
+
+  windows:
+    name: Windows regressions and release build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Run engine regressions
+        working-directory: engine
+        run: cargo test --locked -p victory-formats -p victory-shader -p victory-gpu -p victory-hle -p victory-pipeline --lib
+      - name: Build launcher and engine
+        run: ./build-all.ps1 -Output ./build
+      - name: Package binaries and corresponding source
+        run: ./package-build.ps1 -Build ./build -Output ./dist
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coastline-0.1.5-integration-Windows-x64
+          path: dist/Coastline-0.1.5-integration-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
