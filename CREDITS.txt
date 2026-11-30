@@ -9,8 +9,18 @@ Mouse/keyboard controls: https://github.com/ItsMK1/VIctory-MnK-patches
 Integrated through VIctory-NVIDIA v2026.11.28.03 (GPL-3.0).
 Original authors' attribution, dependency licences and asset-policy exception
 are retained in the complete corresponding engine source archive.
-Engine source revision: cbed6f15b9c84e751f3656445b6cb6accb8ab9dd
-Engine SHA256: 1C5EEDDB0B8293F68A3ED658723441D051706284F7CFB10561A3383D5E51D4C2
+Imported 0.1.4 engine source revision: cbed6f15b9c84e751f3656445b6cb6accb8ab9dd
+Historical 0.1.4 binary SHA256: 1C5EEDDB0B8293F68A3ED658723441D051706284F7CFB10561A3383D5E51D4C2
+New experimental packages record their actual source and binary hashes in
+package-manifest.json. The historical hash above is not a rebuilt binary hash.
+
+Packed image-store work adapted from these GPL-3.0-or-later VIctory changes,
+with additional validation and conservative unsupported-case handling:
+https://github.com/Marvisak/VIctory/commit/76520648bdfcd6cf79c03939d892b6fff7689138
+https://github.com/Xbygone/victory-bygone/commit/d7f2b82fd28994c86072170dcb177456aa2f20f6
+Semantics checked against AMD's RDNA2 shader instruction-set architecture,
+sections 8.2.1 and 8.2.5:
+https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture
 
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is

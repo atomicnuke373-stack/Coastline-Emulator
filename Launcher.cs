@@ -197,6 +197,7 @@ namespace Coastline
             string session = "engine-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
             env["VICTORY_LOG_FILE"] = Path.Combine(logs, session + ".log");
             env["VICTORY_FRAME_LOG"] = Path.Combine(logs, session + "-frames.csv");
+            env["VICTORY_RENDER_HEALTH_LOG"] = Path.Combine(logs, session + "-render-health.csv");
             env["VICTORY_MENU_CONSOLE"] = p.Resolution == "1440p" ? "series-x" : "series-s";
             env["VICTORY_MENU_RES"] = "1440";
             env["VICTORY_MENU_FRAMEGEN"] = "0";
@@ -279,7 +280,7 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — preview 0.1.4\n\nSunset launcher with original generated artwork.\nNVIDIA v2026.11.28.03 with the local V6 / Neptune integration.\nEngine source: cbed6f15b9c8\n\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — rendering experimental build\n\nSunset launcher with original generated artwork.\nTexture and shader correctness changes on the 0.1.4 base.\nBuild and validation details: BUILD-INFO.txt and package-manifest.json\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }

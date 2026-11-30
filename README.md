@@ -1,5 +1,15 @@
 # Coastline Emulator
 
+## Rendering correctness branch
+
+This branch adds texture staging-coherence repairs, packed image-store support,
+bounded rendering-health telemetry and required Windows upload/readback fixtures.
+See [the implementation and validation record](engine/docs/rendering-correctness.md).
+Use `scripts/validate-rendering.ps1` and `scripts/package-rendering.ps1` to build
+an experimental package with its corresponding source and exact validation
+manifest. Gameplay performance, visual parity and full ray tracing still require
+separate validation. The 0.1.4 notes below describe the imported release base.
+
 An experimental Windows Xbox Series emulator project with the native **Sunset** launcher. Coastline combines the previously tested local VIctory-NVIDIA / Neptune integration with a simple Windows interface.
 
 **0.1.4 preview** integrates VIctory-NVIDIA `v2026.11.28.03` controls and the local DLSS camera-constant correction. See [CHANGELOG.txt](CHANGELOG.txt) for the release scope and limitations. Changes that failed local performance comparisons remain experimental.
@@ -9,7 +19,7 @@ This repository contains **source code and original launcher artwork only**. Gam
 ## What's included
 
 - A native `Coastline.exe` launcher built from the C# and XAML in this repository.
-- The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `cbed6f15b9c84e751f3656445b6cb6accb8ab9dd`.
+- The complete emulator source under [`engine/`](engine/), imported from engine revision `cbed6f15b9c84e751f3656445b6cb6accb8ab9dd` and modified by the rendering-correctness changes listed above.
 - Play story, remembered local game location, 1080p and 1440p profiles, automatic DLSS Quality when available, and memory-saving defaults.
 - A saved **30-240 FPS limit** in Settings, defaulting to **60 FPS**, including for older settings files. It applies at the next game start, including startup screens.
 - **Emulator setup** on the home screen downloads official supporting software, with separate choices for playing and building from source.

@@ -25,6 +25,9 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+#[cfg(test)]
+mod image_store_tests;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -11566,6 +11569,14 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
+        // The load/sample zero-mask convention must never turn a store
+        // into an unintended write of its first VGPR. Nonzero store masks
+        // have specified packed-source semantics; keep the zero case
+        // explicit until its memory effect has a native reference.
+        let raw_dmask = *dmask;
+        if name == "image_store" && raw_dmask == 0 {
+            return Err("an image store with no channels");
+        }
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
@@ -11737,13 +11748,16 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
+            // An atomic on this entry establishes an integer view, even
+            // when a later store supplies several packed components.
+            // Signed extension of packed 16-bit integers needs format
+            // information not established here (the one-channel case
+            // below is safe only when its value is known to be small).
+            let is_counter = self.is_counter(src);
+            if is_counter && raw_dmask != 1 && *d16 {
+                return Err("a 16-bit image store of some channels");
             }
+            let counter = raw_dmask == 1 && is_counter;
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11780,24 +11794,45 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = Vec::new();
-            for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+            // RDNA2 ISA 8.2.1/8.2.5: enabled components are packed in
+            // consecutive VGPRs; the whole texel is written and missing
+            // components become zero. DXIL typed stores require mask 0xF
+            // and four defined values; the bound format ignores channels
+            // it does not have. Adapted from VIctory's partial-store work
+            // (76520648bdfcd6cf79c03939d892b6fff7689138), preserving this
+            // base's integer-counter inference and d16 restrictions.
+            let mut vals = if is_counter {
+                [self.s.m.i32(0); 4]
+            } else {
+                [self.s.m.f32(0); 4]
+            };
+            let mut packed = 0u8;
+            for (channel, out) in vals.iter_mut().enumerate() {
+                if raw_dmask & (1 << channel) == 0 {
+                    continue;
+                }
+                // d16: two enabled f16 components per VGPR, low half first.
+                let r = if *d16 { packed / 2 } else { packed };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                *out = if is_counter {
+                    self.i32_of(v)?
+                } else if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if packed % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
+                    let low = self.s.m.i32(0xFFFF);
+                    x = self.s.m.bin(self.cur, Bin::And, x, low);
                     let f32t = self.s.t.f32;
                     self.s
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 } else {
                     self.float_of(v)?
-                });
+                };
+                packed += 1;
             }
+            let props = if is_counter { (kind | 0x1000 | rov, 0x105) } else { props };
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -11807,7 +11842,7 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
-                "textureStore.f32",
+                if is_counter { "textureStore.i32" } else { "textureStore.f32" },
                 Attr::NoUnwind,
                 void,
                 67,
@@ -13659,7 +13694,7 @@ mod tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
@@ -13818,7 +13853,7 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
-    fn lower_with(
+    pub(super) fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,

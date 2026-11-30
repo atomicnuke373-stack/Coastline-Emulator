@@ -16,6 +16,10 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+mod content;
+
+#[cfg(test)]
+mod stream_tests;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -102,7 +106,7 @@ pub(crate) struct Staging {
 /// (memory not watched), or the write-watch asking it was detiled after.
 #[derive(Default)]
 struct Last {
-    hash: Option<Digest>,
+    content: content::Content<Digest>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -1401,7 +1405,7 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).content.hash();
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
@@ -1446,7 +1450,7 @@ impl Staging {
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && !exact && last.hash.is_some() {
+        if alone && !exact && last.content.hash().is_some() {
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
@@ -1456,10 +1460,14 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
-            });
+            let copied = self.refresh_watched(last, size);
+            if copied {
+                last.partial = None;
+            } else {
+                // Nothing readable, or conversion failed: the current write
+                // notification must not suppress a retry of these contents.
+                last.asked = 0;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1553,17 +1561,11 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
-                if last.hash == Some(hash) {
-                    return false;
-                }
-                last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
-                    return false;
-                }
-                self.detile(read);
-                true
+                // The bytes alone cannot distinguish a valid zero clear
+                // from a missing mapping. Count successful reads, including
+                // interior resident pages and readable zero-valued pages.
+                let got = crate::host::read_there(self.memory, read);
+                last.content.apply(digest(read), got, || self.detile(read))
             });
             #[cfg(feature = "diagnostics")]
             if changed {
@@ -1583,14 +1585,11 @@ impl Staging {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
-                    return size;
+                if last.content.apply(hash, size, || self.detile(tiled)) {
+                    found_blind(last);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 }
-                last.hash = Some(hash);
-                found_blind(last);
-                self.detile(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
             });
         }
@@ -1600,15 +1599,21 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
-            return size;
+        if last.content.apply(hash, size, || self.detile(tiled)) {
+            found_blind(last);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         }
-        last.hash = Some(hash);
-        found_blind(last);
-        self.detile(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
+    }
+
+    /// A write-watch refresh avoids hashing, but still distinguishes valid
+    /// zero bytes from unreadable pages and invalidates any older digest.
+    fn refresh_watched(&self, last: &mut Last, size: usize) -> bool {
+        with_read(size, |read| {
+            let got = crate::host::read_there(self.memory, read);
+            last.content.watched(got, || self.detile(read))
+        })
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
@@ -1624,17 +1629,13 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
-            }
+            last.content.apply(digest(read), size, || self.detile(read));
             true
         });
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
-        } else if last.hash.is_none() && fill_unlocked() {
+        } else if !last.content.filled() && fill_unlocked() {
             self.fill(last, size)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
@@ -1657,12 +1658,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
-                changed = true;
-            }
+            changed = last.content.apply(digest(read), size, || self.detile(read));
             true
         });
         EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
@@ -1692,8 +1688,7 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
-                last.hash = Some(digest(read));
-                self.detile(read);
+                last.content.apply(digest(read), got as usize, || self.detile(read));
             }
             got
         });
@@ -1710,7 +1705,7 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
+    fn detile(&self, tiled: &[u8]) -> bool {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1757,9 +1752,10 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                return false;
             }
         }
+        true
     }
 }
 

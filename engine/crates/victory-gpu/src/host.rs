@@ -7240,6 +7240,8 @@ impl HostList {
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::render_health::record(crate::render_health::Event::LateDepthConversion, 1);
         }
         drop(twins);
         if copy {
@@ -9762,6 +9764,8 @@ struct Meter {
     since: std::time::Instant,
     window: Option<crate::frame_log::PresentWindow>,
     detailed: Option<crate::frame_log::FrameLog<std::fs::File>>,
+    #[cfg(feature = "diagnostics")]
+    health: Option<crate::render_health::HealthLog<std::fs::File>>,
     summary: Option<std::fs::File>,
     summary_submit: [u64; 2],
     summary_copyback: [u64; 2],
@@ -9787,6 +9791,8 @@ impl Meter {
             window: None,
             detailed: crate::frame_log::open("VICTORY_FRAME_LOG", None)
                 .and_then(|file| crate::frame_log::FrameLog::new(file).ok()),
+            #[cfg(feature = "diagnostics")]
+            health: crate::render_health::open(now),
             summary: crate::frame_log::open("VICTORY_FRAMETIME_DUMP", Some(
                 "frame,frames,fps,frame_ms_avg,frame_ms_max,cpu_prepare_ms,submit_wait_ms,copyback_ms,copyback_mb,draws,dropped,indirect,left_out\n")),
             summary_submit: SUBMISSION_US.each_ref().map(|v| v.load(Ordering::Relaxed)),
@@ -9810,6 +9816,13 @@ impl Meter {
 
     /// Uses the timestamp immediately after a successful DXGI Present.
     fn record_present(&mut self, frame: u64, now: std::time::Instant, present_us: u64) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(log) = &mut self.health
+            && let Err(error) = log.present(frame, now, crate::render_health::snapshot())
+        {
+            tracing::warn!(%error, "stopping rendering health log");
+            self.health = None;
+        }
         let Some(log) = &mut self.detailed else { return };
         let sample = crate::frame_log::Sample {
             cpu_prepare_us: SUBMISSION_US[0].load(Ordering::Relaxed),

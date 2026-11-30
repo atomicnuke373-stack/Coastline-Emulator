@@ -5120,6 +5120,15 @@ fn make_twinned(
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
+                #[cfg(feature = "diagnostics")]
+                crate::render_health::record(
+                    if *unordered {
+                        crate::render_health::Event::PlacedTextureUavNull
+                    } else {
+                        crate::render_health::Event::PlacedTextureSrvNull
+                    },
+                    1,
+                );
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 if *unordered || at != 0 {
                     // shortcut: unordered access to a texture the title placed

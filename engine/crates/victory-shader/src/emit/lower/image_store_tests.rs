@@ -1,0 +1,258 @@
+//! Regression coverage for typed stores with packed source components.
+//!
+//! The expected channel values below are independently expanded from AMD's
+//! RDNA2 ISA, sections 8.2.1 and 8.2.5. Windows execution/readback coverage
+//! lives in `emit::size_tests`; portable checks exercise real ISA decoding,
+//! resource tracking and DXIL lowering, not a duplicate packing helper.
+
+use super::Lowered;
+use super::tests::{S_ENDPGM, lower_with};
+use crate::ShaderError;
+use crate::native::{ResourceType, RootParam, RootType, UsedResource};
+
+fn lower_store(words: &[u32]) -> Result<Lowered, ShaderError> {
+    lower_with(
+        words,
+        vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }],
+    )
+}
+
+/// A one-thread 2D store. Only supplied VGPRs are initialized, so reading
+/// disabled channels accidentally is a translation failure.
+fn program(op: u32, mask: u32, d16: bool, data: &[u32]) -> Vec<u32> {
+    let mut words = vec![
+        0xBE84_0300,
+        0xBE85_0380, // descriptor-table pointer s[4:5]
+        0xF40C_0202,
+        0xFA00_0000, // descriptor -> s[8:15]
+        0x7E00_0280,
+        0x7E02_0280, // x = y = 0
+    ];
+    for (k, &value) in data.iter().enumerate() {
+        words.extend([0x7E00_02FF | ((3 + k as u32) << 17), value]);
+    }
+    words.extend([op | mask << 8, 0x0002_0300 | u32::from(d16) << 31, S_ENDPGM]);
+    words
+}
+
+const STORE_2D: u32 = 0xF020_1008;
+
+// Source channels are 1, -2, 0.5, 4. Missing output channels are zero.
+// Explicit cases include sparse masks: the nth enabled channel consumes
+// the nth source, irrespective of its destination channel number.
+const EXPECTED: [[f32; 4]; 15] = [
+    [1.0f32, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [1.0, -2.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [1.0, 0.0, -2.0, 0.0],
+    [0.0, 1.0, -2.0, 0.0],
+    [1.0, -2.0, 0.5, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+    [1.0, 0.0, 0.0, -2.0],
+    [0.0, 1.0, 0.0, -2.0],
+    [1.0, -2.0, 0.0, 0.5],
+    [0.0, 0.0, 1.0, -2.0],
+    [1.0, 0.0, -2.0, 0.5],
+    [0.0, 1.0, -2.0, 0.5],
+    [1.0, -2.0, 0.5, 4.0],
+];
+
+#[test]
+fn partial_stores_match_explicit_whole_texel_stores() {
+    let packed = [1.0f32, -2.0, 0.5, 4.0].map(f32::to_bits);
+    for (index, channels) in EXPECTED.into_iter().enumerate() {
+        let mask = index as u32 + 1;
+        let count = mask.count_ones() as usize;
+        let partial = lower_store(&program(STORE_2D, mask, false, &packed[..count]))
+            .unwrap_or_else(|e| panic!("mask {mask:#x}: {e}"));
+        let whole = lower_store(&program(STORE_2D, 15, false, &channels.map(f32::to_bits)))
+            .expect("explicit whole-texel reference lowers");
+        assert_eq!(partial.dxil, whole.dxil, "mask {mask:#x}");
+    }
+}
+
+#[test]
+fn partial_d16_stores_consume_only_packed_source_registers() {
+    let packed = [0xC000_3C00u32, 0x4400_3800];
+    for mask in 1u32..=15 {
+        let registers = mask.count_ones().div_ceil(2) as usize;
+        let shader = lower_store(&program(STORE_2D, mask, true, &packed[..registers]))
+            .unwrap_or_else(|e| panic!("d16 mask {mask:#x}: {e}"));
+        assert!(!shader.dxil.is_empty());
+    }
+}
+
+/// DXIL containers can number constants differently even when the
+/// instructions agree. Compare the official disassembler's result for
+/// explicit half conversion versus a d16 store, and validate both.
+#[test]
+#[ignore = "requires VICTORY_TEST_DXC and VICTORY_TEST_DXV executable paths"]
+fn partial_d16_stores_match_explicit_conversions_and_whole_texel_stores() {
+    let packed = [0xC000_3C00u32, 0x4400_3800]; // 1, -2, 0.5, 4
+    for (index, channels) in EXPECTED.into_iter().enumerate() {
+        let mask = index as u32 + 1;
+        let registers = mask.count_ones().div_ceil(2) as usize;
+        let shader = lower_store(&program(STORE_2D, mask, true, &packed[..registers]))
+            .unwrap_or_else(|e| panic!("d16 mask {mask:#x}: {e}"));
+        // Independent ISA spelling: explicit half-to-float conversions
+        // into four destination channels, followed by an ordinary full
+        // 32-bit store. No partial-store or d16-store logic is used by
+        // this reference program. A zero channel is written explicitly.
+        let mut reference = program(STORE_2D, 15, false, &[]);
+        let store = reference.split_off(reference.len() - 3);
+        for (k, value) in channels.into_iter().enumerate() {
+            let destination = (k as u32 + 3) << 17;
+            if value == 0.0 {
+                reference.push(0x7E00_0280 | destination); // v_mov_b32 0
+            } else {
+                let half = match value {
+                    1.0 => 0xC000_3C00,
+                    -2.0 => 0xC000,
+                    0.5 => 0x4400_3800,
+                    4.0 => 0x4400,
+                    _ => unreachable!(),
+                };
+                reference.extend([0x7E00_16FF | destination, half]); // v_cvt_f32_f16
+            }
+        }
+        reference.extend(store);
+        let reference = lower_store(&reference).expect("explicit half conversions lower");
+        assert_eq!(
+            validate_and_dump(&shader.dxil),
+            validate_and_dump(&reference.dxil),
+            "d16 mask {mask:#x}: reference conversion differs"
+        );
+    }
+}
+
+fn validate_and_dump(dxil: &[u8]) -> String {
+    let dxc = std::env::var_os("VICTORY_TEST_DXC").expect("set VICTORY_TEST_DXC to dxc");
+    let dxv = std::env::var_os("VICTORY_TEST_DXV").expect("set VICTORY_TEST_DXV to dxv");
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "coastline-shader-{}-{now}-{serial}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&path).expect("create isolated shader fixture directory");
+    let scratch = Scratch(path);
+    let file = scratch.0.join("shader.dxil");
+    std::fs::write(&file, dxil).unwrap();
+    let validation = std::process::Command::new(dxv)
+        .arg(&file)
+        .output()
+        .expect("run dxv");
+    assert!(
+        validation.status.success(),
+        "DXIL validation failed: {}{}",
+        String::from_utf8_lossy(&validation.stdout),
+        String::from_utf8_lossy(&validation.stderr)
+    );
+    let dump = std::process::Command::new(dxc)
+        .arg("-dumpbin")
+        .arg(&file)
+        .output()
+        .expect("run dxc");
+    assert!(
+        dump.status.success(),
+        "DXIL disassembly failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    String::from_utf8(dump.stdout).expect("DXIL disassembly is UTF-8")
+}
+
+fn counter_program(mask: u32, d16: bool, value: u32) -> Vec<u32> {
+    let mut words = program(STORE_2D, mask, d16, &[]);
+    let store = words.split_off(words.len() - 3);
+    words.extend([
+        0x7E04_0283, // v2 = 3
+        0xF044_3108,
+        0x0002_0200, // image_atomic_add establishes integer view
+        value,       // v3 = 9, or the returned (unknown) counter value
+    ]);
+    for register in 4..=6 {
+        words.push(0x7E00_0289 | register << 17); // remaining components = 9
+    }
+    words.extend(store);
+    words
+}
+
+#[test]
+fn stores_to_atomic_counter_views_keep_integer_types() {
+    let one = lower_store(&counter_program(1, false, 0x7E06_0289)).unwrap();
+    let four = lower_store(&counter_program(15, false, 0x7E06_0289)).unwrap();
+    // Both write [9,9,9,9] through the same integer descriptor. A float
+    // store would write the bits of 9 interpreted as a float instead.
+    assert_eq!(one.dxil, four.dxil);
+    assert!(lower_store(&counter_program(1, true, 0x7E06_0289)).is_ok());
+    assert!(lower_store(&counter_program(1, true, 0x7E06_0302)).is_err());
+    for mask in [3, 5, 15] {
+        assert!(lower_store(&counter_program(mask, true, 0x7E06_0289)).is_err());
+    }
+    assert!(matches!(
+        lower_store(&counter_program(0, false, 0x7E06_0289)),
+        Err(ShaderError::Unsupported {
+            what: "an image store with no channels",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn zero_mask_store_is_not_reinterpreted_as_one_channel() {
+    // The RDNA2 reference establishes the nonzero masks' packing rules.
+    // Keep the zero case explicitly unsupported until its memory effect
+    // has an independently established native reference.
+    for d16 in [false, true] {
+        let result = lower_store(&program(STORE_2D, 0, d16, &[9]));
+        assert!(matches!(
+            result,
+            Err(ShaderError::Unsupported {
+                what: "an image store with no channels",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn mip_and_packed_store_opcodes_remain_unsupported() {
+    for op in [0xF024_1008, 0xF028_1008, 0xF02C_1008] {
+        let result = lower_store(&program(op, 1, false, &[1.0f32.to_bits()]));
+        assert!(matches!(
+            result,
+            Err(ShaderError::Unsupported {
+                what: "an image store to a mip level",
+                ..
+            })
+        ));
+    }
+}

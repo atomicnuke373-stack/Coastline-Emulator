@@ -1141,6 +1141,8 @@ extern "system" fn copy_buffer_region(
 fn unlike(dst: This, src: This) -> bool {
     let unlike = crate::resource::stands_in(dst) != crate::resource::stands_in(src);
     if unlike {
+        #[cfg(feature = "diagnostics")]
+        crate::render_health::record(crate::render_health::Event::IncompatibleFormatCopy, 1);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(?dst, ?src, "copy between a stand-in target and title-format texels skipped")

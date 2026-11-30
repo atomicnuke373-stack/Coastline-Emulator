@@ -1228,6 +1228,8 @@ mod tests {
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
     fn depth_bounds_pipeline_loads_and_filters_draws() {
+        use windows::core::Interface;
+
         let Some(host) = host() else {
             return;
         };
@@ -1294,7 +1296,7 @@ mod tests {
         let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        let cached_pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
@@ -1362,7 +1364,11 @@ mod tests {
             };
             let rd = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: 1024,
+                // Four colour rows followed by four D32 rows, each with the
+                // required 256-byte pitch. Read the actual stored depth too:
+                // a failed bounds test otherwise cannot distinguish a stale
+                // clear from command replay, pipeline caching or the driver.
+                Width: 2048,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -1390,14 +1396,24 @@ mod tests {
             out.unwrap()
         };
 
-        let run_draw = |min: f32, max: f32| -> u8 {
+        let run_draw = |min: f32, max: f32, replay: bool, pipeline: &ID3D12PipelineState| -> (u8, f32) {
             let mut state = crate::draw::State::default();
-            let first_list = host.new_list().unwrap();
-            state.set_depth_bounds(&first_list, min, max);
-            first_list.close();
-            // Replay onto a second host list, exercising `State::replay`.
+            let first_list = replay.then(|| host.new_list().unwrap());
+            if let Some(first_list) = &first_list {
+                state.set_depth_bounds(first_list, min, max);
+                first_list.close();
+            }
             let list = host.new_list().unwrap();
-            state.replay(&list);
+            if replay {
+                // Replay onto a second host list, exercising `State::replay`.
+                state.replay(&list);
+            } else {
+                // Independent control: bypass the emulator's state recording
+                // and replay, keeping the same PSO, views and resources.
+                let native = list.list.cast::<ID3D12GraphicsCommandList1>().unwrap();
+                // SAFETY: an open list on the checked depth-bounds device.
+                unsafe { native.OMSetDepthBounds(min, max) };
+            }
             let rtv = host.rtv(Some(&color), None);
             let dsv = host.dsv(&depth, None);
             let vp = D3D12_VIEWPORT {
@@ -1422,7 +1438,7 @@ mod tests {
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
                 list.list.SetGraphicsRootSignature(&root);
-                list.list.SetPipelineState(&pso);
+                list.list.SetPipelineState(pipeline);
                 list.list
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.list.DrawInstanced(3, 1, 0, 0);
@@ -1458,21 +1474,90 @@ mod tests {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 )]);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &depth,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let depth_dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 1024,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_D32_FLOAT,
+                                Width: 4,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let depth_src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&depth),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&depth_dst, 0, 0, 0, &depth_src, None);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &depth,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                )]);
             }
             list.close();
             host.execute(&[&list]);
             let mut ptr = std::ptr::null_mut();
-            // SAFETY: `execute` waited for the GPU; readback holds 1024 bytes.
+            // SAFETY: `execute` waited for the GPU; readback holds 2048 bytes.
             unsafe {
                 readback.Map(0, None, Some(&mut ptr)).unwrap();
                 let pixel = *ptr.cast::<u8>();
+                let stored_depth = ptr.cast::<u8>().add(1024).cast::<f32>().read();
                 readback.Unmap(0, None);
-                pixel
+                (pixel, stored_depth)
             }
         };
 
-        assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
-        assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+        let mut results = Vec::new();
+        for (source, pipeline) in [("created", &pso), ("library-loaded", &cached_pso)] {
+            for (path, replay) in [("native", false), ("replayed", true)] {
+                for (min, max, expected) in [(0.6, 1.0, 0), (0.4, 0.6, 255)] {
+                    let (pixel, stored_depth) = run_draw(min, max, replay, pipeline);
+                    eprintln!("depth bounds {source}/{path} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, expected_colour={expected}");
+                    results.push((source, path, min, max, expected, pixel, stored_depth));
+                }
+            }
+        }
+        if results.iter().any(|(_, _, _, _, expected, pixel, depth)| expected != pixel || *depth != 0.5) {
+            // SAFETY: a live device and message queue. Print directly so a test
+            // failure retains diagnostics even without a tracing subscriber.
+            unsafe {
+                eprintln!("depth-bounds device status: {:?}", host.device.GetDeviceRemovedReason());
+                if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
+                    for index in 0..queue.GetNumStoredMessages().min(64) {
+                        let mut size = 0usize;
+                        if queue.GetMessage(index, None, &mut size).is_err() || size == 0 || size > 64 * 1024 {
+                            continue;
+                        }
+                        let mut bytes = vec![0u64; size.div_ceil(8)];
+                        let at = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if queue.GetMessage(index, Some(at), &mut size).is_ok() {
+                            let message = &*at;
+                            let text = std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength);
+                            eprintln!("D3D12 {} severity {}: {}", message.ID.0, message.Severity.0, String::from_utf8_lossy(text).trim_end_matches('\0'));
+                        }
+                    }
+                } else {
+                    eprintln!("D3D12 info queue unavailable; rerun in a fresh process with VICTORY_D3D12_DEBUG=1 and --features diagnostics");
+                }
+            }
+        }
+        for (source, path, min, max, expected, pixel, stored_depth) in results {
+            assert_eq!(stored_depth, 0.5, "{source}/{path}: the depth clear must be visible");
+            assert_eq!(pixel, expected, "{source}/{path}: depth 0.5 against bounds [{min}, {max}]");
+        }
     }
 
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {

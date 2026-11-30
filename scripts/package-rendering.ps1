@@ -1,0 +1,94 @@
+#requires -Version 7.2
+param(
+    [string]$Validation = (Join-Path $PSScriptRoot '../build/rendering-validation'),
+    [string]$Output = (Join-Path $PSScriptRoot '../dist')
+)
+$ErrorActionPreference = 'Stop'
+$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$Validation = [IO.Path]::GetFullPath($Validation)
+$Output = [IO.Path]::GetFullPath($Output)
+$evidence = Join-Path $Validation 'evidence'
+$report = Get-Content -LiteralPath (Join-Path $evidence 'validation.json') -Raw | ConvertFrom-Json
+if (!$report.success -or $report.required_warp_fixture -ne 'passed' -or $report.required_shader_fixture -ne 'passed') {
+    throw 'Successful validation, including both required WARP fixtures, is required.'
+}
+if (@($report.stages | Where-Object { !$_.success }).Count -ne 0) { throw 'The evidence contains unsuccessful stages.' }
+$revision = (& git -C $root rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $revision -ne $report.source_commit) { throw 'Validation does not describe the current source revision.' }
+$status = @(& git -C $root status --porcelain --untracked-files=normal)
+if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) { throw 'Package only committed, unchanged source.' }
+
+$name = 'Coastline-rendering-' + $revision.Substring(0,12) + '-Windows-x64'
+$stage = Join-Path $Output $name
+$archive = Join-Path $Output ($name + '.zip')
+if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $archive)) { throw 'Package destination already exists; choose a new output directory.' }
+$application = Join-Path $Validation 'app'
+
+# Verify and copy only named build outputs: no game, runtime cache, save, SDK,
+# arbitrary build directory contents, or unrelated workspace files enter the ZIP.
+$allowed = @('Coastline.exe','Coastline.exe.config','engine/victory.exe')
+foreach ($relative in $allowed) {
+    $file = Join-Path $application $relative
+    $record = @($report.binaries | Where-Object path -EQ $relative)
+    if ($record.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $record[0].sha256) {
+        throw "Build output differs from validation: $relative"
+    }
+}
+New-Item -ItemType Directory -Path (Join-Path $stage 'engine'),(Join-Path $stage 'source'),(Join-Path $stage 'validation') -Force | Out-Null
+foreach ($relative in $allowed) {
+    Copy-Item -LiteralPath (Join-Path $application $relative) -Destination (Join-Path $stage $relative)
+}
+foreach ($relative in @('README.txt','CHANGELOG.txt','CREDITS.txt','LICENSE')) {
+    Copy-Item -LiteralPath (Join-Path $root $relative) -Destination $stage
+}
+Copy-Item -LiteralPath (Join-Path $evidence 'validation.json') -Destination (Join-Path $stage 'validation')
+foreach ($step in $report.stages) {
+    if ($step.log -notmatch '^[0-9]+-[a-z0-9-]+\.log$') { throw 'Unexpected validation log path.' }
+    Copy-Item -LiteralPath (Join-Path $evidence $step.log) -Destination (Join-Path $stage 'validation')
+}
+& git -C $root archive --format=zip ('--output=' + (Join-Path $stage 'source/coastline-source.zip')) $revision
+if ($LASTEXITCODE -ne 0) { throw 'Corresponding source export failed.' }
+@"
+COASTLINE RENDERING EXPERIMENTAL BUILD
+
+Source commit: $revision
+Rust toolchain: $($report.rust_toolchain)
+Engine profile/features: release / diagnostics
+
+This package contains the exact binaries recorded in validation/validation.json
+and their corresponding source. It is an experimental branch build, not the
+previous measured release described by historical notes in the source archive.
+
+The required sparse-texture upload/readback and translated partial-image-store
+fixtures passed on D3D12 WARP.
+Other device-dependent tests may have skipped; see the individual logs.
+Hardware GPU behaviour, gameplay performance and visual parity have not been
+validated by this build workflow. No game, saves, caches or optional NVIDIA
+components are included.
+
+Extract the entire archive and open Coastline.exe. Existing runtime requirements
+and setup instructions are in README.txt. Build evidence is under validation/.
+"@ | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt') -Encoding utf8
+$files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+    [ordered]@{path=$_.FullName.Substring($stage.Length+1).Replace('\','/');bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
+})
+[ordered]@{
+    schema=1
+    name='Coastline Emulator'
+    channel='rendering-experimental'
+    source_commit=$revision
+    source_tree=$report.source_tree
+    rust_toolchain=$report.rust_toolchain
+    created_utc=[DateTime]::UtcNow.ToString('o')
+    build_run_url=$(if ($env:GITHUB_RUN_ID) { 'https://github.com/' + $env:GITHUB_REPOSITORY + '/actions/runs/' + $env:GITHUB_RUN_ID } else { $null })
+    required_warp_fixture=$report.required_warp_fixture
+    required_shader_fixture=$report.required_shader_fixture
+    hardware_gpu_validated=$false
+    gameplay_validated=$false
+    release=$false
+    files=$files
+} | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $stage 'package-manifest.json') -Encoding utf8
+[IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive,[IO.Compression.CompressionLevel]::Optimal,$true)
+$hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+($hash + '  ' + [IO.Path]::GetFileName($archive)) | Set-Content -LiteralPath ($archive + '.sha256') -Encoding ascii
+Write-Host ('Packaged experimental build: ' + $archive)

@@ -79,6 +79,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(feature = "diagnostics")]
+mod render_health;
 pub mod resource;
 pub mod save_share;
 pub mod root;
