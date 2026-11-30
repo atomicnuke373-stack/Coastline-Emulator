@@ -1,4 +1,9 @@
-COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.4 PREVIEW
+COASTLINE EMULATOR — RENDERING EXPERIMENTAL BUILD
+
+This branch adds texture-refresh and shader-translation correctness fixes.
+BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
+in a generated experimental package. The validation/ directory contains the
+Windows test results. Hardware gameplay and visual parity still need testing.
 
 Extract the whole ZIP to a folder, then open Coastline.exe.
 Press Play story and choose game_scarlett_master.exe from your own local game
@@ -31,7 +36,9 @@ cancellation is available throughout. This does not download shaders or game fil
 The emulator needs a prior session to discover pipelines: it cannot precompile
 every unseen scene on the first-ever launch. New scenes, rejected shaders, resource
 loading and GPU work can still cause stalls. Preparation logs and per-session frame
-timing CSV files are available through Open logs. Manual preparation uses the
+timing and rendering-health CSV files are available through Open logs. The
+rendering-health log counts observed fallback paths; it is not an image-quality
+score. Manual preparation uses the
 settings currently shown without saving other changes.
 
 EMULATOR SETUP
@@ -71,23 +78,28 @@ of F1 edits keys, mouse buttons and sensitivity. Custom bindings are stored at
 %LOCALAPPDATA%\Coastline\bindings.ini and are preserved by updates. The input
 toggle is saved per resolution profile. It is off until you enable it.
 
-Requirements for this preview: Windows 11 x64, .NET Framework 4.8, a suitable
+Requirements for this build: Windows 11 x64, .NET Framework 4.8, a suitable
 Direct3D 12 GPU/driver, and your own supported game files. The package has been
-checked on this PC, not certified for every machine. Making gameplay practical
-on 16 GB of system RAM remains ongoing work. No new FPS claim is made here.
+validated only as recorded in validation/; the required graphics fixtures use
+D3D12 WARP, Microsoft's software device. They do not establish compatibility or
+performance on every graphics card. Making gameplay practical on 16 GB of system
+RAM remains ongoing work. No new FPS or visual-parity claim is made here.
 
-The engine combines NVIDIA v2026.11.28.03 with the accepted V6/Neptune work
-and the DLSS correction, at cbed6f15b9c84e751f3656445b6cb6accb8ab9dd.
-See CHANGELOG.txt for included work, exclusions and validation limits.
+The imported engine combined NVIDIA v2026.11.28.03 with the accepted V6/Neptune
+work and the DLSS correction, at cbed6f15b9c84e751f3656445b6cb6accb8ab9dd.
+This experimental branch modifies that source. See the corresponding source's
+ENGINE-SOURCE.txt and engine/docs/rendering-correctness.md for the new changes.
+CHANGELOG.txt records the earlier preview history.
 
 SOURCE AND BUILD
-Coastline source: source\launcher-source.zip. Extract it, then run build.ps1 using
-Windows PowerShell or PowerShell 7. It uses the Windows .NET Framework C# compiler
-and WPF libraries, with no downloaded launcher packages. The original generated
-sunset art is embedded into Coastline.exe. Build output is under build\.
-Engine source: source\engine-source.zip. Its README and Rust build instructions
-are included in that archive. The engine binary remains engine\victory.exe;
-Coastline is the launcher name and retains the engine's original attribution.
+Complete corresponding source: source\coastline-source.zip. Extract it, install
+the build dependencies above, then run build-all.ps1 in PowerShell 7 to compile
+both launcher and engine. To build only the launcher, run build.ps1. It uses the
+Windows .NET Framework C# compiler and WPF libraries, with no downloaded launcher
+packages. The original generated sunset art is embedded into Coastline.exe.
+Build output is under build\. Engine-specific instructions are in engine/README.md.
+The engine binary remains engine\victory.exe; Coastline is the launcher name and
+retains the engine's original attribution.
 
-The source repository and local downloadable package are separate. This ZIP has
-not been published. The package contains no game executable or game assets.
+Experimental packages are produced by the repository's rendering-validation
+workflow. The package contains no game executable or game assets.

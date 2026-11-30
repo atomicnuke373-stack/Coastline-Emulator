@@ -143,7 +143,7 @@ fn partial_d16_stores_match_explicit_conversions_and_whole_texel_stores() {
     }
 }
 
-fn validate_and_dump(dxil: &[u8]) -> String {
+pub(super) fn validate_and_dump(dxil: &[u8]) -> String {
     let dxc = std::env::var_os("VICTORY_TEST_DXC").expect("set VICTORY_TEST_DXC to dxc");
     let dxv = std::env::var_os("VICTORY_TEST_DXV").expect("set VICTORY_TEST_DXV to dxv");
     struct Scratch(std::path::PathBuf);

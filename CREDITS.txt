@@ -22,6 +22,11 @@ Semantics checked against AMD's RDNA2 shader instruction-set architecture,
 sections 8.2.1 and 8.2.5:
 https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture
 
+Constant-trip shader-loop analysis adapted from VIctory-NVIDIA, with a narrower
+single-block proof, checked arithmetic, a 4,096-iteration ceiling and additional
+validation:
+https://github.com/trustno1-coder/VIctory-NVIDIA/commit/1d5362804a736c7b4f4d36857ee3da323c2a9115
+
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is
 not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.

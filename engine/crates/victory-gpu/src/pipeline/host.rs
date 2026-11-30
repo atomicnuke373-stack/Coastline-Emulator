@@ -1302,6 +1302,22 @@ mod tests {
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the depth-bounds pipeline was compiled again instead of loaded from the library"
         );
+        // Diagnostic control only: keep the guest-off cases above unchanged.
+        // ALWAYS with no depth writes should have the same ordinary depth-test
+        // outcome, while retaining depth bounds. This distinguishes a runtime
+        // interaction with DepthEnable from lost bounds state or stale depth.
+        let mut always_depth = g.depth1();
+        always_depth.DepthEnable = true.into();
+        always_depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        always_depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        let always_pso = graphics_depth_bounds_pipeline(
+            &host.device,
+            &root,
+            &desc,
+            always_depth,
+            &format!("{name}-depth-always-control"),
+        )
+        .expect("always-pass/no-write depth control PSO made");
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
@@ -1396,7 +1412,7 @@ mod tests {
             out.unwrap()
         };
 
-        let run_draw = |min: f32, max: f32, replay: bool, pipeline: &ID3D12PipelineState| -> (u8, f32) {
+        let run_draw = |min: f32, max: f32, replay: bool, native_after: bool, pipeline: &ID3D12PipelineState| -> (u8, f32) {
             let mut state = crate::draw::State::default();
             let first_list = replay.then(|| host.new_list().unwrap());
             if let Some(first_list) = &first_list {
@@ -1407,7 +1423,7 @@ mod tests {
             if replay {
                 // Replay onto a second host list, exercising `State::replay`.
                 state.replay(&list);
-            } else {
+            } else if !native_after {
                 // Independent control: bypass the emulator's state recording
                 // and replay, keeping the same PSO, views and resources.
                 let native = list.list.cast::<ID3D12GraphicsCommandList1>().unwrap();
@@ -1441,6 +1457,9 @@ mod tests {
                 list.list.SetPipelineState(pipeline);
                 list.list
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                if native_after {
+                    list.list.cast::<ID3D12GraphicsCommandList1>().unwrap().OMSetDepthBounds(min, max);
+                }
                 list.list.DrawInstanced(3, 1, 0, 0);
                 list.list.ResourceBarrier(&[crate::host::transition(
                     &color,
@@ -1521,10 +1540,10 @@ mod tests {
         };
 
         let mut results = Vec::new();
-        for (source, pipeline) in [("created", &pso), ("library-loaded", &cached_pso)] {
-            for (path, replay) in [("native", false), ("replayed", true)] {
+        for (source, pipeline) in [("created", &pso), ("library-loaded", &cached_pso), ("depth-always-control", &always_pso)] {
+            for (path, replay, native_after) in [("native-before", false, false), ("native-after", false, true), ("replayed", true, false)] {
                 for (min, max, expected) in [(0.6, 1.0, 0), (0.4, 0.6, 255)] {
-                    let (pixel, stored_depth) = run_draw(min, max, replay, pipeline);
+                    let (pixel, stored_depth) = run_draw(min, max, replay, native_after, pipeline);
                     eprintln!("depth bounds {source}/{path} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, expected_colour={expected}");
                     results.push((source, path, min, max, expected, pixel, stored_depth));
                 }

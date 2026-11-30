@@ -9,8 +9,8 @@ $Validation = [IO.Path]::GetFullPath($Validation)
 $Output = [IO.Path]::GetFullPath($Output)
 $evidence = Join-Path $Validation 'evidence'
 $report = Get-Content -LiteralPath (Join-Path $evidence 'validation.json') -Raw | ConvertFrom-Json
-if (!$report.success -or $report.required_warp_fixture -ne 'passed' -or $report.required_shader_fixture -ne 'passed') {
-    throw 'Successful validation, including both required WARP fixtures, is required.'
+if (!$report.success -or $report.depth_bounds_diagnostic -ne 'passed' -or $report.required_warp_fixture -ne 'passed' -or $report.required_shader_fixture -ne 'passed' -or $report.required_loop_fixture -ne 'passed') {
+    throw 'Successful validation, including the depth-bounds diagnostic and all three required WARP fixtures, is required.'
 }
 if (@($report.stages | Where-Object { !$_.success }).Count -ne 0) { throw 'The evidence contains unsuccessful stages.' }
 $revision = (& git -C $root rev-parse HEAD).Trim()
@@ -59,8 +59,8 @@ This package contains the exact binaries recorded in validation/validation.json
 and their corresponding source. It is an experimental branch build, not the
 previous measured release described by historical notes in the source archive.
 
-The required sparse-texture upload/readback and translated partial-image-store
-fixtures passed on D3D12 WARP.
+The depth-bounds diagnostic and required sparse-texture, partial-image-store
+and constant-trip-loop execution/readback fixtures passed on D3D12 WARP.
 Other device-dependent tests may have skipped; see the individual logs.
 Hardware GPU behaviour, gameplay performance and visual parity have not been
 validated by this build workflow. No game, saves, caches or optional NVIDIA
@@ -83,6 +83,8 @@ $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullNa
     build_run_url=$(if ($env:GITHUB_RUN_ID) { 'https://github.com/' + $env:GITHUB_REPOSITORY + '/actions/runs/' + $env:GITHUB_RUN_ID } else { $null })
     required_warp_fixture=$report.required_warp_fixture
     required_shader_fixture=$report.required_shader_fixture
+    required_loop_fixture=$report.required_loop_fixture
+    depth_bounds_diagnostic=$report.depth_bounds_diagnostic
     hardware_gpu_validated=$false
     gameplay_validated=$false
     release=$false

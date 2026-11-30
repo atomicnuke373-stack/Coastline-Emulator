@@ -11,6 +11,7 @@ $evidence = Join-Path $Output 'evidence'
 $application = Join-Path $Output 'app'
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 $stages = [Collections.Generic.List[object]]::new()
+$failures = [Collections.Generic.List[string]]::new()
 $report = [ordered]@{
     schema = 1
     started_utc = [DateTime]::UtcNow.ToString('o')
@@ -24,11 +25,22 @@ $report = [ordered]@{
     regression_test_threads = 1
     fixture_configuration = [ordered]@{VICTORY_D3D12_WARP='1';VICTORY_WARP='1'}
     stages = $stages
+    failures = $failures
+    depth_bounds_diagnostic = 'not-run'
     required_warp_fixture = 'not-run'
     required_shader_fixture = 'not-run'
+    required_loop_fixture = 'not-run'
     hardware_gpu_validated = $false
     gameplay_validated = $false
     success = $false
+}
+
+function Invoke-Attempt {
+    param([scriptblock]$Body)
+    try { & $Body } catch {
+        $failures.Add($_.Exception.Message)
+        Write-Warning $_.Exception.Message
+    }
 }
 
 function Invoke-Checked {
@@ -61,37 +73,75 @@ try {
     if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) { throw 'Commit the source changes before producing build evidence.' }
 
     Invoke-Checked 'toolchain' 'rustup' @('run','1.98.1','rustc','-Vv')
-    Invoke-Checked 'rust-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-formats','-p','victory-shader','-p','victory-pipeline','-p','victory-gpu','--features','victory-gpu/diagnostics,victory-shader/diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+    # Isolate the failing feature before other tests initialize the host device,
+    # and request the debug layer. Keep gathering independent evidence after a
+    # failure; the final aggregate status still prevents packaging.
+    $env:VICTORY_D3D12_WARP = '1'
+    $env:VICTORY_WARP = '1'
+    $env:VICTORY_D3D12_DEBUG = '1'
+    Invoke-Attempt {
+        $report.depth_bounds_diagnostic = 'failed'
+        Invoke-Checked 'depth-bounds-diagnostic' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics','pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws','--','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
+        $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($fixtureLog -notmatch 'stored_depth=0\.5' -or $fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+            throw 'The depth-bounds diagnostic did not execute its required draw/readback cases.'
+        }
+        $report.depth_bounds_diagnostic = 'passed'
+    }
+    Remove-Item Env:VICTORY_D3D12_WARP,Env:VICTORY_WARP,Env:VICTORY_D3D12_DEBUG
+    Invoke-Attempt {
+        Invoke-Checked 'rust-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-formats','-p','victory-shader','-p','victory-pipeline','-p','victory-gpu','--features','victory-gpu/diagnostics,victory-shader/diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+    }
 
     # A successful broad suite may contain device-dependent skips. This fixture
     # is explicitly required, rejects missing devices, and checks actual uploads.
     $env:VICTORY_D3D12_WARP = '1'
     $env:VICTORY_WARP = '1'
-    Invoke-Checked 'required-sparse-texture-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics','texture::stream_tests::sparse_texture_reuse_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
-    $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
-    if ($fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
-        throw 'The required WARP fixture did not execute exactly one passing test.'
+    Invoke-Attempt {
+        $report.required_warp_fixture = 'failed'
+        Invoke-Checked 'required-sparse-texture-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics','texture::stream_tests::sparse_texture_reuse_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
+        $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+            throw 'The required WARP fixture did not execute exactly one passing test.'
+        }
+        $report.required_warp_fixture = 'passed'
     }
-    $report.required_warp_fixture = 'passed'
-    Invoke-Checked 'required-partial-store-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','diagnostics','emit::size_tests::partial_image_store_gpu_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
-    $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
-    if ($fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
-        throw 'The required shader fixture did not execute exactly one passing test.'
+    Invoke-Attempt {
+        $report.required_shader_fixture = 'failed'
+        Invoke-Checked 'required-partial-store-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','diagnostics','emit::size_tests::partial_image_store_gpu_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
+        $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+            throw 'The required shader fixture did not execute exactly one passing test.'
+        }
+        $report.required_shader_fixture = 'passed'
     }
-    $report.required_shader_fixture = 'passed'
+    Invoke-Attempt {
+        $report.required_loop_fixture = 'failed'
+        Invoke-Checked 'required-loop-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','diagnostics','emit::lower::loop_tests::constant_trip_loops_gpu_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
+        $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($fixtureLog -notmatch 'constant-trip WARP execution/readback fixture passed' -or $fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+            throw 'The required loop fixture did not complete its execution/readback cases.'
+        }
+        $report.required_loop_fixture = 'passed'
+    }
     Remove-Item Env:VICTORY_D3D12_WARP,Env:VICTORY_WARP
 
-    Invoke-Checked 'launcher-regressions' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'test.ps1'),'-EvidenceRoot',(Join-Path $Output 'launcher-tests'))
-    Invoke-Checked 'build' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'build-all.ps1'),'-Output',$application)
-    $report['binaries'] = @(
-        foreach ($relative in @('Coastline.exe','Coastline.exe.config','engine/victory.exe')) {
-            $file = Join-Path $application $relative
-            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing build output: $relative" }
-            [ordered]@{path=$relative;bytes=(Get-Item -LiteralPath $file).Length;sha256=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash}
-        }
-    )
+    Invoke-Attempt {
+        Invoke-Checked 'launcher-regressions' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'test.ps1'),'-EvidenceRoot',(Join-Path $Output 'launcher-tests'))
+    }
+    Invoke-Attempt {
+        Invoke-Checked 'build' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'build-all.ps1'),'-Output',$application)
+        $report['binaries'] = @(
+            foreach ($relative in @('Coastline.exe','Coastline.exe.config','engine/victory.exe')) {
+                $file = Join-Path $application $relative
+                if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing build output: $relative" }
+                [ordered]@{path=$relative;bytes=(Get-Item -LiteralPath $file).Length;sha256=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash}
+            }
+        )
+    }
     $status = @(& git -C $root status --porcelain --untracked-files=normal)
     if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) { throw 'Source changed during validation; commit and rerun against a fixed revision.' }
+    if ($failures.Count -ne 0) { throw ('Validation failed: ' + ($failures -join '; ')) }
     $report.success = $true
 } catch {
     $report['error'] = $_.Exception.Message

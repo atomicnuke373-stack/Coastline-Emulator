@@ -24,6 +24,23 @@ disassembles half-precision cases. A separate explicitly invoked Windows fixture
 requires a D3D12 device and checks stored pixels. The existing translator source
 fingerprint invalidates older cached translations automatically.
 
+### Proven fixed-length shader loops
+
+The existing pixel-stage watchdog can truncate a valid 256- or 512-iteration
+loop at 128 iterations. A conservative static proof now permits a larger bound
+for single-block scalar induction loops whose entry values, arithmetic and exit
+condition establish a finite count. Every reachable external entry must supply
+the same constant. Intermediate signed or unsigned overflow disqualifies the
+proof, and the proven count cannot exceed 4,096. Other loops retain the existing
+stage watchdogs. This is a bound on one loop, not a guarantee about total draw
+cost, especially with nesting or expensive loop bodies.
+
+An explicit user loop-limit override retains precedence. The cache fingerprint
+distinguishes an explicit limit from the implicit stage policy even when their
+numeric values coincide, and includes the new analysis module. Regression
+fixtures exercise actual instruction streams and their emitted loop bounds;
+Windows execution is separately required before packaging.
+
 ### Staging content identity
 
 Texture refresh now distinguishes unreadable memory from valid zero-valued
@@ -38,6 +55,10 @@ Windows `texture::stream_tests::sparse_texture_reuse_readback` fixture additiona
 requires a D3D12 device and compares GPU readback bytes with independently defined
 linear RGBA8 pixels. It covers sparse/zero/unreadable transitions and staging
 reuse. Passing helper tests is not a substitute for this upload/readback check.
+The write-watch check invokes the production refresh operation directly; it
+does not validate the runtime's write-journal event source. A failed detile
+invalidates its digest for retry, but does not roll back partially converted
+staging bytes. Transactional conversion is a separate remaining issue.
 
 ### Rendering health observations
 

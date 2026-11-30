@@ -128,27 +128,48 @@ pub use shader::{
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
-/// The loop limit without an override: 2^20.
+/// Legacy numeric sentinel for the default stage policy. This is not the
+/// actual default guard: unproven pixel loops use 128, vertex/mesh 256,
+/// and compute 4,096. Proven simple loops may use up to 4,096.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
-/// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
+/// The explicitly configured loop limit, or [`DEFAULT_LOOP_LIMIT`] to
+/// report that the stage policy is active.
 ///
 /// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
+/// `0x` hex, at least 1) overrides every loop's guard. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
 /// such loops are what makes a frame slow. The value is part of the
 /// translation, so the shader cache must key on it (`victory-gpu`'s does).
 pub fn loop_limit() -> u32 {
-    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    loop_limit_override().unwrap_or(lower::LOOP_LIMIT)
+}
+
+// `None` means the stage policy, rather than a numeric override. Keep the
+// distinction even when the user explicitly chooses DEFAULT_LOOP_LIMIT.
+fn loop_limit_override() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(limit) = LOOP_LIMIT_FOR_TESTS.with(|v| v.get()) {
+        return limit;
+    }
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
             parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
-            lower::LOOP_LIMIT
+            None
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    // Exercise complete translations with different policies without
+    // mutating process environment or racing the cached production switch.
+    static LOOP_LIMIT_FOR_TESTS: std::cell::Cell<Option<Option<u32>>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
@@ -381,6 +402,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
+    out.push(u8::from(loop_limit_override().is_some()));
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out
@@ -398,19 +420,16 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
-/// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0. Pure, for testing.
-fn parse_loop_limit(value: Option<&str>) -> u32 {
+/// A valid explicit `VICTORY_SHADER_LOOP_LIMIT`, or the stage policy when
+/// it is unset, unreadable or 0. Pure, for testing.
+fn parse_loop_limit(value: Option<&str>) -> Option<u32> {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    match parsed {
-        Some(n) if n > 0 => n,
-        _ => lower::LOOP_LIMIT,
-    }
+    parsed.filter(|&n| n > 0)
 }
 
 /// A translated shader and what the host binds for it.
@@ -1429,12 +1448,13 @@ mod tests {
 
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
-        assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
-        assert_eq!(parse_loop_limit(Some("4096")), 4096);
-        assert_eq!(parse_loop_limit(Some(" 0x1000 ")), 4096);
-        assert_eq!(parse_loop_limit(Some("1")), 1);
+        assert_eq!(parse_loop_limit(None), None);
+        assert_eq!(parse_loop_limit(Some("4096")), Some(4096));
+        assert_eq!(parse_loop_limit(Some(" 0x1000 ")), Some(4096));
+        assert_eq!(parse_loop_limit(Some("1")), Some(1));
+        assert_eq!(parse_loop_limit(Some("1048576")), Some(LOOP_LIMIT));
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
-            assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
+            assert_eq!(parse_loop_limit(Some(bad)), None, "{bad:?}");
         }
     }
     use super::container::SigElement;

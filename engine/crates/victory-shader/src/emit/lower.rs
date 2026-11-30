@@ -27,6 +27,9 @@ pub(super) mod intersect;
 
 #[cfg(test)]
 mod image_store_tests;
+#[cfg(test)]
+mod loop_tests;
+mod trips;
 
 type Why = &'static str;
 
@@ -413,17 +416,19 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Proven execution counts for bounded, single-block scalar loops.
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
 
-/// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
+/// Legacy numeric sentinel for the stage's loop policy, unless an
+/// explicit [`super::loop_limit`] overrides it. The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
-// shortcut: a genuine loop of more iterations than this is cut short too.
+/// until the driver resets it. A conditional backedge at the limit takes
+/// its normal exit; an unconditional one leaves the program (a pixel
+/// discards). See `count_iteration` for the actual per-stage defaults.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
@@ -2118,6 +2123,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
         }
     }
@@ -2777,6 +2783,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.trips = trips::find(p, &order);
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -13468,18 +13475,26 @@ impl<'a> Lower<'a> {
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
         // (PS_Textured_Eight, 2026-11-24, run 12).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
+        // shortcut: an unproven pixel loop past 128 iterations, a vertex or mesh loop
         // past 256 or a compute loop past 4,096 is cut short. (They were
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        // A simple constant-trip loop can safely reach its own exit;
+        // `trips` proves every scalar update without overflow and caps the
+        // result at 4,096. It only raises this loop's guard, never removes
+        // it. An explicit diagnostics override always takes precedence.
+        let limit = super::loop_limit_override().unwrap_or_else(|| {
+            let stage = if self.s.pixel {
+                1 << 7
+            } else if self.s.mesh.is_some() || self.s.threads.is_none() {
+                1 << 8
+            } else {
+                1 << 12
+            };
+            stage.max(self.trips.get(&to).copied().unwrap_or(0))
+        });
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
