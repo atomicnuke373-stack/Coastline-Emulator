@@ -25,6 +25,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+mod trips;
+#[cfg(test)]
+mod image_store_tests;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -68,6 +72,9 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Each loop's effective iteration limit, by header in block order.
+    #[cfg(test)]
+    pub loop_caps: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -410,6 +417,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Proven constant trip counts, indexed by loop header.
+    trips: HashMap<usize, u32>,
+    #[cfg(test)]
+    loop_caps: Vec<u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -2115,6 +2126,9 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
+            #[cfg(test)]
+            loop_caps: Vec::new(),
             abort: None,
         }
     }
@@ -2774,6 +2788,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_trips();
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -2850,6 +2865,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            loop_caps: self.loop_caps,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -11566,6 +11583,12 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
+        // Stores with no selected component have no effect. Keep their
+        // raw mask separate from the load/sample convention below.
+        let raw_dmask = *dmask;
+        if name == "image_store" && raw_dmask == 0 {
+            return Ok(());
+        }
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
@@ -11737,13 +11760,14 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
+            // A view also used for atomics takes integer stores. Packed
+            // 32-bit stores use that same type; a 16-bit integer's signed
+            // extension is only established for the one-channel case.
+            let is_counter = self.is_counter(src);
+            if is_counter && raw_dmask != 1 && *d16 {
+                return Err("a 16-bit image store of some channels");
             }
+            let counter = raw_dmask == 1 && is_counter;
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11780,14 +11804,31 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = Vec::new();
-            for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+            // The source VGPRs contain only the dmask-enabled components,
+            // packed in channel order (d16: two halves per VGPR). Typed
+            // DXIL stores require four defined values and write mask 0xF;
+            // channels past the bound view's format width are ignored.
+            // RDNA2 ISA 8.2.5: absent components are stored as zero, not
+            // retained from the old texel (this is a whole-texel store).
+            // Adapted from victory-bygone d7f2b82 and its partial-store
+            // prerequisite; do not read disabled source components.
+            let mut vals = if is_counter {
+                [self.s.m.i32(0); 4]
+            } else {
+                [self.s.m.f32(0); 4]
+            };
+            let mut slot = 0u8;
+            for (k, out) in vals.iter_mut().enumerate() {
+                if raw_dmask & (1 << k) == 0 {
+                    continue;
+                }
+                let r = if *d16 { slot / 2 } else { slot };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                *out = if is_counter {
+                    self.i32_of(v)?
+                } else if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if slot % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -11796,9 +11837,14 @@ impl<'a> Lower<'a> {
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 } else {
                     self.float_of(v)?
-                });
+                };
+                slot += 1;
             }
-            let h = self.handle(site, src, false, props)?;
+            let h = if is_counter {
+                self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?
+            } else {
+                self.handle(site, src, false, props)?
+            };
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
             args.extend(cs);
@@ -11807,7 +11853,7 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
-                "textureStore.f32",
+                if is_counter { "textureStore.i32" } else { "textureStore.f32" },
                 Attr::NoUnwind,
                 void,
                 67,
@@ -13428,6 +13474,21 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        let limit = self.loop_cap(to);
+        let limit = self.s.m.i32(limit);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// Keep the stage's runaway-loop guard unless the program itself
+    /// proves a larger finite trip count. An explicit limit still wins.
+    fn loop_cap(&self, header: usize) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -13438,22 +13499,40 @@ impl<'a> Lower<'a> {
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+        // stop reading data that is not there yet.) Constant-count loops
+        // do not depend on that data: PS_IntegrateEnvBRDF's 256 and 512
+        // samples must not be cut to 128.
+        let own = self.trips.get(&header).copied().unwrap_or(0);
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        }
+    }
+
+    /// Infer only loops with one back edge and constant scalar induction
+    /// variables. Everything the proof cannot establish keeps its cap.
+    fn find_trips(&mut self) {
+        let p = self.x.p;
+        let defs = trips::defs(p);
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some())
+                .partition(|&q| self.rpo[h] <= self.rpo[q]);
+            if let [latch] = back[..]
+                && let Some(n) = trips::constant_trip(p, &defs, h, latch, &entries)
+            {
+                self.trips.insert(h, n);
+            }
+            #[cfg(test)]
+            self.loop_caps.push(self.loop_cap(h));
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -13659,7 +13738,114 @@ mod tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// Lowers a pixel program of `words` (wave32, no inputs or outputs).
+    fn lower_pixel(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    }
+
+    /// `s_mov_b32 s2, 0`, then a loop adding 1 to s2 `adds` times an iteration
+    /// and leaving once `s_cmpk_eq_i32 s2, bound` (PS_IntegrateEnvBRDF
+    /// a467d848ace5810d's shape: four adds, 0x400).
+    fn counted_loop(adds: usize, bound: u16) -> Vec<u32> {
+        let mut w = vec![0xBE82_0380]; // s_mov_b32 s2, 0
+        w.extend(std::iter::repeat_n(0x8102_8102, adds)); // s_add_i32 s2, s2, 1
+        w.push(0xB182_0000 | u32::from(bound)); // s_cmpk_eq_i32 s2, bound
+        let back = -(adds as i16 + 2); // s_cbranch_scc0 to the first add
+        w.extend([0xBF84_0000 | u32::from(back as u16), S_ENDPGM]);
+        w
+    }
+
+    /// A pixel loop whose count the program fixes runs it in full, above the
+    /// pixel cap of 128: the 256 and 512 of PS_IntegrateEnvBRDF.
+    #[test]
+    fn a_loop_of_constant_trip_count_runs_every_iteration() {
+        for (adds, bound, trips) in [(4, 0x400, 256), (2, 0x400, 512), (1, 0x100, 256), (1, 0x40, 128)] {
+            let l = lower_pixel(&counted_loop(adds, bound)).unwrap();
+            assert_eq!(l.loop_caps, [trips], "{adds} adds to {bound:#x}");
+        }
+        // Below the cap the cap stays.
+        assert_eq!(lower_pixel(&counted_loop(1, 10)).unwrap().loop_caps, [128]);
+        // Up to the ceiling (2^16) the loop's own count.
+        assert_eq!(lower_pixel(&counted_loop(1, 0x7FFF)).unwrap().loop_caps, [0x7FFF]);
+        // Never meeting the bound (2 at a time to an odd 0x401), or past the ceiling: the cap.
+        assert_eq!(lower_pixel(&counted_loop(2, 0x401)).unwrap().loop_caps, [128]);
+        let past = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xBF06_FF02, // s_cmp_eq_u32 s2, 0x10001
+            0x0001_0001,
+            0xBF84_FFFC, // s_cbranch_scc0 to the add
+            S_ENDPGM,
+        ];
+        assert_eq!(lower_pixel(&past).unwrap().loop_caps, [128]);
+        let mut at = past;
+        at[3] = 0x0001_0000; // 2^16 exactly
+        assert_eq!(lower_pixel(&at).unwrap().loop_caps, [1 << 16]);
+    }
+
+    /// A loop whose bound is data keeps the cap: read from a buffer, or from user data.
+    #[test]
+    fn a_loop_bounded_by_data_keeps_the_cap() {
+        let from = |head: &[u32], cmp: u32| {
+            let mut w = head.to_vec();
+            w.extend([
+                0xBE82_0380, // s_mov_b32 s2, 0
+                0x8102_8102, // s_add_i32 s2, s2, 1
+                cmp,
+                0xBF84_FFFD, // s_cbranch_scc0 to the add
+                S_ENDPGM,
+            ]);
+            w
+        };
+        // s_load_dword s3, s[0:1], 0; s_cmp_eq_u32 s2, s3
+        let loaded = from(&[0xF400_00C0, 0xFA00_0000, 0xBF8C_C07F], 0xBF06_0302);
+        let p = ir::build(&loaded.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), false, 8)
+            .unwrap();
+        let defs = super::trips::defs(&p);
+        let header = p.blocks.iter().position(|b| b.preds.len() == 2).expect("a loop");
+        let latch = p.blocks[header].preds.iter().copied().find(|&q| q >= header).unwrap();
+        let entries: Vec<usize> = p.blocks[header].preds.iter().copied().filter(|&q| q != latch).collect();
+        assert_eq!(super::trips::constant_trip(&p, &defs, header, latch, &entries), None);
+        // A root constant (s0) as the bound, in compute: the compute cap.
+        let constants = || vec![root(RootType::Constants, 0, 0)];
+        let rooted = lower_with(&from(&[], 0xBF06_0002), constants(), vec![]).unwrap(); // s_cmp_eq_u32 s2, s0
+        assert_eq!(rooted.loop_caps, [4096]);
+        // The same loop to a constant in an SGPR (s_movk_i32 s3, 0x2000) runs it.
+        let moved = lower_with(&from(&[0xB003_2000], 0xBF06_0302), constants(), vec![]).unwrap();
+        assert_eq!(moved.loop_caps, [0x2000]);
+        let moved = lower_pixel(&from(&[0xB003_0100], 0xBF06_0302)).unwrap();
+        assert_eq!(moved.loop_caps, [256]);
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
@@ -13818,7 +14004,7 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
-    fn lower_with(
+    pub(super) fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,

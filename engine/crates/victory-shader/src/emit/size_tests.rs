@@ -239,6 +239,7 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
             0xF044_3108, // image_atomic_add v2, v[0:1], s[8:15] dmask:0x1 2D glc
             0x0002_0200,
             value, // v_mov_b32 v3, ..
+            0x7E08_0280, // v4 = 0, the second packed-store component
             store[0],
             store[1],
             0x7E08_0281, // v_mov_b32 v4, 1
@@ -264,8 +265,89 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     }
     // Sixteen bits of a number only the card knows may be signed.
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
-    // A store of two channels says nothing about the view.
-    assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+    // The same integer view accepts a packed store of two channels.
+    // A following atomic reads the integer 9 and increments it to 10;
+    // a float-typed store here would corrupt that counter.
+    let shader = program([0xF020_1308, 0x0002_0300], 0x7E06_0289).expect("translates");
+    let texel = [[0.0; 4]; 1];
+    let views = [
+        View::UintTextureUav(1, 1),
+        View::Texture(1, 1, &texel),
+        View::RawUav(2),
+    ];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 10, "{label}");
+    }
+    // Multiple packed 16-bit integer components still need format
+    // signedness that the translator cannot prove from this program.
+    assert!(program([0xF020_1308, 0x8002_0300], 0x7E06_0289).is_err());
+}
+
+/// The selected channels consume consecutive source values; the other
+/// channels of the texel are overwritten with zero.
+#[test]
+fn partial_image_stores_pack_components_and_zero_missing_channels() {
+    let components = [1.0f32, -2.0, 0.5, 4.0];
+    for d16 in [false, true] {
+        for dmask in 1u32..=0xF {
+            let data = if d16 {
+                // Low half first: 1, -2, 0.5, 4 in two VGPRs.
+                [0xC000_3C00, 0x4400_3800, 0, 0]
+            } else {
+                components.map(f32::to_bits)
+            };
+            let mut words = vec![
+                0xF40C_0201, 0xFA00_0000, // descriptor -> s[8:15]
+                0x7E00_0280, // v0 = 0 (x)
+                0x7E02_0280, // v1 = 0 (y)
+            ];
+            for (i, value) in data.into_iter().enumerate() {
+                words.extend([0x7E00_02FF | ((i as u32 + 3) << 17), value]);
+            }
+            words.extend([
+                0xF020_1008 | dmask << 8,
+                0x0002_0300 | u32::from(d16) << 31,
+                0xBF81_0000,
+            ]);
+            let shader = build(&[TABLE, &words].concat(), (8, 0)).expect("translates");
+            let texel = [[0.0; 4]; 1];
+            let views = [View::TextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+            let mut expected = [0u32; 4];
+            let mut packed = components.into_iter();
+            for (k, channel) in expected.iter_mut().enumerate() {
+                if dmask & (1 << k) != 0 {
+                    *channel = packed.next().unwrap().to_bits();
+                }
+            }
+            for (label, got) in run(&shader, &views) {
+                assert_eq!(got, expected, "{label}: dmask={dmask:#x}, d16={d16}");
+            }
+        }
+    }
+}
+
+/// A later zero-mask store must leave an initialized texel unchanged.
+#[test]
+fn zero_mask_image_store_keeps_the_previous_texel() {
+    let words = [
+        0xF40C_0201, 0xFA00_0000, // descriptor -> s[8:15]
+        0x7E00_0280, // v0 = 0 (x)
+        0x7E02_0280, // v1 = 0 (y)
+        0x7E06_02F2, // v3 = 1.0
+        0x7E08_02F2, // v4 = 1.0
+        0x7E0A_02F2, // v5 = 1.0
+        0x7E0C_02F2, // v6 = 1.0
+        0xF020_1F08, 0x0002_0300, // store all four channels
+        0x7E06_0280, // v3 = 0
+        0xF020_1008, 0x0002_0300, // zero mask, no effect
+        0xBF81_0000,
+    ];
+    let shader = build(&[TABLE, &words].concat(), (8, 0)).expect("translates");
+    let texel = [[0.0; 4]; 1];
+    let views = [View::TextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got, [1.0f32.to_bits(); 4], "{label}");
+    }
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its

@@ -978,7 +978,7 @@ fn bc7_records<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -1002,7 +1002,7 @@ fn bc7_records<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1870,6 +1870,53 @@ mod tests {
                 r
             })
             .collect()
+    }
+
+    #[test]
+    fn chunk_boundaries_preserve_lane_state_and_truncation_errors() {
+        let t = Tables::parse(&tables()).unwrap();
+        let layouts: [(&[u8], usize); 3] = [
+            (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        ];
+        for (widths, per) in layouts {
+            for blocks in [255usize, 256, 257, 512, 513] {
+                let records = random_records(widths, per, blocks, false);
+                // stream() returns only the bytes consumed, with no extra
+                // whole-stream padding to hide a read beyond the final row.
+                let src = stream(&t, widths, per, &records);
+                let stride = widths.len() * per;
+                for length in [0, src.len() / 2, src.len() - 1, src.len()] {
+                    let input = &src[..length];
+                    let mut monolithic = vec![0; blocks * stride];
+                    let mut next = input.iter().copied();
+                    let expected = lanes(&t, widths, per, blocks, |_| next.next(), &mut monolithic);
+                    let mut chunked = vec![0; blocks * stride];
+                    let mut state = LaneState::new(widths);
+                    let mut next = input.iter().copied();
+                    let mut fetch = |_| next.next();
+                    let mut actual = Ok(());
+                    let chunks = blocks.div_ceil(HISTORY);
+                    for (index, chunk) in chunked.chunks_mut(HISTORY * stride).enumerate() {
+                        let count = chunk.len() / stride;
+                        let last = index + 1 == chunks;
+                        actual = match (widths.len(), per) {
+                            (12, 1) => state.decode_chunk::<12, 1>(&t, count, last, &mut fetch, chunk),
+                            (12, 2) => state.decode_chunk::<12, 2>(&t, count, last, &mut fetch, chunk),
+                            (16, 2) => state.decode_chunk::<16, 2>(&t, count, last, &mut fetch, chunk),
+                            _ => unreachable!(),
+                        };
+                        if actual.is_err() { break; }
+                    }
+                    assert_eq!(actual, expected, "{}x{per}, {blocks} blocks, {length} bytes", widths.len());
+                    if actual.is_ok() {
+                        assert_eq!(chunked, monolithic);
+                        assert_eq!(chunked, records.concat());
+                    }
+                }
+            }
+        }
     }
 
     /// The fast paths decode exactly what one lane step at a time does, on

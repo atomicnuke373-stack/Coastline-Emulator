@@ -27,6 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
+          cache-on-failure: true
       - name: Run decoder and texture format tests
         working-directory: engine
         run: cargo test --locked -p victory-formats
@@ -44,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
+          cache-on-failure: true
       - name: Run engine regressions
         working-directory: engine
         run: cargo test --locked -p victory-formats -p victory-shader -p victory-gpu -p victory-hle -p victory-pipeline --lib
