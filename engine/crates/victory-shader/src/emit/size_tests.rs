@@ -294,30 +294,14 @@ fn partial_image_store_gpu_readback() {
     ];
     for d16 in [false, true] {
         for (mask, expected) in cases {
-            let mut words = vec![
-                0xF40C_0201, 0xFA00_0000, // descriptor -> s[8:15]
-                0x7E00_0280, 0x7E02_0280, // x = y = 0
-            ];
-            for register in 3..=6 {
-                words.extend([0x7E00_02FF | register << 17, 9.0f32.to_bits()]);
+            // Shared with a portable binding-contract regression: exactly
+            // one texture UAV at heap entry zero, initialized to 9 in the
+            // shader before the partial store. No unrelated buffer views.
+            let shader = super::lower::image_store_tests::partial_store_shader(mask, d16);
+            if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                validator.validate(&mut shader.dxil.clone()).expect("store fixture DXIL validates");
             }
-            words.extend([0xF020_1F08, 0x0002_0300]); // initialize all channels to 9
-            let values = if d16 {
-                vec![0xC000_3C00, 0x4400_3800] // 1, -2, 0.5, 4, low half first
-            } else {
-                [1.0f32, -2.0, 0.5, 4.0].map(f32::to_bits).to_vec()
-            };
-            for (index, value) in values.into_iter().enumerate() {
-                words.extend([0x7E00_02FF | ((index as u32 + 3) << 17), value]);
-            }
-            words.extend([
-                0xF020_1008 | mask << 8,
-                0x0002_0300 | u32::from(d16) << 31,
-                0xBF81_0000,
-            ]);
-            let shader = build(&[TABLE, &words].concat(), (8, 0)).expect("store translates");
-            let texel = [[0.0; 4]; 1];
-            let views = [View::TextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+            let views = [View::TextureUav(1, 1)];
             let outputs = run(&shader, &views);
             assert!(!outputs.is_empty(), "no D3D12 adapter executed the store fixture");
             for (label, got) in outputs {

@@ -24,6 +24,40 @@ disassembles half-precision cases. A separate explicitly invoked Windows fixture
 requires a D3D12 device and checks stored pixels. The existing translator source
 fingerprint invalidates older cached translations automatically.
 
+### Depth bounds with ordinary depth testing disabled
+
+Windows WARP execution exposed an inherited failure: a pipeline requesting
+depth bounds while ordinary depth testing was disabled did not reject pixels
+outside the bounds. Direct and replayed commands, newly created and loaded PSOs,
+and commands before and after PSO binding all reproduced it. Reading the depth
+buffer confirmed the expected stored value. An independent control with ordinary
+depth testing set to `ALWAYS` and depth writes set to `ZERO` produced the required
+accept/reject results.
+
+The failure and control are recorded in
+[Windows validation run 46468078488](https://github.com/atomicnuke373-stack/Coastline-Emulator/actions/runs/46468078488).
+The intended behaviour follows the
+[Microsoft depth-bounds specification](https://microsoft.github.io/DirectX-Specs/d3d/DepthBoundsTest.html);
+Microsoft's [sample](https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/Samples/Desktop/D3D12DepthBoundsTest/src/D3D12DepthBoundsTest.cpp)
+also enables bounds while disabling ordinary depth testing.
+
+The host now uses that equivalent ordinary-depth state for bounds-enabled,
+depth-disabled pipelines with a declared depth format and no forced sample
+count. Guest graphics state, stencil fields and shader early-depth flags remain
+unchanged. Unknown depth formats and forced-sample configurations retain their
+original descriptors. Both graphics and mesh stream construction apply the same
+helper. Changed host PSOs use a policy-version suffix in the pipeline library;
+the same policy also invalidates offline warm-success records.
+
+This addresses the demonstrated host interaction. It does not fix the separate
+deferred depth-plane conversion problem listed below. The Windows regression
+retains an unnormalized native diagnostic and checks the emulator's required
+output. Additional controls cover depth preservation, absent/read-only depth
+views and pixel UAV effects with early and late depth testing. Hardware and
+gameplay results remain separate from the WARP checks. Stencil descriptor fields
+are structurally checked; live stencil operations and NaNs stored in the depth
+buffer are not covered by this execution matrix.
+
 ### Proven fixed-length shader loops
 
 The existing pixel-stage watchdog can truncate a valid 256- or 512-iteration

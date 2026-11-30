@@ -54,6 +54,64 @@ fn program(op: u32, mask: u32, d16: bool, data: &[u32]) -> Vec<u32> {
 
 const STORE_2D: u32 = 0xF020_1008;
 
+/// The exact shader executed by the Windows readback fixture. It has one
+/// table-backed texture UAV and no guest-memory address bindings. Do not
+/// prepend size_tests::TABLE: its unused raw-buffer descriptor prefetch
+/// materializes USER_VIEW_ADDRESS user data that the table-only runner
+/// cannot supply.
+pub(in crate::emit) fn partial_store_shader(mask: u32, d16: bool) -> crate::emit::HostShader {
+    let mut words = program(STORE_2D, 15, false, &[9.0f32.to_bits(); 4]);
+    assert_eq!(words.pop(), Some(S_ENDPGM));
+    let values = if d16 {
+        vec![0xC000_3C00, 0x4400_3800] // 1, -2, 0.5, 4, low half first
+    } else {
+        [1.0f32, -2.0, 0.5, 4.0].map(f32::to_bits).to_vec()
+    };
+    for (index, value) in values.into_iter().enumerate() {
+        words.extend([0x7E00_02FF | ((index as u32 + 3) << 17), value]);
+    }
+    words.extend([
+        STORE_2D | mask << 8,
+        0x0002_0300 | u32::from(d16) << 31,
+        S_ENDPGM,
+    ]);
+    let shader = lower_store(&words).expect("GPU store fixture translates");
+    crate::emit::HostShader {
+        stage: crate::native::HwStage::Cs,
+        dxil: shader.dxil,
+        user_data: shader.user_data,
+        samplers: shader.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: shader.root_cbvs,
+        root_srvs: shader.root_srvs,
+        root_uavs: shader.root_uavs,
+        root_indexed_views: Vec::new(),
+    }
+}
+
+#[test]
+fn gpu_store_fixture_requires_only_its_texture_table() {
+    for d16 in [false, true] {
+        for mask in 1..=15 {
+            let shader = partial_store_shader(mask, d16);
+            assert_eq!(
+                shader.user_data,
+                [crate::emit::UserData {
+                    index: 0,
+                    slot: 0,
+                    root: RootType::Table,
+                    dword: 0,
+                }],
+                "mask={mask:#x}, d16={d16}: the runner binds table entry zero"
+            );
+            assert!(shader.root_cbvs.is_empty());
+            assert!(shader.root_srvs.is_empty());
+            assert!(shader.root_uavs.is_empty());
+            assert!(shader.root_indexed_views.is_empty());
+        }
+    }
+}
+
 // Source channels are 1, -2, 0.5, 4. Missing output channels are zero.
 // Explicit cases include sparse masks: the nth enabled channel consumes
 // the nth source, irrespective of its destination channel number.
@@ -140,6 +198,11 @@ fn partial_d16_stores_match_explicit_conversions_and_whole_texel_stores() {
             validate_and_dump(&reference.dxil),
             "d16 mask {mask:#x}: reference conversion differs"
         );
+        // Validate the exact two-store programs used by Windows too:
+        // full nonzero initialization followed by f32/d16 partial stores.
+        for d16 in [false, true] {
+            validate_and_dump(&partial_store_shader(mask, d16).dxil);
+        }
     }
 }
 

@@ -26,7 +26,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 
 #[cfg(test)]
-mod image_store_tests;
+pub(super) mod image_store_tests;
 #[cfg(test)]
 mod loop_tests;
 mod trips;

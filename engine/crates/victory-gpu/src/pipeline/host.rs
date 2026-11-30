@@ -5,6 +5,7 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
@@ -860,6 +861,37 @@ impl HostPipeline {
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
+/// Host state policy is also part of the offline warm-success fingerprint.
+/// Changing a PSO's effective description must not reuse its previous name.
+pub(super) const DEPTH_BOUNDS_POLICY: &str = "depth-bounds-always-no-write-v1";
+
+/// Keep the title's disabled ordinary depth test as an unconditional pass
+/// with no writes while retaining depth bounds. The WARP device on Windows
+/// 2025 advertises depth bounds but ignores them when DepthEnable is false;
+/// the native ALWAYS/no-write control executes them correctly. Stencil and
+/// shader early-depth flags are unchanged. No declared depth target and TIR
+/// (forced samples) keep their original descriptors: those configurations
+/// must not acquire an enabled ordinary depth test.
+fn host_depth_bounds<'a>(
+    mut depth: D3D12_DEPTH_STENCIL_DESC1,
+    format: DXGI_FORMAT,
+    forced_samples: u32,
+    name: &'a str,
+) -> (D3D12_DEPTH_STENCIL_DESC1, Cow<'a, str>) {
+    if depth.DepthBoundsTestEnable.as_bool()
+        && !depth.DepthEnable.as_bool()
+        && format != DXGI_FORMAT_UNKNOWN
+        && forced_samples == 0
+    {
+        depth.DepthEnable = true.into();
+        depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        (depth, Cow::Owned(format!("{name}-{DEPTH_BOUNDS_POLICY}")))
+    } else {
+        (depth, Cow::Borrowed(name))
+    }
+}
+
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
@@ -884,6 +916,19 @@ fn stream_pipeline<S>(
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
 fn graphics_depth_bounds_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC1,
+    name: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let (depth, name) = host_depth_bounds(depth, d.DSVFormat, d.RasterizerState.ForcedSampleCount, name);
+    graphics_depth_bounds_stream(device, root, d, depth, &name)
+}
+
+/// The literal native stream constructor, also used by the diagnostic
+/// control to distinguish host policy from the runtime's original behaviour.
+fn graphics_depth_bounds_stream(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
@@ -998,6 +1043,7 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name)
     };
     if depth_bounds {
+        let (depth, name) = host_depth_bounds(g.depth1(), g.depth_format, g.rasterizer.ForcedSampleCount, name);
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
@@ -1005,7 +1051,7 @@ fn mesh_pipeline(
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
@@ -1014,7 +1060,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, &name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -1223,6 +1269,44 @@ mod tests {
         return float4(p * 2.0 - 1.0, 0.5, 1.0);
     }";
 
+    #[test]
+    fn depth_bounds_host_state_preserves_guest_and_stencil() {
+        let mut g = GraphicsState::default();
+        g.depth_bounds = true;
+        g.depth.DepthEnable = false.into();
+        // Both values are ignored while guest depth is disabled. They must
+        // not become an active NEVER test or an enabled depth write.
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_NEVER;
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.depth.StencilEnable = true.into();
+        g.depth.StencilReadMask = 0x35;
+        g.depth.StencilWriteMask = 0x72;
+        g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        g.depth.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_INCR;
+        let guest = g.depth1();
+        let (effective, name) = host_depth_bounds(guest, DXGI_FORMAT_D32_FLOAT, 0, "guest-pso");
+        assert_eq!(g.depth1(), guest, "host policy must not change guest state");
+        let mut expected = guest;
+        expected.DepthEnable = true.into();
+        expected.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        expected.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert_eq!(effective, expected, "every stencil and bounds field is preserved");
+        assert_eq!(name, format!("guest-pso-{DEPTH_BOUNDS_POLICY}"));
+        assert_eq!(host_depth_bounds(guest, DXGI_FORMAT_D32_FLOAT, 0, "guest-pso").1, name);
+
+        for (depth, format, forced) in [
+            (guest, DXGI_FORMAT_UNKNOWN, 0),
+            (guest, DXGI_FORMAT_D32_FLOAT, 1),
+            (guest, DXGI_FORMAT_D32_FLOAT, 4),
+            (D3D12_DEPTH_STENCIL_DESC1 { DepthBoundsTestEnable: false.into(), ..guest }, DXGI_FORMAT_D32_FLOAT, 0),
+            (D3D12_DEPTH_STENCIL_DESC1 { DepthEnable: true.into(), ..guest }, DXGI_FORMAT_D32_FLOAT, 0),
+        ] {
+            let (effective, name) = host_depth_bounds(depth, format, forced, "guest-pso");
+            assert_eq!(effective, depth);
+            assert_eq!(name, "guest-pso", "unchanged descriptors retain their cache identity");
+        }
+    }
+
     /// A graphics pipeline with `DepthBoundsTestEnable` loads back from the
     /// pipeline library and culls or passes fragments according to
     /// `OMSetDepthBounds` (including across a command-list cut).
@@ -1237,6 +1321,55 @@ mod tests {
             eprintln!("no host depth bounds support; skipped");
             return;
         }
+        // Host submission drains InfoQueue into tracing. A callback retains
+        // errors before that drain, including validation of no-DSV draws.
+        struct DebugMessages {
+            queue: ID3D12InfoQueue1,
+            cookie: u32,
+            counts: Box<[std::sync::atomic::AtomicU64; 2]>,
+        }
+        impl Drop for DebugMessages {
+            fn drop(&mut self) {
+                // SAFETY: registered with this queue; context remains alive.
+                let _ = unsafe { self.queue.UnregisterMessageCallback(self.cookie) };
+            }
+        }
+        unsafe extern "system" fn debug_message(
+            _: D3D12_MESSAGE_CATEGORY,
+            severity: D3D12_MESSAGE_SEVERITY,
+            id: D3D12_MESSAGE_ID,
+            description: PCSTR,
+            context: *mut std::ffi::c_void,
+        ) {
+            use std::io::Write;
+            // SAFETY: the registered context and D3D12 message live for the
+            // callback; the guard unregisters before releasing the context.
+            let counts = unsafe { &*context.cast::<[std::sync::atomic::AtomicU64; 2]>() };
+            if severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                counts[1].fetch_add(1, Ordering::Relaxed);
+            }
+            if counts[0].fetch_add(1, Ordering::Relaxed) < 64 && !description.is_null() {
+                let text = unsafe { CStr::from_ptr(description.as_ptr().cast()) }.to_string_lossy();
+                let _ = writeln!(std::io::stderr(), "D3D12 callback {} severity {}: {text}", id.0, severity.0);
+            }
+        }
+        let debug = host.device.cast::<ID3D12InfoQueue1>().ok().map(|queue| {
+            let mut counts = Box::new([std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)]);
+            let mut cookie = 0;
+            // SAFETY: boxed context remains allocated until after unregister.
+            unsafe {
+                queue.RegisterMessageCallback(
+                    Some(debug_message),
+                    D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+                    std::ptr::from_mut(counts.as_mut()).cast(),
+                    &mut cookie,
+                ).expect("register the depth-bounds debug callback");
+            }
+            DebugMessages { queue, cookie, counts }
+        });
+        if crate::switch::on("VICTORY_D3D12_DEBUG") {
+            assert!(debug.is_some(), "the requested D3D12 debug callback must be available");
+        }
         let Some(dxc) = dxc() else {
             eprintln!("no PC dxc.exe; skipped");
             return;
@@ -1244,7 +1377,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let params = [D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        }];
+        let (root, root_blob) = root_signature(&host.device, &params, &[], false).unwrap();
 
         let mut g = GraphicsState::default();
         // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
@@ -1264,6 +1408,7 @@ mod tests {
         // SAFETY: `sub` is a complete subobject 21.
         unsafe { g.read(21, (&raw const sub).cast()) };
         assert!(g.depth_bounds);
+        assert!(!g.depth.DepthEnable.as_bool(), "guest depth must stay disabled");
         assert!(g.describe().contains("depth-bounds"));
         g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
         g.targets.NumRenderTargets = 1;
@@ -1298,6 +1443,7 @@ mod tests {
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
         let cached_pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made again");
+        assert!(!g.depth.DepthEnable.as_bool(), "PSO construction must preserve guest depth state");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the depth-bounds pipeline was compiled again instead of loaded from the library"
@@ -1318,6 +1464,30 @@ mod tests {
             &format!("{name}-depth-always-control"),
         )
         .expect("always-pass/no-write depth control PSO made");
+        let raw_pso = graphics_depth_bounds_stream(
+            &host.device, &root, &desc, g.depth1(), &format!("{name}-raw-native-depth-off"),
+        ).expect("unnormalized native depth-off diagnostic PSO made");
+
+        let uav_pipeline = |early: bool| {
+            let flag = if early { "[earlydepthstencil]" } else { "" };
+            let source = format!(
+                "RWByteAddressBuffer hits : register(u0); {flag}
+                 float4 main(float4 p : SV_Position) : SV_Target {{
+                     hits.Store(4 * (uint(p.y) * 4 + uint(p.x)), 0x13579BDF);
+                     return 1;
+                 }}"
+            );
+            let shader = compile(&dxc, dir.path(), &source, "ps_6_5");
+            let mut desc = desc.clone();
+            desc.PS = code(&shader);
+            let name = super::super::library::name(
+                "graphics depth-bounds UAV test", &root_blob, &[&vs, &shader], &g.describe(),
+            );
+            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+                .expect("guest-depth-off UAV pipeline made")
+        };
+        let late_uav = uav_pipeline(false);
+        let early_uav = uav_pipeline(true);
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
@@ -1373,18 +1543,14 @@ mod tests {
                 },
             },
         );
-        let readback = {
+        let make_buffer = |bytes, heap_type, flags, state| {
             let heap = D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_READBACK,
+                Type: heap_type,
                 ..Default::default()
             };
             let rd = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                // Four colour rows followed by four D32 rows, each with the
-                // required 256-byte pitch. Read the actual stored depth too:
-                // a failed bounds test otherwise cannot distinguish a stale
-                // clear from command replay, pipeline caching or the driver.
-                Width: 2048,
+                Width: bytes,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -1393,17 +1559,18 @@ mod tests {
                     Quality: 0,
                 },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
                 ..Default::default()
             };
             let mut out: Option<ID3D12Resource> = None;
-            // SAFETY: valid readback buffer description.
+            // SAFETY: valid buffer and heap descriptions.
             unsafe {
                 host.device
                     .CreateCommittedResource(
                         &heap,
                         D3D12_HEAP_FLAG_NONE,
                         &rd,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        state,
                         None,
                         &mut out,
                     )
@@ -1411,8 +1578,21 @@ mod tests {
             }
             out.unwrap()
         };
+        // Four colour rows, four D32 rows (256-byte pitches), then sixteen
+        // per-pixel UAV words. Retain actual depth and side effects as well
+        // as colour so the host normalization is checked beyond visibility.
+        let readback = make_buffer(2112, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let hits = make_buffer(64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        let zeros = make_buffer(64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // SAFETY: this CPU-written upload buffer contains sixteen zero words.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::write_bytes(at.cast::<u8>(), 0, 64);
+            zeros.Unmap(0, None);
+        }
 
-        let run_draw = |min: f32, max: f32, replay: bool, native_after: bool, pipeline: &ID3D12PipelineState| -> (u8, f32) {
+        let run_draw = |min: f32, max: f32, replay: bool, native_after: bool, bind_depth: bool, read_only: bool, pipeline: &ID3D12PipelineState| -> (u8, f32, [u32; 16]) {
             let mut state = crate::draw::State::default();
             let first_list = replay.then(|| host.new_list().unwrap());
             if let Some(first_list) = &first_list {
@@ -1431,7 +1611,18 @@ mod tests {
                 unsafe { native.OMSetDepthBounds(min, max) };
             }
             let rtv = host.rtv(Some(&color), None);
-            let dsv = host.dsv(&depth, None);
+            let clear_dsv = host.dsv(&depth, None);
+            let dsv = if read_only {
+                host.dsv(&depth, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+                    ..Default::default()
+                }))
+            } else {
+                clear_dsv
+            };
+            let draw_depth_state = if read_only { D3D12_RESOURCE_STATE_DEPTH_READ } else { D3D12_RESOURCE_STATE_DEPTH_WRITE };
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -1448,12 +1639,22 @@ mod tests {
             };
             // SAFETY: open command list, live resources and views.
             unsafe {
+                list.list.CopyBufferRegion(&hits, 0, &zeros, 0, 64);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &hits, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
                 list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
-                list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                list.list.ClearDepthStencilView(clear_dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                if read_only {
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ,
+                    )]);
+                }
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, bind_depth.then_some(&dsv));
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
                 list.list.SetGraphicsRootSignature(&root);
+                list.list.SetGraphicsRootUnorderedAccessView(0, hits.GetGPUVirtualAddress());
                 list.list.SetPipelineState(pipeline);
                 list.list
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1495,7 +1696,7 @@ mod tests {
                 )]);
                 list.list.ResourceBarrier(&[crate::host::transition(
                     &depth,
-                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    draw_depth_state,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
                 let depth_dst = D3D12_TEXTURE_COPY_LOCATION {
@@ -1525,17 +1726,25 @@ mod tests {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_DEPTH_WRITE,
                 )]);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &hits, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyBufferRegion(&readback, 2048, &hits, 0, 64);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &hits, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
             }
             list.close();
             host.execute(&[&list]);
             let mut ptr = std::ptr::null_mut();
-            // SAFETY: `execute` waited for the GPU; readback holds 2048 bytes.
+            // SAFETY: `execute` waited for the GPU; readback holds 2112 bytes.
             unsafe {
                 readback.Map(0, None, Some(&mut ptr)).unwrap();
                 let pixel = *ptr.cast::<u8>();
                 let stored_depth = ptr.cast::<u8>().add(1024).cast::<f32>().read();
+                let writes = std::array::from_fn(|i| ptr.cast::<u8>().add(2048 + i * 4).cast::<u32>().read());
                 readback.Unmap(0, None);
-                (pixel, stored_depth)
+                (pixel, stored_depth, writes)
             }
         };
 
@@ -1543,9 +1752,39 @@ mod tests {
         for (source, pipeline) in [("created", &pso), ("library-loaded", &cached_pso), ("depth-always-control", &always_pso)] {
             for (path, replay, native_after) in [("native-before", false, false), ("native-after", false, true), ("replayed", true, false)] {
                 for (min, max, expected) in [(0.6, 1.0, 0), (0.4, 0.6, 255)] {
-                    let (pixel, stored_depth) = run_draw(min, max, replay, native_after, pipeline);
+                    let (pixel, stored_depth, writes) = run_draw(min, max, replay, native_after, true, false, pipeline);
+                    assert_eq!(writes, [0; 16], "the plain pixel shader must not write the UAV");
                     eprintln!("depth bounds {source}/{path} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, expected_colour={expected}");
                     results.push((source, path, min, max, expected, pixel, stored_depth));
+                }
+            }
+        }
+        // Observe the unmodified native DepthEnable=false stream separately.
+        // Its reject result identifies runtimes needing the normalization;
+        // the production guest-off paths above retain strict reject/pass checks.
+        for (min, max, within) in [(0.6, 1.0, false), (0.4, 0.6, true)] {
+            let (pixel, stored_depth, writes) = run_draw(min, max, false, true, true, false, &raw_pso);
+            eprintln!("depth bounds raw-native depth-off [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, specification_colour={}", if within { 255 } else { 0 });
+            assert_eq!(stored_depth, 0.5);
+            assert_eq!(writes, [0; 16]);
+            if within {
+                assert_eq!(pixel, 255, "the raw native accepting control must draw");
+            }
+        }
+        // Depth bounds without a bound DSV pass. Without early-depth flags a
+        // rejected pixel still executes its UAV write; forced early depth
+        // suppresses those writes. The guest's ordinary depth remains off.
+        for (early, pipeline) in [(false, &late_uav), (true, &early_uav)] {
+            for (bind_depth, read_only) in [(true, false), (true, true), (false, false)] {
+                for (min, max, within) in [(0.6, 1.0, false), (0.4, 0.6, true)] {
+                    let passes = within || !bind_depth;
+                    let (pixel, stored_depth, writes) = run_draw(min, max, false, true, bind_depth, read_only, pipeline);
+                    let expected_pixel = if passes { 255 } else { 0 };
+                    let expected_write = if passes || !early { 0x13579BDF } else { 0 };
+                    eprintln!("depth bounds UAV early={early} DSV={bind_depth} read_only={read_only} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, writes={writes:x?}");
+                    assert_eq!(stored_depth, 0.5, "normalization must not enable depth writes");
+                    assert_eq!(pixel, expected_pixel, "early={early} DSV={bind_depth} read_only={read_only}: bounds [{min}, {max}]");
+                    assert_eq!(writes, [expected_write; 16], "early={early} DSV={bind_depth} read_only={read_only}: UAV effects at bounds [{min}, {max}]");
                 }
             }
         }
@@ -1577,6 +1816,11 @@ mod tests {
             assert_eq!(stored_depth, 0.5, "{source}/{path}: the depth clear must be visible");
             assert_eq!(pixel, expected, "{source}/{path}: depth 0.5 against bounds [{min}, {max}]");
         }
+        assert!(!g.depth.DepthEnable.as_bool(), "guest state remains unchanged after all draws");
+        if let Some(debug) = debug {
+            assert_eq!(debug.counts[1].load(Ordering::Relaxed), 0, "the depth-bounds fixture emitted D3D12 validation errors");
+        }
+        eprintln!("depth-bounds guest-off readback, cache, UAV, read-only DSV and no-DSV checks passed");
     }
 
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
