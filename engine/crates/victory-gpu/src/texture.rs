@@ -116,6 +116,19 @@ struct Last {
     hot_until: u64,
 }
 
+impl Last {
+    /// A failed conversion keeps the accepted image, but neither a guard
+    /// notification nor the sparse-read throttle may suppress its retry.
+    fn apply(&mut self, hash: Digest, readable: usize, copy: impl FnOnce() -> bool) -> bool {
+        let changed = self.content.apply(hash, readable, copy);
+        if self.content.retry_pending() {
+            self.asked = 0;
+            self.partial = None;
+        }
+        changed
+    }
+}
+
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
@@ -452,20 +465,27 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 
 thread_local! {
     /// Room to read a texture's memory into: one buffer per submitting
-    /// thread. Each texture kept its own, a second copy in memory of every
-    /// write-watched or partly mapped texture ever sampled, for the run.
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// thread, retaining at most 8 MiB instead of its largest-ever texture.
+    /// Larger reads are temporary; under pressure no spare is retained.
+    static READ: std::cell::RefCell<content::Scratch> = const {
+        std::cell::RefCell::new(content::Scratch::new(8 << 20))
+    };
 }
+
+/// Two CPU-only conversion workspaces, allowing the existing two upload-ahead
+/// workers to convert concurrently. The pool lock covers checkout/return only.
+/// Retain at most 8 MiB each (16 MiB total); larger images use exact-sized
+/// temporaries within those same two slots, released after commit. Busy callers
+/// wait without dropping work. No image-size cutoff or GPU-memory reuse is added.
+static CONVERSION: content::ScratchPool = content::ScratchPool::new(2, 8 << 20);
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
-        }
-        f(&mut read[..size])
+        read.borrow_mut()
+            .with_bytes(size, !crate::residency::pressured(), f)
+            .expect("texture read scratch allocation")
     })
 }
 
@@ -758,7 +778,7 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 /// Whether `list` has recorded [`upload_from`]'s upload of `resource`
-/// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
+/// from level `first`, or deferred its refresh until submission.
 pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
     let first = if crate::resource::held_only() { first } else { 0 };
     list.used(upload_key(resource, first))
@@ -789,22 +809,37 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     }
     // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    // upload of larger ones held too. Mark it only after the upload is
+    // accepted: a deferred background copy or failed allocation must remain
+    // retryable on this same list, including a synchronous material bake.
+    let key = upload_key(resource, first);
+    if list.used(key) {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    if list.used(resource as usize) && staged_from(resource) <= first {
+        let _ = list.first_use(key);
+        UPLOAD_STAGED.set(true);
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
     let texture = &copy.texture;
-    ahead::listed(&copy);
+    if !ahead::listed(&copy) {
+        // A submitted background copy still owns this texture until its
+        // GPU completion is proven. Keep the request retryable without
+        // recording a competing upload or claiming staging is ready.
+        crate::residency::note_staging_deferred();
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
-    UPLOAD_STAGED.set(true);
+    let accepted = || {
+        let _ = list.first_use(key);
+        let _ = list.first_use(resource as usize);
+        UPLOAD_STAGED.set(true);
+    };
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -854,13 +889,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) else {
+            crate::residency::note_staging_deferred();
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
+        accepted();
         record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
         return;
     }
+    accepted();
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
     // the list is submitted, after the check that refreshes the staging
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
@@ -1384,10 +1422,16 @@ impl Staging {
         held
     }
 
-    /// Forgets what the staging buffer was last filled from: the next
-    /// refresh detiles anew, whether the memory changed or not.
+    /// Invalidates the decision to reuse staging: the next refresh detiles
+    /// anew, while preserving the last accepted image until then.
     fn forget(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.asked = 0;
+        last.partial = None;
+        last.hot_until = 0;
+        // The old bytes remain accepted until a whole conversion succeeds.
+        // Force a new conversion even if the source digest itself is equal.
+        last.content.retry();
     }
 
     /// The title memory the texture is read from: address and bytes.
@@ -1405,7 +1449,11 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).content.hash();
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        // A pending retry can be about mip ownership rather than changed
+        // source bytes. Do not let `unchanged` skip it merely on its old hash.
+        let hash = (!last.content.retry_pending()).then(|| last.content.hash()).flatten();
+        drop(last);
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
@@ -1450,11 +1498,11 @@ impl Staging {
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && !exact && last.content.hash().is_some() {
+        if alone && !exact && last.content.hash().is_some() && !last.content.retry_pending() {
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+            if !exact && !last.content.retry_pending() && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
             last.asked = now;
@@ -1485,12 +1533,19 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        // A mapping or write reported for this range must bypass the
+        // fallback polling interval below. Consuming its journal watermark
+        // while leaving the partial-read throttle in place loses that event.
+        let mut notified = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            // Retry intent also survives a converter unwinding, before
+            // Last::apply can clear the prior guard/poll watermarks.
+            let unwritten = !last.content.retry_pending() && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            notified = !unwritten;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1550,11 +1605,13 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Reading around unmapped pages is slow. Poll an unchanged or
+            // unwatched range at most every 30 frames, but honour the
+            // range's actual mapping/write notification immediately.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            if !exact && !notified && !last.content.retry_pending()
+                && last.partial.is_some_and(|at| frame.saturating_sub(at) < 30)
+            {
                 return 0;
             }
             last.partial = Some(frame);
@@ -1565,7 +1622,7 @@ impl Staging {
                 // from a missing mapping. Count successful reads, including
                 // interior resident pages and readable zero-valued pages.
                 let got = crate::host::read_there(self.memory, read);
-                last.content.apply(digest(read), got, || self.detile(read))
+                last.apply(digest(read), got, || self.detile(read))
             });
             #[cfg(feature = "diagnostics")]
             if changed {
@@ -1585,7 +1642,7 @@ impl Staging {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.content.apply(hash, size, || self.detile(tiled)) {
+                if last.apply(hash, size, || self.detile(tiled)) {
                     found_blind(last);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1599,7 +1656,7 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.content.apply(hash, size, || self.detile(tiled)) {
+        if last.apply(hash, size, || self.detile(tiled)) {
             found_blind(last);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1612,7 +1669,12 @@ impl Staging {
     fn refresh_watched(&self, last: &mut Last, size: usize) -> bool {
         with_read(size, |read| {
             let got = crate::host::read_there(self.memory, read);
-            last.content.watched(got, || self.detile(read))
+            let changed = last.content.watched(got, || self.detile(read));
+            if last.content.retry_pending() {
+                last.asked = 0;
+                last.partial = None;
+            }
+            changed
         })
     }
 
@@ -1629,7 +1691,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            last.content.apply(digest(read), size, || self.detile(read));
+            last.apply(digest(read), size, || self.detile(read));
             true
         });
         if read {
@@ -1658,7 +1720,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            changed = last.content.apply(digest(read), size, || self.detile(read));
+            changed = last.apply(digest(read), size, || self.detile(read));
             true
         });
         EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
@@ -1688,11 +1750,11 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
-                last.content.apply(digest(read), got as usize, || self.detile(read));
+                last.apply(digest(read), got as usize, || self.detile(read));
             }
             got
         });
-        last.partial = Some(crate::frame::current());
+        last.partial = (!last.content.retry_pending()).then(crate::frame::current);
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
@@ -1704,30 +1766,74 @@ impl Staging {
         size
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer.
+    /// Detiles privately before committing any staging bytes or residency
+    /// metadata. Every caller holds `last`; the upload allocation and its GPU
+    /// lifetime are unchanged. The private workspace is never GPU-visible.
     fn detile(&self, tiled: &[u8]) -> bool {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.detile_with(tiled, |linear, held| self.detile_parts(tiled, linear, held))
+    }
+
+    /// The production transaction boundary. An injectable converter lets the
+    /// required-device fixture fail after writing actual converted pixels,
+    /// without changing the texture layout or substituting an upload path.
+    fn detile_with(&self, _tiled: &[u8], convert: impl FnOnce(&mut [u8], u32) -> bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
         // Levels on demand: which levels are the title's is judged here,
-        // once, for what the staging buffer holds from now on. The step
-        // that gives levels their memory goes by this answer.
-        let held = if self.on_demand {
-            use std::sync::atomic::Ordering::Relaxed;
+        // once, but the judgement is published only with accepted bytes.
+        let (held, judged) = if self.on_demand {
             let judged = self.judgement();
-            self.judged[0].store(judged[0], Relaxed);
-            self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
-            self.detiled.store(held, Relaxed);
-            held
+            (self.held_levels(judged), Some(judged))
         } else {
-            u32::MAX
+            (u32::MAX, None)
         };
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if _tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
+        }
+        let committed = usize::try_from(self.bytes).ok().filter(|&size| size <= isize::MAX as usize).is_some_and(|size| {
+            CONVERSION.with_workspace(|scratch| {
+                // SAFETY: this exact mapped allocation is retained by self.
+                // Callers hold `last`, as for the preceding direct detile.
+                // Scratch is disjoint CPU memory, not an upload allocation.
+                let accepted = unsafe { std::slice::from_raw_parts_mut(self.data, size) };
+                match scratch.commit(accepted, !crate::residency::pressured(), |candidate| {
+                    convert(candidate, held).then_some(())
+                }) {
+                    Ok(result) => result.is_some(),
+                    Err(error) => {
+                        tracing::warn!(?error, size, "texture conversion workspace unavailable; retaining accepted image");
+                        false
+                    }
+                }
+            })
+        });
+        if !committed {
+            // The texture pass drops one-shot staging immediately after
+            // recording it, before this submission-time conversion runs.
+            // Its retry must therefore also live in the descriptor queue.
+            crate::descriptor::host::conversion_failed(self.memory as u64);
+            #[cfg(feature = "diagnostics")]
+            crate::render_health::record(crate::render_health::Event::TextureConversionFailed, 1);
+            return false;
+        }
+        if let Some(judged) = judged {
+            self.judged[0].store(judged[0], Relaxed);
+            self.judged[1].store(judged[1], Relaxed);
+            self.detiled.store(held, Relaxed);
+        }
+        self.dirty.store(true, Relaxed);
+        true
+    }
+
+    /// Convert every subresource into a private candidate. A failure at any
+    /// position leaves the caller's accepted staging allocation untouched.
+    fn detile_parts(&self, tiled: &[u8], candidate: &mut [u8], held: u32) -> bool {
+        if self.footprints.len() != self.rows.len() || self.first >= self.mips {
+            return false;
         }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
@@ -1736,12 +1842,20 @@ impl Staging {
             // The last row of the last subresource is not padded to its pitch
             // (VIctory 4fc9d70): to the end of the buffer at most, where a
             // block of the pool goes on with another texture's.
-            let len = (pitch * rows as usize * f.Depth as usize)
-                .min(self.bytes.saturating_sub(footprint.Offset) as usize);
-            // SAFETY: the subresource's part of the mapped staging buffer.
-            let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+            let Some(depth_pitch) = pitch.checked_mul(rows as usize) else {
+                return false;
             };
+            let Some(span) = depth_pitch.checked_mul(f.Depth as usize) else {
+                return false;
+            };
+            let Some(offset) = usize::try_from(footprint.Offset).ok() else {
+                return false;
+            };
+            let Some(tail) = candidate.get_mut(offset..) else {
+                return false;
+            };
+            let len = span.min(tail.len());
+            let linear = &mut tail[..len];
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
                 linear.fill(0);
@@ -1749,7 +1863,7 @@ impl Staging {
             }
             if let Err(e) =
                 self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+                    .detile(tiled, mip, slice, linear, pitch, depth_pitch)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return false;
@@ -2044,9 +2158,8 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries for the
-/// slots whose texture is away, which are asked again and again).
+/// one not there. Missing endpoint pages do not rule out resident interior
+/// mips: sparse uploads can populate the middle of a reservation first.
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
@@ -2063,10 +2176,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
-    }
-    if !by_query() {
+    let query = by_query();
+    // No endpoints does not imply no interior mip. A region walk also
+    // skips long uncommitted runs cheaply, instead of reading every block.
+    let ends_missing = !query && !committed(at, 1) && !committed((end - 1) as *const u8, 1);
+    if !query && !ends_missing {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
             // By page, without the walk: whole pages, cut to the range.
@@ -2166,6 +2280,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
+    let total_bytes = usize::try_from(total).ok().filter(|&size| size <= isize::MAX as usize)?;
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -2186,6 +2301,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
+    // A first conversion can fail too. Fresh pooled storage must then show
+    // zeros, not bytes belonging to its preceding texture. The allocator
+    // has already retained prior GPU users before making this piece reusable.
+    // SAFETY: the new upload allocation owns exactly `total` writable bytes.
+    unsafe { std::ptr::write_bytes(data, 0, total_bytes) };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
@@ -2226,6 +2346,27 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// The ends of a sparse reservation can be absent while interior mip
+    /// data has arrived. Exercise both aligned and partial-range queries.
+    #[test]
+    fn a_texture_with_only_interior_pages_counts_its_resident_bytes() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: this private reservation belongs to this test throughout.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 5 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let middle = base.add(2 * BLOCK);
+            assert_eq!(VirtualAlloc(middle.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), middle.cast());
+            assert_eq!(super::mapped_bytes(base, 5 * BLOCK), BLOCK as u64);
+            assert_eq!(super::mapped_bytes(base.add(BLOCK - 3), 2 * BLOCK + 9), BLOCK as u64);
+            assert_eq!(super::mapped_bytes(base, 2 * BLOCK), 0);
+            assert_ne!(VirtualFree(middle.cast(), BLOCK, MEM_DECOMMIT), 0);
+            assert_eq!(super::mapped_bytes(base, 5 * BLOCK), 0);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
 
     /// Whether memory is all there is answered by the runtime's views of
     /// physical pages where they lie, and by Windows where none does.

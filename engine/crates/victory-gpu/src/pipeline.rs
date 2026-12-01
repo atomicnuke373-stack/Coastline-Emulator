@@ -437,17 +437,21 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
+/// Whether a console program can change shared memory: a buffer, image,
 /// typed-buffer, scalar-memory, flat or global store or atomic, or code
 /// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
+/// an indirect jump, code that does not decode). An image can alias memory
+/// also used through a buffer, so it must participate in write tracking.
+/// Stores to the program's own scratch memory do not count.
 #[cfg(windows)]
 fn stores(program: &victory_shader::NativeProgram) -> bool {
+    code_stores(&program.code)
+}
+
+#[cfg(windows)]
+fn code_stores(bytes: &[u8]) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
+    let Ok(code) = decode(bytes) else {
         return true;
     };
     code.iter().any(|i| {
@@ -455,6 +459,7 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
         match i.encoding {
             Encoding::Mubuf
             | Encoding::Mtbuf
+            | Encoding::Mimg
             | Encoding::Smem
             | Encoding::Flat
             | Encoding::Global => name.is_none_or(|n| {
@@ -600,22 +605,45 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+    use crate::render_health::Event;
+    let detail = if this.is_null() {
+        Some((Event::NoPipelineSelected, "no pipeline set".to_owned()))
     } else {
         let p = pipeline(this);
         skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .map(|hash| (Event::PipelineDiagnosticSkip, format!("skipped shader {hash}")))
+            .or_else(|| make::missing_detail(&p.host))
     };
-    if let Some(why) = why {
-        note_why(why);
+    if let Some((event, why)) = detail {
+        note_classified(event, why);
+    } else {
+        // A worker can finish after the caller dropped its request but before
+        // we examine the pipeline. Preserve the observation without guessing
+        // whether compilation, translation, or another condition caused it.
+        note_classified(
+            Event::OtherOperationRefused,
+            "pipeline was available when the dropped request was recorded".to_owned(),
+        );
     }
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
+    note_classified(crate::render_health::Event::OtherOperationRefused, why);
+}
+
+/// A reason already known at the rejection site. Do not replace an explicit
+/// omission or diagnostic skip with a subsequently sampled pipeline state.
+/// Exactly one bounded observation and one contextual drop are recorded.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_classified(event: crate::render_health::Event, why: String) {
+    crate::render_health::record(event, 1);
+    remember_drop(why);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn remember_drop(why: String) {
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
@@ -882,6 +910,21 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn image_stores_and_atomics_invalidate_shared_memory_but_reads_do_not() {
+        let image = |op: u32| -> Vec<u8> {
+            let first = 0xf000_0000 | ((op & 0x7f) << 18) | (op >> 7);
+            [first, 0].into_iter().flat_map(u32::to_le_bytes).collect()
+        };
+        assert!(code_stores(&image(0x08)), "image_store");
+        assert!(code_stores(&image(0x09)), "image_store_mip");
+        assert!(code_stores(&image(0x11)), "image_atomic_add");
+        assert!(!code_stores(&image(0x00)), "image_load");
+        assert!(!code_stores(&image(0x20)), "image_sample");
+        assert!(code_stores(&image(0x08)[..4]), "truncated code must stay conservative");
+    }
+
     #[cfg(windows)]
     #[test]
     fn releasing_shader_cache_keeps_inflight_bytecode_alive() {

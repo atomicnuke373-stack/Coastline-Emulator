@@ -4,6 +4,12 @@ on:
   push:
     branches: ['rendering-correctness-*']
   workflow_dispatch:
+    inputs:
+      package:
+        description: 'Create one experimental test package after validation'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -60,8 +66,10 @@ jobs:
       - name: Validate and build this source revision
         run: ./scripts/validate-rendering.ps1
       - name: Package experimental binaries and corresponding source
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.package)
         run: ./scripts/package-rendering.ps1
       - name: Upload experimental Windows package
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.package)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Coastline-rendering-${{ github.sha }}-Windows-x64

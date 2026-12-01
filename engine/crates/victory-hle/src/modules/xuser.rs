@@ -1,7 +1,7 @@
 //! XUser: one offline local user, signed in, never a guest, with every
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
-//! adding a user completes through `xasync` like any other async call. No
-//! input device is associated with the user (there are none, `gameinput`).
+//! adding a user completes through `xasync` like any other async call.
+//! Input devices belong to this one offline user.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -262,9 +262,10 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+/// The single-user runtime associates every input device with its local
+/// user. The opaque device identifier is not a host pointer to dereference.
+extern "system" fn find_for_device(_: This, _device: *const c_void, out: *mut Handle) -> HRESULT {
+    found(true, out)
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
@@ -328,6 +329,22 @@ mod tests {
     use super::*;
     use crate::modules::xasync::E_NOT_SUFFICIENT_BUFFER;
     use crate::modules::xgameruntime::method as slot;
+
+    #[test]
+    fn input_devices_resolve_to_the_offline_user_through_the_device_interface() {
+        type Find = extern "system" fn(This, *const c_void, *mut Handle) -> HRESULT;
+        let find = slot::<Find>(&DEVICE_OBJECT, 0x18);
+        for device in [1u64, 2u64] {
+            let mut handle = std::ptr::null();
+            assert_eq!(find(&DEVICE_OBJECT, (&device as *const u64).cast(), &mut handle), S_OK);
+            assert_eq!(handle, user());
+        }
+        let device = 1u64;
+        assert_eq!(
+            find(&DEVICE_OBJECT, (&device as *const u64).cast(), std::ptr::null_mut()),
+            xasync::E_INVALIDARG
+        );
+    }
 
     #[test]
     fn a_gamertag_without_a_suffix_has_an_empty_modern_suffix() {

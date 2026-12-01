@@ -206,6 +206,14 @@ fn shade() -> [f32; 2] {
     })
 }
 
+// Shared with the GPU regression test so it exercises the exact predicate
+// used by the air pass, including NaN payloads and signed infinities.
+const SCATTER_FINITE: &str = r#"
+bool invalid_scattering(float3 c) {
+    return any((asuint(c) & 0x7f800000u) == 0x7f800000u);
+}
+"#;
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
@@ -327,6 +335,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    // Scattering is colour, not a ray-distance sentinel. Nonfinite cells
+    // bypass the comparison below and poison the integrated fog/upscaler.
+    // After vilocity bf68945 via Mandy 860f956 (GPL-3.0-or-later).
+    if (invalid_scattering(c)) {
+        scattered[at] = float3(0.0, 0.0, 0.0);
+        return;
+    }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -518,7 +533,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{SCATTER_FINITE}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -857,5 +872,78 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// Run the production nonfinite predicate on the GPU. Finite values
+    /// retain every bit; a NaN or either infinity in any channel clears RGB.
+    #[test]
+    fn nonfinite_scattering_is_cleared_on_the_gpu() {
+        let Some(host) = host() else {
+            assert!(std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_none(), "required scattering fixture needs a D3D12 device");
+            return;
+        };
+        let cases = [
+            ([0u32, 1.0f32.to_bits(), 0.5f32.to_bits()], false),
+            ([(-0.0f32).to_bits(), f32::MAX.to_bits(), 1], false),
+            ([f32::NAN.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits()], true),
+            ([1.0f32.to_bits(), f32::INFINITY.to_bits(), 1.0f32.to_bits()], true),
+            ([1.0f32.to_bits(), 1.0f32.to_bits(), f32::NEG_INFINITY.to_bits()], true),
+            ([0x7f800001, 0, 0], true),
+        ];
+        let source = format!(r#"{SCATTER_FINITE}
+cbuffer Input : register(b0) {{ uint4 input; }}
+RWByteAddressBuffer result : register(u0);
+[RootSignature("RootConstants(num32BitConstants=4, b0), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void check() {{
+    float3 c = asfloat(input.xyz);
+    bool invalid = invalid_scattering(c);
+    result.Store4(input.w * 16u, uint4(invalid ? uint3(0, 0, 0) : input.xyz, invalid ? 1u : 0u));
+}}
+"#);
+        let code = crate::host::compile(&source, s!("check"), s!("cs_5_1")).expect("scattering predicate compiles");
+        // SAFETY: the root signature is embedded in the compiled shader.
+        let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code) }.unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed root signature outlives pipeline creation.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // SAFETY: the description points at live objects and shader bytes.
+        let pipeline: ID3D12PipelineState = unsafe { host.device.CreateComputePipelineState(&desc) }.unwrap();
+        let bytes = (cases.len() * 16) as u64;
+        let output = host.uav_buffer(bytes).unwrap();
+        let readback = host.read_back_buffer(bytes).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: live buffers and pipeline on an open list. Each invocation
+        // writes one disjoint 16-byte result within the output allocation.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            for (i, (rgb, _)) in cases.iter().enumerate() {
+                let words = [rgb[0], rgb[1], rgb[2], i as u32];
+                list.list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&readback, 0, &output, 0, bytes);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        let mut pointer = std::ptr::null_mut();
+        // SAFETY: the GPU completed and the readback allocation holds every
+        // case. The mapping is read only and released before resources drop.
+        unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut pointer)).unwrap();
+            let actual = std::slice::from_raw_parts(pointer.cast::<u32>(), cases.len() * 4);
+            for (i, (rgb, invalid)) in cases.iter().enumerate() {
+                let expected = if *invalid { [0, 0, 0, 1] } else { [rgb[0], rgb[1], rgb[2], 0] };
+                assert_eq!(actual[i * 4..i * 4 + 4], expected, "scattering case {i}");
+            }
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
     }
 }

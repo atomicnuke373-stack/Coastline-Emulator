@@ -5,6 +5,43 @@ BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
 
+CONSOLIDATED UPDATE - 1 DECEMBER 2026
+This package combines the unfinished rendering, memory, runtime, shader-worker
+and F1 menu changes. Highlights:
+- Updated texture data is published for the correct descriptor. Failed
+  conversions preserve the last image accepted in the current staging
+  allocation and remain retryable after that allocation is released.
+- New sparse mapping/write events refresh immediately instead of waiting for
+  the ordinary polling interval.
+- Bounded texture-decoding scratch, compact committed mip copies, a shared
+  callback timer and pressure-aware runtime compilation reduce avoidable memory
+  and thread allocation. Low-memory mode and two preparation workers remain the
+  defaults. Practical 16 GB system-RAM compatibility still needs a gameplay run.
+- Correct console mesh-dispatch dimensions and reject non-finite fog-scattering
+  cells while keeping finite values unchanged.
+- Preserve pending pipeline catalogue records after disk errors and report the
+  actual executable, working directory and source revision on worker failures.
+- Redesigned F1 panel with buffer lifetimes tied to GPU completion; repeated
+  repainting and resizing no longer retain every old panel buffer.
+
+Close the emulator before updating. Extract all files, including the engine
+folder. To preserve the driver's executable-path cache, use your existing
+installation location. Keep %LOCALAPPDATA%\Coastline; do not delete its cache.
+Open Coastline.exe, leave Low memory enabled, then use Settings -> Scan game
+files and prepare shaders. Two workers are the starting setting for 16 GB RAM.
+One worker remains available if preparation uses too much memory; four workers
+are still selectable. Finished compatible work is retained between passes.
+
+The reported pickup squares, distant roof loading and indoor shadows still need
+comparison in the same game scenes. This update includes relevant corrections
+and better diagnostics; the package's automated fixtures are not a game capture.
+If texture staging has been recreated, a failed first conversion can temporarily
+show its zero fallback until a retry succeeds. Keeping an older GPU image in
+that case requires further work on upload ordering and descriptor publication.
+If an issue remains, use Settings -> Open logs and retain that session's engine
+log, rendering-health CSV and shader-preparation log. CHANGELOG.txt describes
+the full batch, and BUILD-INFO.txt records what this particular build validated.
+
 The rendering changes address three specific faults:
 - Valid zero-filled texture updates no longer retain an older image merely
   because the new pixels are zero; unreadable memory is handled separately.

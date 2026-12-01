@@ -72,6 +72,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    // Every replacement compiler uses this run's original executable and
+    // working directory. Do not depend on process-global cwd at each spawn.
+    let launch = WorkerLaunch::capture()?;
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -101,8 +104,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    println!("shader worker launch: executable={:?}; working_directory={:?}; pipeline_cache={:?}",
+        launch.executable, launch.working_directory, dir);
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
+    let worker_slots = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let stopped = AtomicBool::new(false);
     let failed = Mutex::new(None);
@@ -113,12 +119,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
+                let worker = worker_slots.fetch_add(1, Ordering::Relaxed) + 1;
                 let work = || -> Result<()> {
                     while !stopped.load(Ordering::Relaxed) {
-                        let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        let batch = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&chunk) = chunks.get(batch) else { break };
                         let mut rest = chunk;
                         while !rest.is_empty() && !stopped.load(Ordering::Relaxed) {
-                            let outcome = child(rest, |n, ms, there| {
+                            let outcome = child(&launch, worker, batch + 1, rest, |n, ms, there| {
                                 if ms >= SLOW_MS {
                                     writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]).context("recording a slow pipeline")?;
                                 }
@@ -319,20 +327,65 @@ impl<'a> ChildProgress<'a> {
     }
 }
 
+/// Stable launch identity for all compiler lifetimes in one preparation.
+/// This does not make an installation safe to move or delete while running.
+struct WorkerLaunch {
+    executable: PathBuf,
+    working_directory: PathBuf,
+}
+
+impl WorkerLaunch {
+    fn capture() -> Result<Self> {
+        Ok(Self {
+            executable: std::env::current_exe().context("locating the compiler worker executable")?,
+            working_directory: std::env::current_dir().context("locating the compiler worker working directory")?,
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.executable);
+        command.current_dir(&self.working_directory);
+        command
+    }
+}
+
 /// Has a process make `these`; a shader crash is contained, but process or
 /// protocol failures propagate so the launcher does not start after a false
 /// preparation success.
-fn child(these: &[usize], each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
+fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    let mut command = Command::new(std::env::current_exe().context("locating the compiler worker executable")?);
+    let mut command = launch.command();
     command.args(["warm", "--these", &list.join(",")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(IDLE_PRIORITY_CLASS);
-    child_command(&mut command, these, each)
+    child_command(&mut command, these, each).with_context(|| format!(
+        "shader compiler worker {worker}, batch {batch}, first pipeline {:?}, {} remaining in this batch",
+        these.first(), these.len()))
+}
+
+fn path_status(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(metadata) => format!("exists=true, is_file={}, is_directory={}", metadata.is_file(), metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "exists=false".to_owned(),
+        Err(error) => format!("metadata_error={error}"),
+    }
+}
+
+fn worker_start_error(command: &Command) -> String {
+    let executable = Path::new(command.get_program());
+    let cwd = command.get_current_dir().map(Path::to_path_buf).map(Ok).unwrap_or_else(std::env::current_dir);
+    let directory = match cwd {
+        Ok(path) => format!("{path:?} ({})", path_status(&path)),
+        Err(error) => format!("unavailable ({error})"),
+    };
+    // Only the launch paths are included, never an environment dump. Keep
+    // the spawn error itself in the anyhow chain, including its OS code.
+    format!("starting a shader compiler worker; executable={executable:?} ({}); working_directory={directory}",
+        path_status(executable))
 }
 
 fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
@@ -376,7 +429,7 @@ impl Drop for ChildScope<'_> {
 }
 
 fn child_command_with_deadline(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>, longest: Duration) -> Result<ChildOutcome> {
-    let mut process = command.spawn().context("starting a shader compiler worker")?;
+    let mut process = command.spawn().with_context(|| worker_start_error(command))?;
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         let _ = process.wait();
@@ -545,14 +598,53 @@ mod tests {
     fn missing_worker_executable_is_not_successful_preparation() {
         let missing = std::env::temp_dir().join(format!("coastline-missing-worker-{}-{}.exe", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         assert!(!missing.exists());
-        let mut command = Command::new(missing);
+        let launch = WorkerLaunch { executable: missing.clone(), working_directory: std::env::current_dir().unwrap() };
+        let mut command = launch.command();
         command.stdout(Stdio::piped());
         let error = child_command(&mut command, &[7], |_, _, _| panic!("missing process completed work")).unwrap_err();
-        assert!(error.to_string().contains("starting a shader compiler worker"));
+        let message = error.to_string();
+        assert!(message.contains("starting a shader compiler worker"));
+        assert!(message.contains(&format!("executable={missing:?} (exists=false)")), "{message}");
+        assert!(message.contains(&format!("working_directory={:?}", launch.working_directory)), "{message}");
+        assert!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error().is_some(), "the OS launch error was lost");
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!("coastline worker {label} ü-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn missing_worker_directory_reports_paths_without_completing_work() {
+        let directory = TestDirectory::new("missing cwd");
+        let missing = directory.0.join("removed");
+        let mut command = fixture_command("complete");
+        command.current_dir(&missing);
+        let error = child_command(&mut command, &[7, 11], |_, _, _| panic!("worker with missing cwd completed work")).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&format!("working_directory={missing:?} (exists=false)")), "{message}");
+        assert!(message.contains("exists=true, is_file=true"), "the executable was not identified: {message}");
+        assert!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error().is_some(), "the OS launch error was lost");
     }
 
     fn fixture_command(mode: &str) -> Command {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        fixture_command_with_launch(mode, &WorkerLaunch::capture().unwrap())
+    }
+
+    fn fixture_command_with_launch(mode: &str, launch: &WorkerLaunch) -> Command {
+        let mut command = launch.command();
         command.args(["--exact", "warm::tests::worker_fixture_process", "--nocapture", "--test-threads=1"])
             .env("COASTLINE_WARM_TEST_CHILD", mode)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -562,6 +654,34 @@ mod tests {
     #[test]
     fn worker_fixture_process() {
         let Ok(mode) = std::env::var("COASTLINE_WARM_TEST_CHILD") else { return };
+        if mode == "batch" {
+            let expected = std::env::var_os("COASTLINE_WARM_TEST_CWD").unwrap();
+            assert_eq!(std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap(), std::fs::canonicalize(expected).unwrap());
+            println!(); // Separate protocol output from the test harness prefix.
+            for n in std::env::var("COASTLINE_WARM_TEST_INDICES").unwrap().split(',') {
+                let n: usize = n.parse().unwrap();
+                println!("at {n}\nmade {n} 1.25 1");
+            }
+            std::io::stdout().flush().unwrap();
+            std::process::exit(0);
+        }
+        if mode == "pinned-cwd" {
+            // Change the ambient directory only inside this isolated process;
+            // sibling tests and their workers keep their own launch context.
+            let launch = WorkerLaunch::capture().unwrap();
+            let elsewhere = TestDirectory::new("ambient cwd");
+            std::env::set_current_dir(&elsewhere.0).unwrap();
+            let mut command = fixture_command_with_launch("batch", &launch);
+            command.env("COASTLINE_WARM_TEST_CWD", &launch.working_directory)
+                .env("COASTLINE_WARM_TEST_INDICES", "7");
+            let result = child_command(&mut command, &[7], |_, _, _| Ok(()));
+            std::env::set_current_dir(&launch.working_directory).unwrap();
+            drop(elsewhere);
+            assert_eq!(result.unwrap(), ChildOutcome { completed: 1, crashed: None });
+            println!("\nat 7\nmade 7 1.25 1");
+            std::io::stdout().flush().unwrap();
+            std::process::exit(0);
+        }
         if matches!(mode.as_str(), "hang" | "closed-stdout" | "refresh") {
             println!("\nat 7");
             std::io::stdout().flush().unwrap();
@@ -598,6 +718,50 @@ mod tests {
             std::thread::sleep(Duration::from_secs(10));
         }
         std::process::exit(if mode == "crash" { 37 } else { 0 });
+    }
+
+    #[test]
+    fn replacement_workers_keep_the_captured_working_directory() {
+        let outcome = child_command(&mut fixture_command("pinned-cwd"), &[7], |_, _, _| Ok(())).unwrap();
+        assert_eq!(outcome, ChildOutcome { completed: 1, crashed: None });
+    }
+
+    #[test]
+    fn replacement_workers_complete_repeated_batches_with_one_two_and_four_slots() {
+        // Three whole 40-pipeline batches per slot require fresh processes;
+        // verify every completion exactly once at each supported concurrency.
+        let directory = TestDirectory::new("repeated batches");
+        let launch = WorkerLaunch { working_directory: directory.0.clone(), ..WorkerLaunch::capture().unwrap() };
+        for jobs in [1, 2, 4] {
+            let observed = Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for worker in 0..jobs {
+                    let (launch, observed) = (&launch, &observed);
+                    s.spawn(move || {
+                        for generation in 0..3 {
+                            let first = (worker * 3 + generation) * AT_ONCE;
+                            let expected: Vec<usize> = (first..first + AT_ONCE).collect();
+                            let indices = expected.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+                            let mut command = fixture_command_with_launch("batch", launch);
+                            command.env("COASTLINE_WARM_TEST_CWD", &launch.working_directory)
+                                .env("COASTLINE_WARM_TEST_INDICES", indices);
+                            let mut completed = Vec::new();
+                            let outcome = child_command(&mut command, &expected, |n, _, there| {
+                                assert!(there);
+                                completed.push(n);
+                                Ok(())
+                            }).unwrap();
+                            assert_eq!(outcome, ChildOutcome { completed: AT_ONCE, crashed: None });
+                            assert_eq!(completed, expected);
+                            lock(observed).extend(completed);
+                        }
+                    });
+                }
+            });
+            let mut completed = observed.into_inner().unwrap();
+            completed.sort_unstable();
+            assert_eq!(completed, (0..jobs * 3 * AT_ONCE).collect::<Vec<_>>());
+        }
     }
 
     #[test]

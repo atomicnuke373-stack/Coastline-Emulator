@@ -20,9 +20,9 @@
 //! writes a revision-bound handoff, and a direct launcher helper waits for this
 //! exact process to exit before preparing shaders and starting the next run.
 //!
-//! In every build, as the stats panel is. Drawn as
-//! that panel is: white text on a black box, copied onto the swap chain's
-//! buffer, in the middle of the picture.
+//! In every build. A grouped, colour-coded panel is rasterised only when
+//! its contents change, then copied onto the swap chain's buffer. Its
+//! portable painter is also used for layout tests and real pixel previews.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -37,6 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
+
+mod paint;
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
@@ -132,7 +134,6 @@ const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
 const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
 const RIM: u32 = 4;
-const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
 /// (`""`: not set, the build's own default), and whether a change applies at once.
@@ -516,11 +517,6 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     })
 }
 
-/// The box's size in pixels.
-const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
-}
-
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
@@ -534,8 +530,7 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
+fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize, (width, height): (u32, u32)) -> Vec<u8> {
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
@@ -557,25 +552,22 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
 struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
+    dimensions: (u32, u32),
     pitch: u32,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
-    turn: usize,
-    fresh: bool,
     /// The card's buffer was copied into before (it is in the copy-source state;
     /// at first it is in the common state, promoted by the first copy).
     used: bool,
 }
 
-// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
+// SAFETY: free-threaded resources, accessed under the presenter's lock.
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, dimensions: (u32, u32)) -> Option<Buffers> {
+        let (width, height) = dimensions;
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -594,16 +586,49 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+        Some(Buffers { format, scale, dimensions, pitch, card: card?, used: false })
     }
 
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
-        self.fresh = true;
+    fn write(&mut self, list: &HostList, lines: &[String]) -> bool {
+        let Some(colours) = colours(self.format) else { return false };
+        let picture = painted(lines, self.scale, colours, self.pitch as usize, self.dimensions);
+        self.upload(list, &picture)
+    }
+
+    fn write_panel(&mut self, list: &HostList, screen: &paint::Screen, layout: paint::Layout) -> bool {
+        let format = match self.format {
+            DXGI_FORMAT_R8G8B8A8_UNORM => paint::PixelFormat::Rgba8,
+            DXGI_FORMAT_B8G8R8A8_UNORM => paint::PixelFormat::Bgra8,
+            DXGI_FORMAT_R10G10B10A2_UNORM => paint::PixelFormat::Rgb10A2,
+            DXGI_FORMAT_R16G16B16A16_FLOAT => paint::PixelFormat::Rgba16Float,
+            _ => return false,
+        };
+        let picture = paint::render(screen, layout, format, self.pitch as usize, glyph);
+        self.upload(list, &picture)
+    }
+
+    fn upload(&mut self, list: &HostList, picture: &[u8]) -> bool {
+        let size = u64::from(self.pitch) * u64::from(self.dimensions.1);
+        assert_eq!(picture.len() as u64, size);
+        // The list owns this slice until GPU completion and reset. A fixed
+        // four-image ring could overwrite an earlier repaint while a slow
+        // GPU still had that copy queued. Small FPS uploads use the existing
+        // scratch pool; a settings image is allocated only when it changes.
+        // CopyBufferRegion needs an offset within `upload`. `scratch_held`
+        // instead returns a GPU virtual address for descriptor bindings.
+        let Some((upload, offset, data)) = list.scratch_at(size) else { return false };
+        list.keep(&self.card);
+        // SAFETY: the exclusive mapped slice has `size` bytes and stays
+        // immutable until the list completes. Its card is retained above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(picture.as_ptr(), data, picture.len());
+            if std::mem::replace(&mut self.used, true) {
+                list.list.ResourceBarrier(&[transition(&self.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            list.list.CopyBufferRegion(&self.card, 0, &upload, offset, size);
+            list.list.ResourceBarrier(&[transition(&self.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+        true
     }
 }
 
@@ -621,6 +646,9 @@ pub(super) struct Menu {
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
     painted: Option<String>,
     buffers: Option<Buffers>,
+    /// Keep the tiny FPS upload separate: opening the larger panel must not
+    /// make every subsequent FPS update upload a full settings image.
+    fps_buffers: Option<Buffers>,
     failed: bool,
     /// The saves in `Saves` that can be imported (read when the menu opens), and the line
     /// picked in their list (`imports.len()`: the line back), shown while `picking`.
@@ -642,7 +670,7 @@ impl Menu {
         let coastline = get("VICTORY_COASTLINE_MENU") == "1";
         let items = if coastline { COASTLINE_ITEMS } else { ITEMS };
         let values: Vec<String> = items.iter().map(|i| get(i.var)).collect();
-        Menu { coastline, started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { coastline, started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn items(&self) -> &'static [Item] {
@@ -749,6 +777,86 @@ impl Menu {
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(self.repo().to_owned());
         out
+    }
+
+    /// A presentation model only: selection indices and setting/action
+    /// dispatch still use the same rows as keyboard navigation.
+    fn screen(&self) -> paint::Screen {
+        use paint::{Badge, Row, Screen};
+        let old_lines = self.lines();
+        let mut detail: [String; 3] = std::array::from_fn(|i| old_lines.get(4 + ROWS + i).cloned().unwrap_or_default());
+        let brand = if self.coastline { "COASTLINE" } else { "VICTORY" };
+        let note = if self.note.is_empty() { "AMBER MARKS CHANGES. RESTART AND LIVE LABELS SHOW WHEN THEY APPLY.".to_owned() } else { self.note.clone() };
+        let (title, subtitle, rows, help) = if self.picking {
+            let mut rows: Vec<Row> = self.imports.iter().enumerate().map(|(index, name)| Row {
+                label: shown_name(name), value: String::new(), group: "AVAILABLE SAVES", badge: Badge::Enter,
+                changed: false, selected: self.import_at == index,
+            }).collect();
+            rows.push(Row { label: "BACK TO SETTINGS".to_owned(), value: String::new(), group: "ACTIONS", badge: Badge::Enter, changed: false, selected: self.import_at >= self.imports.len() });
+            let subtitle = if self.imports.is_empty() { "NO SAVES FOUND. ADD A SAVE ZIP TO THE GAME SAVE FOLDER.".to_owned() }
+                else { format!("{} AVAILABLE. YOUR CURRENT SAVE IS BACKED UP BEFORE IMPORT.", self.imports.len()) };
+            ("IMPORT SAVE", subtitle, rows, "UP/DOWN SELECT   ENTER TWICE IMPORTS   ESC BACK   F1 CLOSE")
+        } else if let Some(bindings) = &self.binds {
+            let mut rows: Vec<Row> = binds::ROWS.iter().enumerate().map(|(index, (name, label))| {
+                let value = bindings.value(name);
+                Row { label: (*label).to_owned(), value: if value.is_empty() { "NONE".to_owned() } else { value },
+                    group: if *name == binds::SENSITIVITY { "MOUSE" } else { "CONTROLS" }, badge: Badge::Live,
+                    changed: false, selected: bindings.at == index }
+            }).collect();
+            rows.push(Row { label: "BACK TO SETTINGS".to_owned(), value: String::new(), group: "ACTIONS", badge: Badge::Enter, changed: false, selected: bindings.at >= binds::ROWS.len() });
+            ("KEY BINDINGS", "CHOOSE A CONTROL, THEN PRESS ENTER TO ASSIGN A KEY.".to_owned(), rows,
+                "UP/DOWN SELECT   ENTER REBIND   LEFT/RIGHT SENSITIVITY   ESC BACK")
+        } else {
+            let rows = self.rows().into_iter().map(|index| {
+                if let Some(item) = self.items().get(index) {
+                    let label = if self.coastline {
+                        match item.var {
+                            "VICTORY_COASTLINE_RESOLUTION" => "RESOLUTION",
+                            "VICTORY_COASTLINE_DLSS" => "UPSCALING",
+                            "VICTORY_MENU_FPS" => "FRAME RATE CAP",
+                            "VICTORY_COASTLINE_LOW_MEMORY" => "MEMORY SAVING",
+                            "VICTORY_MNK" => "MOUSE AND KEYBOARD",
+                            "VICTORY_FPS_LINE" => "SHOW FPS",
+                            "VICTORY_PANEL" => "STATISTICS PANEL",
+                            _ => item.label,
+                        }
+                    } else { item.label };
+                    let group = if self.coastline {
+                        match index { 0..=3 => "DISPLAY AND PERFORMANCE", 4 => "INPUT", _ => "ON-SCREEN INFORMATION" }
+                    } else { "SETTINGS" };
+                    Row { label: label.to_owned(), value: shown_value(item, &self.values[index]), group,
+                        badge: if live(item) { Badge::Live } else { Badge::Restart },
+                        changed: self.started.get(index).is_some_and(|started| *started != self.values[index]), selected: self.at == index }
+                } else {
+                    let label = match index - self.items().len() {
+                        0 => "SAVE AND RESTART", 1 => "SAVE FOR NEXT START", PRELOAD => "PREPARE SHADERS",
+                        3 => "RESET SETTINGS", EXPORT => "EXPORT SAVE", IMPORT => "IMPORT SAVE", BINDS => "KEY BINDINGS", _ => "BACK TO GAME",
+                    };
+                    Row { label: label.to_owned(), value: String::new(), group: "SESSION ACTIONS", badge: Badge::Enter, changed: false, selected: self.at == index }
+                }
+            }).collect();
+            if detail.iter().all(String::is_empty) {
+                let messages = if let Some(item) = self.items().get(self.at) {
+                    if live(item) {
+                        ["THIS SETTING APPLIES IMMEDIATELY TO THE CURRENT SESSION.", "LEFT/RIGHT CHANGES THE VALUE. ENTER ALSO CYCLES IT.", "CHANGES ARE SAVED AUTOMATICALLY."]
+                    } else {
+                        ["THIS SETTING TAKES EFFECT THE NEXT TIME THE GAME STARTS.", "LEFT/RIGHT CHANGES THE VALUE. ENTER ALSO CYCLES IT.", "USE SAVE AND RESTART WHEN YOU ARE READY TO APPLY IT."]
+                    }
+                } else {
+                    match self.at - self.items().len() {
+                        0 => ["SAVE YOUR CHOICES AND RESTART THE GAME THROUGH THE LAUNCHER.", "THE CURRENT GAME PROCESS CLOSES BEFORE THE NEXT ONE STARTS.", "RESTART SETTINGS APPLY TO THE NEW SESSION."],
+                        1 => ["SAVE YOUR CHOICES FOR THE NEXT TIME YOU START THE GAME.", "YOU CAN CONTINUE PLAYING IN THE CURRENT SESSION.", "LIVE SETTINGS ARE ALREADY ACTIVE."],
+                        3 => ["RESTORE DEFAULT VALUES FOR THE SETTINGS SHOWN HERE.", "LIVE VALUES CHANGE NOW. OTHER VALUES NEED A RESTART.", "GAME SAVES ARE NOT CHANGED."],
+                        BINDS => ["CUSTOMISE KEYBOARD AND MOUSE CONTROLS.", "TURN ON MOUSE AND KEYBOARD AND RESTART TO ENABLE THEM.", "BINDINGS AND SENSITIVITY APPLY IMMEDIATELY ONCE ENABLED."],
+                        _ => ["CLOSE THIS PANEL AND RETURN TO THE GAME.", "F1 OR ESC ALSO CLOSES THE PANEL.", ""],
+                    }
+                };
+                detail = messages.map(str::to_owned);
+            }
+            ("SETTINGS", "MAKE IT YOURS. CHANGES SAVE AS YOU GO.".to_owned(), rows,
+                "UP/DOWN SELECT   LEFT/RIGHT CHANGE   ENTER SELECT   F1/ESC CLOSE")
+        };
+        Screen { brand, title, subtitle, rows, detail, note, help }
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
@@ -1250,47 +1358,53 @@ impl Menu {
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
+        let layout = paint::Layout::fit(width, height);
+        let scale = if open { layout.scale } else { (height / 540).max(1) };
+        let dimensions = if open { layout.pixels() } else { ((COLUMNS * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale) };
+        let selected_buffers = if open { &mut self.buffers } else { &mut self.fps_buffers };
+        if selected_buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.dimensions) != (format, scale, dimensions)) {
+            // Earlier lists retain the old card until their GPU work has
+            // completed. Replacing these owners releases retired resources
+            // normally instead of leaking every previous size and format.
+            *selected_buffers = Buffers::new(host, format, scale, dimensions);
+            self.failed = selected_buffers.is_none();
             self.changed = true;
         }
         if self.painted != line {
             self.painted = line.clone();
             self.changed = true;
         }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
-        let Some(buffers) = &mut self.buffers else { return };
-        if let Some(lines) = lines {
+        let screen = (open && self.changed).then(|| self.screen());
+        let fps = if self.changed { line.clone() } else { None };
+        let selected_buffers = if open { &mut self.buffers } else { &mut self.fps_buffers };
+        let Some(buffers) = selected_buffers else { return };
+        if let Some(screen) = screen {
+            if !buffers.write_panel(list, &screen, layout) { return; }
             self.changed = false;
-            buffers.write(&lines);
+        } else if let Some(fps) = fps {
+            if !buffers.write(list, &[fps]) { return; }
+            self.changed = false;
         }
         // The whole box in the middle, or of it the first line's part in the corner.
         let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
+            Some(l) => ((l.len().min(COLUMNS as usize) as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
+            None => dimensions,
         };
         let (w, h) = (w.min(width), h.min(height));
         let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
+        // Also retain an unchanged card: a resize can replace its menu owner
+        // before this present's copy has executed.
+        list.keep(&buffers.card);
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if std::mem::replace(&mut buffers.used, true) {
-                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&buffers.card),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: dimensions.0, Height: dimensions.1, Depth: 1, RowPitch: buffers.pitch },
                     },
                 },
             };
@@ -1467,6 +1581,87 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Queue more repaints than the old four-upload ring could hold, retire
+    /// each size before submission, then check every intermediate image on
+    /// the GPU. Missing-device execution is a failure in this explicit gate.
+    #[test]
+    #[ignore = "requires D3D12; run explicitly with --features diagnostics and --ignored"]
+    fn menu_repaints_and_resizes_keep_pending_pixels() {
+        const TEST: &str = "host::menu::tests::menu_repaints_and_resizes_keep_pending_pixels";
+        const CHILD: &str = "VICTORY_TEST_MENU_LIFETIME";
+        assert!(cfg!(feature = "diagnostics"), "the menu GPU fixture needs --features diagnostics");
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([TEST, "--ignored", "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("VICTORY_D3D12_WARP", "1")
+                .env("VICTORY_THIN", "0")
+                .output()
+                .expect("launch isolated menu GPU fixture");
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success(), "menu GPU fixture failed: {}", output.status);
+            return;
+        }
+
+        let host = crate::host::host().expect("required D3D12 device unavailable; menu GPU validation did not run");
+        let list = host.new_list().expect("menu upload list");
+        // Occupy the first scratch slice so the first repaint must use a
+        // nonzero resource-relative offset. A GPU virtual address is never
+        // a valid CopyBufferRegion offset, even for the first slice.
+        let (_, prefix, _) = list.scratch_at(257).expect("menu scratch prefix");
+        assert_eq!(prefix, 0);
+        let cases = [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, (64, 8)),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, (80, 5)),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, (32, 12)),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, (32, 6)),
+        ];
+        const REPAINTS: usize = 8;
+        let total: usize = cases.iter().map(|(format, (width, height))| {
+            (*width as usize * colours(*format).unwrap()[0].len()).next_multiple_of(256) * *height as usize * REPAINTS
+        }).sum();
+        let readback = host.read_back_buffer(total as u64).expect("menu readback");
+        let mut expected = Vec::with_capacity(total);
+        for (case, (format, dimensions)) in cases.into_iter().enumerate() {
+            let mut buffers = Buffers::new(host, format, 1, dimensions).expect("menu card");
+            let size = buffers.pitch as usize * dimensions.1 as usize;
+            for generation in 0..REPAINTS {
+                let pixels: Vec<u8> = (0..size).map(|i| (case * 43 + generation * 11 + i % 29) as u8).collect();
+                assert!(buffers.upload(&list, &pixels), "menu staging allocation");
+                // SAFETY: both buffers are live, correctly sized and in
+                // copy source/destination states. Submission follows below.
+                unsafe {
+                    list.list.CopyBufferRegion(&readback, expected.len() as u64, &buffers.card, 0, size as u64);
+                }
+                expected.extend(pixels);
+            }
+            // This is the resize: release the menu's ownership while its
+            // previous eight draws still await GPU submission.
+            drop(buffers);
+        }
+        assert_eq!(expected.len(), total);
+        assert_eq!(list.deferred().kept.len(), cases.len() * REPAINTS);
+        list.close();
+        host.execute_sync_internal(&list);
+        let range = D3D12_RANGE { Begin: 0, End: total };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the synchronous completion above makes the entire private
+        // readback available; unmap before any comparison can panic.
+        let actual = unsafe {
+            host.device.GetDeviceRemovedReason().expect("menu device remains valid");
+            readback.Map(0, Some(&range), Some(&mut data)).expect("map menu readback");
+            let actual = std::slice::from_raw_parts(data.cast::<u8>(), total).to_vec();
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+            actual
+        };
+        assert_eq!(actual, expected, "a queued menu repaint was overwritten or lost across resize");
+        list.reset();
+        assert!(list.deferred().kept.is_empty(), "completed menu cards remain retained after reset");
+        list.close();
+        eprintln!("menu GPU readback: {} queued repaints across {} sizes/formats, all exact; retired owners released at reset", REPAINTS * cases.len(), cases.len());
+    }
+
     #[test]
     fn coastline_settings_handoff_is_strict_and_keeps_custom_fps() {
         let mut values: Vec<String> = COASTLINE_ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect();
@@ -1495,7 +1690,7 @@ mod tests {
     #[test]
     fn coastline_menu_shows_actual_fps_and_separates_live_from_restart() {
         let values: Vec<String> = COASTLINE_ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect();
-        let mut menu = Menu { coastline: true, started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: true, started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         assert_eq!(menu.items().len(), 7);
         assert!(!menu.items().iter().any(|item| matches!(item.var, MFG | FRAMEGEN | "VICTORY_BVH_BUILDER")));
         let fps = menu.items().iter().position(|item| item.var == "VICTORY_MENU_FPS").unwrap();
@@ -1518,6 +1713,49 @@ mod tests {
             }
         }
         assert!(menu.lines().iter().any(|line| line.contains("FPS AT THE TOP") && line.contains("LIVE")));
+    }
+
+    #[test]
+    fn coastline_redesigned_panel_preserves_values_selection_and_actions() {
+        let values: Vec<String> = COASTLINE_ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect();
+        let mut menu = Menu { coastline: true, started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        menu.values[2] = "137".to_owned();
+        for selected in 0..COASTLINE_ITEMS.len() + ACTIONS.len() {
+            menu.at = selected;
+            let panel = menu.screen();
+            assert_eq!(panel.rows.len(), 15);
+            assert_eq!(panel.rows.iter().filter(|row| row.selected).count(), 1);
+            assert!(panel.rows[selected].selected);
+            assert_eq!(panel.rows[2].value, "137");
+            assert!(panel.rows[2].changed);
+            assert_eq!(panel.rows[2].badge, paint::Badge::Restart);
+            assert_eq!(panel.rows[5].badge, paint::Badge::Live);
+            assert_eq!(panel.rows[7].label, "SAVE AND RESTART");
+            assert_eq!(panel.rows[7 + PRELOAD].label, "PREPARE SHADERS");
+            assert_eq!(panel.rows[7 + IMPORT].label, "IMPORT SAVE");
+            assert_eq!(panel.rows[7 + BINDS].label, "KEY BINDINGS");
+            assert_eq!(panel.rows[14].label, "BACK TO GAME");
+            for text in std::iter::once(panel.subtitle.as_str()).chain(panel.detail.iter().map(String::as_str)).chain(std::iter::once(panel.note.as_str())).chain(std::iter::once(panel.help)) {
+                assert!(text.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "unsupported character in {text}");
+            }
+        }
+        menu.picking = true;
+        menu.imports = vec!["save 2026-12-01.zip".to_owned()];
+        menu.import_at = 1;
+        let panel = menu.screen();
+        assert_eq!(panel.title, "IMPORT SAVE");
+        assert_eq!(panel.rows.len(), 2);
+        assert!(panel.rows[1].selected);
+        assert_eq!(panel.rows[1].label, "BACK TO SETTINGS");
+        menu.picking = false;
+        let mut bindings = binds::Binds::of("Sensitivity = 0.135\nMoveUp = W\n");
+        bindings.at = 20;
+        menu.binds = Some(bindings);
+        let panel = menu.screen();
+        assert_eq!(panel.title, "KEY BINDINGS");
+        assert_eq!(panel.rows.len(), 22);
+        assert_eq!(panel.rows[20].value, "0.135");
+        assert!(panel.rows[20].selected);
     }
 
     #[test]
@@ -1560,7 +1798,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1577,7 +1815,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1592,7 +1830,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1664,7 +1902,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1715,7 +1953,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -1737,7 +1975,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1751,7 +1989,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, fps_buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();

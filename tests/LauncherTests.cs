@@ -73,6 +73,45 @@ internal static class LauncherTests
         info.EnvironmentVariables["VICTORY_TEST_TRACE"] = trace;
         return info;
     }
+    private static void CheckPreparationDiagnostics(string probe, Preferences p, string root)
+    {
+        string fixture = Path.Combine(root, "worker launch diagnostics Ω");
+        string package = Path.Combine(fixture, "package");
+        string engineDirectory = Path.Combine(package, "engine");
+        string data = Path.Combine(fixture, "persistent data");
+        Directory.CreateDirectory(engineDirectory);
+        Directory.CreateDirectory(data);
+        string engine = Path.Combine(engineDirectory, "victory.exe");
+        File.Copy(probe, engine, true);
+        string commit = new string('a',40);
+        File.WriteAllText(Path.Combine(package,"BUILD-INFO.txt"), "COASTLINE TEST FIXTURE\nSource commit: " + commit + "\n");
+        File.WriteAllText(Path.Combine(data,"BUILD-INFO.txt"), "Source commit: " + new string('b',40) + "\n");
+        string log = Path.Combine(fixture,"success.log");
+        var start = Engine.BuildStart(engine,p,data,true);
+        start.EnvironmentVariables["COASTLINE_TEST_PRIVATE"] = "private fixture value must not be logged";
+        Check(ShaderPreparation.RunAsync(start,log,null,CancellationToken.None,true,2).GetAwaiter().GetResult() == 0, "diagnostic fixture did not start from a Unicode package path");
+        string text = File.ReadAllText(log);
+        Check(text.Contains("Preparation executable: " + engine) && text.Contains("Executable is a file: True"), "worker diagnostics lost the actual executable identity");
+        Check(text.Contains("Working directory: " + data) && text.Contains("Working directory exists: True"), "worker diagnostics lost the actual persistent working directory");
+        Check(text.Contains("Packaged source commit: " + commit), "source identity was read from the working directory instead of the actual package");
+        Check(!text.Contains("private fixture value must not be logged"), "worker diagnostics dumped an unrelated inherited environment value");
+        foreach (bool missingExecutable in new [] { true, false })
+        {
+            var invalid = Engine.BuildStart(engine,p,data,true);
+            string missing = Path.Combine(fixture,missingExecutable ? "missing-worker.exe" : "missing-working-directory");
+            if (missingExecutable) invalid.FileName = missing;
+            else invalid.WorkingDirectory = missing;
+            string failedLog = Path.Combine(fixture,missingExecutable ? "missing-worker.log" : "missing-directory.log");
+            bool rejected = false;
+            try { ShaderPreparation.RunAsync(invalid,failedLog,null,CancellationToken.None,true,4).GetAwaiter().GetResult(); }
+            catch (System.ComponentModel.Win32Exception ex) { rejected = ex.NativeErrorCode != 0; }
+            Check(rejected, "worker launch failure did not retain its native Windows error");
+            string failure = File.ReadAllText(failedLog);
+            Check(failure.Contains(missing) && failure.Contains(missingExecutable ? "Executable is a file: False" : "Working directory exists: False"), "worker launch log did not identify the missing path");
+            Check(failure.Contains("Preparation process could not start: native error "), "worker launch log omitted the native error code");
+        }
+        Console.WriteLine("Coastline preparation launch diagnostics regression scenarios passed");
+    }
     private static void CheckDeepPreparation(string probe, Preferences p, string root, string gameDir)
     {
         string deepRoot = Path.Combine(root,"deep-preparation");
@@ -425,6 +464,7 @@ internal static class LauncherTests
                 var task=ShaderPreparation.RunAsync(cancelledWarm,Path.Combine(root,"warm-cancelled.log"),null,cancel.Token,true,4);
                 CheckCancelledChildren(task,cancel,pidFile);
             }
+            CheckPreparationDiagnostics(probe,p,root);
             CheckDeepPreparation(probe,p,root,gameDir);
             CheckMenuSettings(probe,p,root);
             CheckRestartHandoff(probe,p,root);

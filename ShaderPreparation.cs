@@ -69,6 +69,7 @@ namespace Coastline
                 using (var writer = new StreamWriter(log, false, Encoding.UTF8))
                 using (var process = new Process { StartInfo = start })
                 {
+                    WriteStartDiagnostics(writer, start);
                     DataReceivedEventHandler save = delegate(object sender, DataReceivedEventArgs e) {
                         if (e.Data == null) return;
                         lock (writer) { writer.WriteLine(e.Data); writer.Flush(); }
@@ -76,7 +77,14 @@ namespace Coastline
                         if (progress != null && message != null) progress.Report(message);
                     };
                     process.OutputDataReceived += save; process.ErrorDataReceived += save;
-                    process.Start(); process.BeginOutputReadLine(); process.BeginErrorReadLine();
+                    try { process.Start(); }
+                    catch (System.ComponentModel.Win32Exception ex)
+                    {
+                        writer.WriteLine("Preparation process could not start: native error " + ex.NativeErrorCode + " · " + ex.Message);
+                        writer.Flush();
+                        throw;
+                    }
+                    process.BeginOutputReadLine(); process.BeginErrorReadLine();
                     while (!process.WaitForExit(200))
                     {
                         if (!cancel.IsCancellationRequested) continue;
@@ -97,6 +105,45 @@ namespace Coastline
                     return process.ExitCode;
                 }
             });
+        }
+
+        private static void WriteStartDiagnostics(TextWriter writer, ProcessStartInfo start)
+        {
+            string directory = String.IsNullOrEmpty(start.WorkingDirectory) ? Directory.GetCurrentDirectory() : start.WorkingDirectory;
+            writer.WriteLine("Preparation executable: " + start.FileName);
+            writer.WriteLine("Executable is a file: " + File.Exists(start.FileName));
+            writer.WriteLine("Working directory: " + directory);
+            writer.WriteLine("Working directory exists: " + Directory.Exists(directory));
+            writer.WriteLine("Preparation command: " + start.Arguments);
+            writer.WriteLine("Profile cache root: " + start.EnvironmentVariables["VICTORY_CACHE_DIR"]);
+            writer.WriteLine("Shared shader cache: " + start.EnvironmentVariables["VICTORY_SHADER_CACHE_DIR"]);
+            // The package's source identity is useful across repeat reports.
+            // Never dump arbitrary metadata or inherited environment values.
+            string commit = "not recorded";
+            try
+            {
+                // The working directory holds the user's persistent data. The
+                // package identity lives beside the binaries, one level above
+                // engine/victory.exe, and must follow that exact executable.
+                string binaryDirectory = Path.GetDirectoryName(Path.GetFullPath(start.FileName));
+                string packageDirectory = String.Equals(Path.GetFileName(binaryDirectory), "engine", StringComparison.OrdinalIgnoreCase)
+                    ? Path.GetDirectoryName(binaryDirectory) : binaryDirectory;
+                string info = Path.Combine(packageDirectory, "BUILD-INFO.txt");
+                if (File.Exists(info))
+                {
+                    int lines = 0;
+                    foreach (string line in File.ReadLines(info))
+                    {
+                        var match = Regex.Match(line.Trim(), @"^Source commit: ([0-9a-fA-F]{40})$");
+                        if (match.Success) { commit = match.Groups[1].Value; break; }
+                        if (++lines == 64) break;
+                    }
+                }
+            }
+            catch (IOException) { commit = "metadata unavailable"; }
+            catch (UnauthorizedAccessException) { commit = "metadata unavailable"; }
+            writer.WriteLine("Packaged source commit: " + commit);
+            writer.Flush();
         }
     }
 }

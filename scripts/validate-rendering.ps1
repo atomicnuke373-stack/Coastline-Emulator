@@ -44,6 +44,13 @@ $report = [ordered]@{
     required_translation_cache_regressions = 'not-run'
     required_cache_lock_regressions = 'not-run'
     required_launcher_settings_regressions = 'not-run'
+    required_shader_strength_regressions = 'not-run'
+    required_texture_transaction_regressions = 'not-run'
+    required_render_health_regressions = 'not-run'
+    required_menu_visual_regressions = 'not-run'
+    required_plain_engine_check = 'not-run'
+    required_runtime_batch_regressions = 'not-run'
+    required_menu_lifetime_regressions = 'not-run'
     hardware_gpu_validated = $false
     gameplay_validated = $false
     success = $false
@@ -118,11 +125,23 @@ try {
     Remove-Item Env:VICTORY_D3D12_WARP,Env:VICTORY_WARP,Env:VICTORY_D3D12_DEBUG
     Invoke-Attempt {
         Invoke-Checked 'rust-formats-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-formats','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+        $formatsLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        foreach ($test in @(
+            'bcpack::tests::chunk_boundaries_preserve_lane_state_and_truncation_errors',
+            'bcpack::tests::multi_format_multi_chunk_golden',
+            'bcpack::tests::bc7_blocks_match_the_reference',
+            'bcpack::tests::bc7_unused_control_code_stops_at_the_same_block'
+        )) {
+            if ($formatsLog -notmatch ('test ' + [regex]::Escape($test) + ' \.\.\. ok')) {
+                throw "The bounded texture-decoder regression did not pass: $test"
+            }
+        }
     }
     # Separate Cargo invocations retain results from every crate when an
     # earlier test fails. Their failures still fail the aggregate validation.
     Invoke-Attempt {
         $report.required_translation_cache_regressions = 'failed'
+        $report.required_render_health_regressions = 'failed'
         Invoke-Checked 'rust-gpu-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics,victory-shader/diagnostics','--lib','--','--test-threads=1','--skip',$strictDepthTest) (Join-Path $root 'engine')
         $gpuLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
         if ($gpuLog -notmatch 'test result: ok\. [1-9][0-9]* passed; 0 failed; [0-9]+ ignored; 0 measured; 1 filtered out;') {
@@ -137,13 +156,30 @@ try {
             'shader_cache::tests::required_cache_lock_failure_does_not_claim_a_translation',
             'host::menu::tests::coastline_settings_handoff_is_strict_and_keeps_custom_fps',
             'host::menu::tests::coastline_menu_shows_actual_fps_and_separates_live_from_restart',
-            'host::menu::tests::coastline_restart_arguments_keep_identity_and_force_full_preparation'
+            'host::menu::tests::coastline_restart_arguments_keep_identity_and_force_full_preparation',
+            'host::menu::tests::coastline_redesigned_panel_preserves_values_selection_and_actions',
+            'render_health::tests::startup_events_and_later_present_deltas_are_not_lost_or_counted_twice',
+            'render_health::tests::distinct_drop_reasons_keep_their_names_and_independent_deltas',
+            'render_health::tests::a_failed_write_keeps_unreported_counts_pending',
+            'pipeline::make::tests::health_reason_distinguishes_pending_from_completed_refusal',
+            'pipeline::known::tests::a_record_rejected_for_being_over_the_pending_budget_is_not_marked_seen',
+            'pipeline::known::tests::a_failure_opening_the_first_file_leaves_the_entry_fully_pending',
+            'pipeline::known::tests::a_failure_opening_the_second_file_keeps_the_first_written_without_duplicating_it',
+            'pipeline::known::tests::a_partial_write_is_rolled_back_so_a_retry_does_not_duplicate_a_torn_record',
+            'pipeline::known::tests::a_failed_rollback_is_reported_separately_from_the_write_failure',
+            'pipeline::known::tests::a_jammed_file_keeps_its_pending_data_and_accepts_no_more_appends',
+            'pipeline::tests::image_stores_and_atomics_invalidate_shared_memory_but_reads_do_not',
+            'pipeline::make::tests::compiles_are_held_back_when_commit_is_short',
+            'pipeline::make::tests::commit_gate_blocks_at_capacity_and_wakes_after_release',
+            'pipeline::make::tests::commit_gate_rechecks_headroom_without_an_existing_compile_finishing',
+            'pipeline::make::tests::commit_gate_releases_permits_after_refusal_and_caught_build_panics'
         )) {
             if ($gpuLog -notmatch ('test ' + [regex]::Escape($test) + ' \.\.\. ok')) {
                 throw "The required cache or native-menu regression did not pass: $test"
             }
         }
         $report.required_translation_cache_regressions = 'passed'
+        $report.required_render_health_regressions = 'passed'
     }
     Invoke-Attempt {
         $report.required_cache_lock_regressions = 'failed'
@@ -160,7 +196,21 @@ try {
         $report.required_cache_lock_regressions = 'passed'
     }
     Invoke-Attempt {
+        $report.required_shader_strength_regressions = 'failed'
         Invoke-Checked 'rust-shader-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','host,diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+        $shaderLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        foreach ($test in @(
+            'power_of_two_unsigned_operations_match_integer_reference',
+            'power_of_two_reduction_respects_the_fold_switch',
+            'power_of_two_reduction_keeps_other_divisors_and_signed_operations',
+            'power_of_two_reduction_keeps_runtime_divisors',
+            'power_of_two_thread_coordinates_preserve_flat_indices'
+        )) {
+            if ($shaderLog -notmatch ('test emit::bitcode::opt::power_of_two_tests::' + [regex]::Escape($test) + ' \.\.\. ok')) {
+                throw "The required exact-integer shader regression did not pass: $test"
+            }
+        }
+        $report.required_shader_strength_regressions = 'passed'
     }
     Invoke-Attempt {
         $report.required_preload_regressions = 'failed'
@@ -176,6 +226,9 @@ try {
             'warm::tests::child_protocol_rejects_wrong_order_and_invalid_records',
             'warm::tests::child_failure_without_an_active_pipeline_is_infrastructure_error',
             'warm::tests::missing_worker_executable_is_not_successful_preparation',
+            'warm::tests::missing_worker_directory_reports_paths_without_completing_work',
+            'warm::tests::replacement_workers_keep_the_captured_working_directory',
+            'warm::tests::replacement_workers_complete_repeated_batches_with_one_two_and_four_slots',
             'warm::tests::real_worker_process_reports_only_observed_completions',
             'warm::tests::worker_without_output_pipe_is_not_successful_preparation',
             'warm::tests::completed_worker_notifies_watchdog_without_waiting_for_poll',
@@ -203,12 +256,17 @@ try {
     $env:VICTORY_WARP = '1'
     Invoke-Attempt {
         $report.required_warp_fixture = 'failed'
+        $report.required_texture_transaction_regressions = 'failed'
         Invoke-Checked 'required-sparse-texture-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics','texture::stream_tests::sparse_texture_reuse_readback','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
         $fixtureLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
         if ($fixtureLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
             throw 'The required WARP fixture did not execute exactly one passing test.'
         }
         $report.required_warp_fixture = 'passed'
+        if ($fixtureLog -notmatch 'sparse texture validation: 78 required-device GPU readbacks passed;' -or $fixtureLog -notmatch 'transactional conversion failure/retry and staging reuse') {
+            throw 'The required texture fixture did not execute transactional rejection, retained-image readback and successful retry.'
+        }
+        $report.required_texture_transaction_regressions = 'passed'
     }
     $env:VICTORY_D3D12_DEBUG = '1'
     Invoke-Attempt {
@@ -233,11 +291,52 @@ try {
     Remove-Item Env:VICTORY_D3D12_WARP,Env:VICTORY_WARP
 
     Invoke-Attempt {
+        $report.required_menu_lifetime_regressions = 'failed'
+        Invoke-Checked 'required-menu-lifetime-warp' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics','host::menu::tests::menu_repaints_and_resizes_keep_pending_pixels','--','--ignored','--exact','--nocapture','--test-threads=1') (Join-Path $root 'engine')
+        $menuLifetimeLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($menuLifetimeLog -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+            throw 'The required menu GPU lifetime fixture did not execute successfully.'
+        }
+        $report.required_menu_lifetime_regressions = 'passed'
+    }
+    Invoke-Attempt {
+        $report.required_runtime_batch_regressions = 'failed'
+        Invoke-Checked 'required-runtime-batch' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'scripts/validate-runtime-batch.ps1'))
+        $runtimeLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($runtimeLog -notmatch 'Coastline recovered runtime and required-device rendering regressions passed\.') {
+            throw 'The recovered runtime and rendering batch did not complete all required regressions.'
+        }
+        $report.required_runtime_batch_regressions = 'passed'
+    }
+
+    Invoke-Attempt {
+        $report.required_menu_visual_regressions = 'failed'
+        Invoke-Checked 'required-experiments' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'scripts/validate-experiments.ps1'),'-EvidenceRoot',$evidence)
+        $experimentLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        foreach ($marker in @(
+            'Coastline transactional texture and bounded workspace fixtures passed.',
+            'Coastline menu pixel fixtures passed: 8 production painter previews.',
+            'Coastline rendering-health report regressions passed.'
+        )) {
+            if ($experimentLog -notmatch [regex]::Escape($marker)) { throw "Missing experiment evidence: $marker" }
+        }
+        $report.required_menu_visual_regressions = 'passed'
+    }
+    Invoke-Attempt {
+        $report.required_plain_engine_check = 'failed'
+        Invoke-Checked 'plain-engine-check' 'cargo' @('+1.98.1','check','--locked','-p','victory') (Join-Path $root 'engine')
+        $report.required_plain_engine_check = 'passed'
+    }
+
+    Invoke-Attempt {
         $report.required_launcher_settings_regressions = 'failed'
         Invoke-Checked 'launcher-regressions' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'test.ps1'),'-EvidenceRoot',(Join-Path $Output 'launcher-tests'))
         $launcherLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
         if ($launcherLog -notmatch 'Coastline settings and restart regression scenarios passed') {
             throw 'The launcher did not complete the required settings and restart regression scenarios.'
+        }
+        if ($launcherLog -notmatch 'Coastline preparation launch diagnostics regression scenarios passed') {
+            throw 'The launcher did not complete the required package identity and missing-worker-path regressions.'
         }
         $report.required_launcher_settings_regressions = 'passed'
     }

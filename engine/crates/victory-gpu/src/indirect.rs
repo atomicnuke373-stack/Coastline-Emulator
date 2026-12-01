@@ -127,19 +127,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = src_args.Load3(src_at);
+        // Console mesh arguments (kind 10) contain an X count alone: terrain
+        // writes (X, 0, 0). D3D12 needs Y and Z of 1 to run that count.
+        // Ordinary compute arguments above keep their zero-dimension behavior.
+        uint x = src_args.Load(src_at);
         // A record over the most a dispatch runs is a slot the title has
         // not filled (the title leaves all ones there): empty,
         // and not counted below either. (65,535 groups of meshlets read
         // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
+        if (x <= 65535u) {
+            asked = x;
+            groups = uint3(x, 1u, 1u);
+            cost = x * 128u;
         }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -2300,23 +2300,26 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// preserving `StartIndexLocation`, `BaseVertexLocation`,
     /// `StartInstanceLocation`, and custom stride padding, and leaving
     /// `src_args` untouched.
-    /// A window of mesh records clamped ahead: the filled ones come out as
-    /// they are and are charged, the slots of all ones come out empty and
-    /// charge nothing; clamped as single records the same slots are clamped
-    /// to the most and spend the budget.
+    /// A window of mesh records clamped ahead or singly: valid X counts run
+    /// with Y and Z of 1, including terrain's (X, 0, 0). Unfilled records
+    /// stay empty and charge nothing, as does a valid zero X count.
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
         let Some(mut warp) = WarpHarness::new() else {
+            if std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_some_and(|v| v == "1") {
+                panic!("required indirect mesh window fixture could not create its WARP device");
+            }
             return;
         };
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
-        let filled = [5u32, 0, 519];
+        let written = [[5u32, 1, 1], [0, 0, 0], [519, 0, 0]];
+        let filled = written.map(|[x, ..]| x);
         let total = (STRIDE * RECORDS) as usize;
         let mut src = vec![0xffu8; total];
-        for (i, groups) in filled.into_iter().enumerate() {
-            let words = [groups, 1, 1, 0xAB00 + i as u32];
+        for (i, [x, y, z]) in written.into_iter().enumerate() {
+            let words = [x, y, z, 0xAB00 + i as u32];
             for (w, word) in words.into_iter().enumerate() {
                 let at = i * STRIDE as usize + w * 4;
                 src[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -2364,7 +2367,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             };
             for (i, groups) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                assert_eq!(rec, [groups, 1, 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
             let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
@@ -3071,6 +3074,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     #[test]
     fn warp_batch_clamps_as_the_clamp_of_one_does() {
         let Some(mut warp) = WarpHarness::new() else {
+            if std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_some_and(|v| v == "1") {
+                panic!("required indirect mesh batch fixture could not create its WARP device");
+            }
             return;
         };
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
@@ -3085,6 +3091,19 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
             }
         }
+        let grid_len = records.len();
+        // Identical raw words must retain different compute and console-mesh
+        // semantics; also cover the largest valid and first invalid X count.
+        records.extend([
+            (2, [519, 0, 0, 77, 0xABCD]),
+            (2, [519, 0, 1, 77, 0xABCD]),
+            (2, [519, 1, 0, 77, 0xABCD]),
+            (10, [519, 0, 0, 77, 0xABCD]),
+            (10, [0, 0, 0, 77, 0xABCD]),
+            (10, [65_535, 0, 0, 77, 0xABCD]),
+            (10, [65_536, 1, 1, 77, 0xABCD]),
+            (10, [u32::MAX, 1, 1, 77, 0xABCD]),
+        ]);
         // In passes of so few that the budget holds whatever one asks for,
         // and one pass of them all, which it does not.
         let (src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
@@ -3102,7 +3121,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
         let dst = warp.default_uav(64 << 10);
         let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
-        for (i, (kind, _)) in records.iter().enumerate().step_by(3) {
+        for (i, (kind, _)) in records.iter().enumerate().filter(|(i, _)| i % 3 == 0 || *i >= grid_len) {
             let offset = i as u64 * 32;
             let words = batch::words(*kind).unwrap();
             let stride = words * 4;
@@ -3144,6 +3163,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+            let [x, y, z, ..] = records[i].1;
+            if *kind == 10 {
+                let expected = if x <= 65_535 { [x, 1, 1] } else { [0, 0, 0] };
+                assert_eq!(seen[1].0[..3], expected, "mesh record {i}");
+                assert_eq!(seen[1].1[0], if x <= 65_535 { x * 128 } else { 0 });
+            } else if *kind == 2 && (x == 0 || y == 0 || z == 0) {
+                assert!(seen[1].0[..3].contains(&0), "zero compute dimension must run no work");
+                assert_eq!(seen[1].1[0], 0, "zero compute dimension must charge no work");
+            }
         }
     }
 
