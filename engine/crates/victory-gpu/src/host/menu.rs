@@ -722,7 +722,7 @@ impl Menu {
         let about = if self.coastline && self.at == self.items().len() + PRELOAD {
             ["CLOSES THIS GAME, THEN PREPARES THE FULL RECORDED", "PIPELINE CATALOGUE BEFORE STARTING THE GAME AGAIN.", "CANCEL IN COASTLINE TO KEEP THE GAME CLOSED."]
         } else if self.coastline && self.items().get(self.at).is_some_and(|i| i.var == "VICTORY_COASTLINE_DLSS") {
-            ["AUTOMATIC REQUESTS DLSS QUALITY IF FILES ARE PRESENT.", "USE COASTLINE SETTINGS TO INSTALL NVIDIA'S FILES.", "THIS CHOICE APPLIES AFTER RESTART; IT IS NOT LIVE."]
+            ["AUTOMATIC REQUESTS DLSS QUALITY IF FILES ARE PRESENT.", "USE COASTLINE SETTINGS TO INSTALL THE NVIDIA FILES.", "THIS CHOICE APPLIES AFTER RESTART. IT IS NOT LIVE."]
         } else if self.at == self.items().len() + PRELOAD {
             ABOUT_PRELOAD
         } else if self.at == self.items().len() + EXPORT {
@@ -1512,7 +1512,9 @@ mod tests {
             menu.at = row;
             for line in menu.lines() {
                 assert!(line.len() <= COLUMNS as usize, "{line}");
-                assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+                for c in line.bytes() {
+                    assert_ne!(glyph(c), glyph(b'#'), "unsupported character {:?} in {line}", char::from(c));
+                }
             }
         }
         assert!(menu.lines().iter().any(|line| line.contains("FPS AT THE TOP") && line.contains("LIVE")));
