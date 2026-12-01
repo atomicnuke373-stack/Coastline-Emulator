@@ -29,7 +29,7 @@ function Invoke-RequiredSuite {
 }
 
 $saved = @{}
-foreach ($name in @('VICTORY_D3D12_WARP','VICTORY_WARP','VICTORY_HELD_LEVELS','VICTORY_LEVELS_ON_DEMAND','COASTLINE_REQUIRE_GPU_FIXTURES')) {
+foreach ($name in @('VICTORY_D3D12_WARP','VICTORY_WARP','VICTORY_HELD_LEVELS','VICTORY_LEVELS_ON_DEMAND','VICTORY_TEXTURE_POOL','VICTORY_WIDE_REFRESH','VICTORY_WIDE_TEXTURES','VICTORY_PRELUDE_UPLOADS','VICTORY_REFRESH_AHEAD','COASTLINE_REQUIRE_GPU_FIXTURES')) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 Push-Location (Join-Path $root 'engine')
@@ -76,11 +76,22 @@ try {
         Invoke-RequiredSuite 'victory-gpu' $test @($test) -Gpu
     }
     # Tiled resources and compact committed fallbacks use different mip numbering.
+    $env:VICTORY_TEXTURE_POOL = '1'
     $env:VICTORY_LEVELS_ON_DEMAND = '1'
     $test = 'resource::tests::a_placed_texture_is_kept_from_the_level_viewed'
     Invoke-RequiredSuite 'victory-gpu' $test @($test) -Gpu
+    # Keep pooling and deferred texture batching enabled: reserved resources
+    # must bypass the ordinary pool, and their mapping callbacks must observe
+    # refreshed staging. Cover ordinary copies and submission-prelude copies.
+    $env:VICTORY_WIDE_REFRESH = '1'
+    $env:VICTORY_WIDE_TEXTURES = '1'
+    $env:VICTORY_REFRESH_AHEAD = '0'
+    $env:VICTORY_PRELUDE_UPLOADS = '0'
     $test = 'resource::tests::a_sparse_texture_keeps_native_mip_numbers'
     Invoke-RequiredSuite 'victory-gpu' $test @($test) -Gpu
+    $env:VICTORY_PRELUDE_UPLOADS = '1'
+    Invoke-RequiredSuite 'victory-gpu' $test @($test) -Gpu
+    $env:VICTORY_PRELUDE_UPLOADS = '0'
     $test = 'texture::stream_tests::announced_sparse_texture_refresh_is_immediate'
     Invoke-RequiredSuite 'victory-gpu' $test @($test) -Gpu -Ignored
     Write-Output 'Coastline recovered runtime and required-device rendering regressions passed.'

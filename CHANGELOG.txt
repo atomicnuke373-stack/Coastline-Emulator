@@ -17,6 +17,10 @@ Texture and memory correctness
   for background GPU completion, preserve retries and refuse false completion.
 - Compact committed texture fallbacks even when sparse residency is enabled;
   real sparse resources retain their original mip numbering.
+- Keep reserved sparse allocations out of the ordinary texture pool, and
+  refresh deferred texture contents before callbacks consume their mip state.
+- Verify sparse mip contents as missing levels arrive, with texture pooling
+  and batching enabled, through both ordinary and submission-prelude uploads.
 - Preserve physical source pages across overlapping alias operations.
 - Rejoin adjacent Windows memory placeholders before remapping a contiguous
   physical run after overlapping aliases have split its previous mapping.
