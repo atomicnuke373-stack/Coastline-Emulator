@@ -33,6 +33,8 @@ Runtime and compilation
   appends and cap pending catalogue memory. This is not power-loss durability.
 - Keep compiler-worker executable and working-directory identity stable across
   replacement batches. Include precise missing-path diagnostics in logs.
+- Release completed shader-cache fill locks explicitly so inherited process
+  handles cannot delay the next owner; keep active fills exclusive.
 - Track image stores/atomics as shared-memory writes. Reduce concurrent runtime
   driver compilations under low system commit headroom.
 - Keep optional guard/mapping batching and early-list diagnostics separate from

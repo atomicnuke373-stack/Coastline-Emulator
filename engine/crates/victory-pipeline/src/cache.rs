@@ -44,6 +44,32 @@ pub struct Cache {
     root: PathBuf,
 }
 
+/// Exclusive ownership of one cache fill until this guard is dropped.
+/// The file stays private so callers cannot duplicate or unlock the owner.
+#[derive(Debug)]
+pub struct FillLock {
+    file: File,
+}
+
+impl Drop for FillLock {
+    fn drop(&mut self) {
+        // On Unix, a child briefly inherits descriptors between spawn and
+        // exec even when they are close-on-exec. Closing only our descriptor
+        // would leave the flock owned by that inherited description. Release
+        // ownership explicitly before the File closes.
+        loop {
+            match self.file.unlock() {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "releasing cache fill lock failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 impl Cache {
     /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
@@ -59,14 +85,15 @@ impl Cache {
     }
 
     /// Coordinates a cold fill of one key across threads and processes. Keep
-    /// the returned file alive until publication, and recheck the entry after
+    /// the returned guard alive until publication, and recheck the entry after
     /// acquiring it: another compiler may have completed while we waited.
     ///
-    /// The operating system releases ownership when the handle closes, even
-    /// if its process is terminated. Lock files deliberately remain on disk:
+    /// Dropping the guard explicitly releases ownership before closing its
+    /// handle; the operating system also releases it when all owner handles
+    /// close after process termination. Lock files deliberately remain on disk:
     /// deleting one could let a new process lock a different inode while an
     /// older handle still owns the original. File existence is never ownership.
-    pub fn lock_fill(&self, key: &CacheKey, timeout: Duration) -> io::Result<File> {
+    pub fn lock_fill(&self, key: &CacheKey, timeout: Duration) -> io::Result<FillLock> {
         let hex = key.to_hex();
         let dir = self.root.join(".locks").join(&hex[..2]);
         std::fs::create_dir_all(&dir)?;
@@ -75,7 +102,7 @@ impl Cache {
         let began = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(file),
+                Ok(()) => return Ok(FillLock { file }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
@@ -180,6 +207,28 @@ mod tests {
         // The lock file remains, but ownership does not: no stale-file/PID cleanup.
         let a = cache.lock_fill(&first, Duration::ZERO).unwrap();
         drop((a, b));
+    }
+
+    /// A duplicate shares Unix's open file description, just like a child
+    /// inheriting it during spawn. It must not prolong a completed fill or
+    /// release the next owner's lock when that stale descriptor closes.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_fill_lock_releases_inherited_ownership_without_unlocking_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = CacheKey::from_parts("test.fill-lock", 1, &[b"inherited"]);
+        let owner = cache.lock_fill(&key, Duration::ZERO).unwrap();
+        let inherited = owner.file.try_clone().unwrap();
+        assert!(matches!(cache.lock_fill(&key, Duration::ZERO), Err(e) if e.kind() == io::ErrorKind::TimedOut));
+
+        drop(owner);
+        let replacement = cache.lock_fill(&key, Duration::ZERO).unwrap();
+        drop(inherited);
+        assert!(matches!(cache.lock_fill(&key, Duration::ZERO), Err(e) if e.kind() == io::ErrorKind::TimedOut));
+
+        drop(replacement);
+        assert!(cache.lock_fill(&key, Duration::ZERO).is_ok());
     }
 
     struct Upper {
