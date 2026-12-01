@@ -62,6 +62,23 @@ current crashes remain quarantined. Worker-start failures and incomplete worker
 output now stop preparation with an error instead of implying success. Progress
 distinguishes processed work from ready pipelines, refusals and compiler crashes.
 
+FASTER FULL PREPARATION
+Full recorded-pipeline preparation remains the default. Compatible translated
+shaders are shared between the two resolution profiles; their pipeline records
+and sampler bookkeeping remain separate. Shader bytes, translator settings and
+host facts must still match before an entry is reused.
+
+Workers coordinate each missing translation across processes, so they can reuse
+one completed result instead of translating the same shader at the same time.
+Terminated workers release their ownership, and waits have a timeout. Existing
+compatible profile-cache entries are retained, validated and reused. Do not clear
+your cache to install this update.
+
+Completed compiler batches now wake their watchdog immediately, removing the
+old polling delay while preserving the compiler-hang timeout. This keeps the
+same full preparation coverage. The first full pass must still compile missing
+work; a specific game or PC speedup has not been measured by the build workflow.
+
 New scenes, rejected shaders, resource loading and GPU work can still cause stalls.
 Preloading targets compilation pauses; it does not add missing rendering features
 or establish a higher gameplay FPS. Open logs provides separate scan/pipeline logs,
@@ -92,18 +109,28 @@ that a game will finish loading: if startup fails later, see Settings > Open log
 
 Saves, preferences, cache and logs live under %LOCALAPPDATA%\Coastline, outside
 the program folder. Saves are shared between the two resolution profiles; their
-shader caches are separate. Existing VIctory/Neptune saves are left untouched and
+pipeline caches are separate; compatible shader translations can be shared.
+Existing VIctory/Neptune saves are left untouched and
 are not automatically imported. No saves or shader caches are included here.
-Changing the resolution in this launcher is the supported way to choose its next
-start. F1's MOUSE AND KEYBOARD choice is applied on the next Coastline launch;
-other F1 settings are not imported into this launcher.
+The Coastline F1 menu supports the same resolution, automatic DLSS request, FPS
+cap and low-memory choices as the launcher, plus mouse/keyboard input. They apply
+at the next start; FPS and statistics overlays are live controls. Automatic DLSS
+still needs the optional NVIDIA files. Unrelated upstream switches are not
+imported into Coastline's tested preset.
+
+Save and restart waits for this emulator process to close, then returns through
+Coastline and its normal shader-preparation path. The dedicated preparation and
+restart action requests the full recorded catalogue. Older session settings
+cannot silently replace newer saved launcher preferences.
 
 MOUSE AND KEYBOARD
-Press F1 in the game, enable MOUSE AND KEYBOARD, then close and restart through
+Press F1 in the game, enable MOUSE AND KEYBOARD, then use Save and restart through
 Coastline. F1 frees the cursor while the menu is open. KEY BINDINGS at the bottom
 of F1 edits keys, mouse buttons and sensitivity. Custom bindings are stored at
 %LOCALAPPDATA%\Coastline\bindings.ini and are preserved by updates. The input
-toggle is saved per resolution profile. It is off until you enable it.
+toggle is now a shared launcher/F1 preference and stays selected when changing
+resolution. The first migration reads the active profile's old input choice;
+existing bindings are retained. New installations keep it off until enabled.
 
 Requirements for this build: Windows 11 x64, .NET Framework 4.8, a suitable
 Direct3D 12 GPU/driver, and your own supported game files. The package has been

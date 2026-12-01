@@ -13,6 +13,9 @@ if ($report.schema -ne 2) { throw 'Validation schema 2 with explicit depth confo
 if (!$report.success -or $report.depth_bounds_diagnostic -ne 'passed' -or $report.required_warp_fixture -ne 'passed' -or $report.required_shader_fixture -ne 'passed' -or $report.required_loop_fixture -ne 'passed' -or $report.required_preload_regressions -ne 'passed') {
     throw 'Successful required validation, including preload regressions, the native depth diagnostic and all three rendering fixtures, is required.'
 }
+foreach ($gate in @('required_translation_cache_regressions','required_cache_lock_regressions','required_launcher_settings_regressions')) {
+    if ($report.$gate -ne 'passed') { throw "Successful required validation is missing: $gate" }
+}
 if ($report.depth_conformance -notin @('conformant','known-warp-limitation')) { throw 'Depth conformance must be explicit; diagnostic success alone is insufficient.' }
 $strictDepthTest = 'pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws'
 $excluded = @($report.excluded_tests)
@@ -93,7 +96,8 @@ previous measured release described by historical notes in the source archive.
 
 The required sparse-texture, partial-image-store and constant-trip-loop
 execution/readback fixtures passed on D3D12 WARP. Depth status is stated above.
-Preload regressions and launcher process/cancellation checks also passed.
+Full-preparation worker, shared-cache, cross-process recovery and launcher
+settings/restart regression checks also passed.
 Other device-dependent tests may have skipped; see the individual logs.
 Hardware GPU behaviour, gameplay performance and visual parity have not been
 validated by this build workflow. No game, saves, caches or optional NVIDIA
@@ -118,6 +122,9 @@ $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullNa
     required_shader_fixture=$report.required_shader_fixture
     required_loop_fixture=$report.required_loop_fixture
     required_preload_regressions=$report.required_preload_regressions
+    required_translation_cache_regressions=$report.required_translation_cache_regressions
+    required_cache_lock_regressions=$report.required_cache_lock_regressions
+    required_launcher_settings_regressions=$report.required_launcher_settings_regressions
     depth_bounds_diagnostic=$report.depth_bounds_diagnostic
     depth_conformance=$report.depth_conformance
     known_limitations=$report.known_limitations

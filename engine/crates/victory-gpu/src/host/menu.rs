@@ -16,6 +16,9 @@
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
 //! turns into the layer's switches; the others are the switches themselves.
+//! Coastline starts with `VICTORY_COASTLINE_MENU=1`: a supported subset instead
+//! writes a revision-bound handoff, and a direct launcher helper waits for this
+//! exact process to exit before preparing shaders and starting the next run.
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
@@ -192,6 +195,135 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
 ];
+/// Coastline owns the tested rendering preset. Only choices its launcher
+/// translates and persists are offered here; live overlays remain available.
+#[rustfmt::skip]
+const COASTLINE_ITEMS: &[Item] = &[
+    Item { var: "VICTORY_COASTLINE_RESOLUTION", label: "RESOLUTION PROFILE", values: &[("1080p", "1080P"), ("1440p", "1440P")], live: false },
+    Item { var: "VICTORY_COASTLINE_DLSS", label: "UPSCALING REQUEST", values: &[("1", "AUTOMATIC DLSS"), ("0", "GAME")], live: false },
+    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("60", "60")], live: false },
+    Item { var: "VICTORY_COASTLINE_LOW_MEMORY", label: "MEMORY SAVING", values: &[("1", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("0", "OFF"), ("1", "ON")], live: false },
+    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+];
+const COASTLINE_REPO: &str = "GITHUB.COM/ATOMICNUKE373-STACK/COASTLINE-EMULATOR";
+
+fn coastline_token(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// This format is shared with MenuSettings.ReadPending in Launcher.cs. Never
+/// include arbitrary environment settings, game paths or executable arguments.
+fn coastline_settings_text(values: &[String], revision: &str, profile: &str) -> std::io::Result<String> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Coastline settings handoff");
+    if !coastline_token(revision) || !matches!(profile, "1080p" | "1440p") || values.len() != COASTLINE_ITEMS.len() {
+        return Err(invalid());
+    }
+    for (item, value) in COASTLINE_ITEMS.iter().zip(values) {
+        let valid = if item.var == "VICTORY_MENU_FPS" {
+            value.bytes().all(|c| c.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|n| (30..=240).contains(&n))
+        } else {
+            item.values.iter().any(|(allowed, _)| value.as_str() == *allowed)
+        };
+        if !valid { return Err(invalid()); }
+    }
+    Ok(format!(
+        "COASTLINE_MENU_V1\r\nRevision={revision}\r\nProfile={profile}\r\nResolution={}\r\nAutomaticDlss={}\r\nLowMemory={}\r\nFpsLimit={}\r\nMouseKeyboard={}\r\nShowFps={}\r\nShowStats={}\r\n",
+        values[0], values[1], values[3], values[2], values[4], values[5], values[6],
+    ))
+}
+
+fn write_coastline_settings(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temp = path.with_extension(format!("{}-{stamp}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        // Windows rename replaces the destination atomically; an interrupted
+        // write keeps either the last complete request or the next one.
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result
+}
+
+fn coastline_restart_command(launcher: &std::path::Path, home: &std::path::Path, pid: u32, started: u64, revision: &str, token: &str, preload: bool) -> std::io::Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    if !launcher.is_absolute() || !home.is_absolute() || pid == 0 || started == 0 || !coastline_token(revision) || !coastline_token(token)
+        || !launcher.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("Coastline.exe"))
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid Coastline restart identity"));
+    }
+    let mut command = std::process::Command::new(launcher);
+    command.arg("--profile-dir").arg(home).arg("--restart-engine")
+        .arg(pid.to_string()).arg(started.to_string()).arg(revision).arg(token).arg(if preload { "all" } else { "play" })
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("VICTORY_") { command.env_remove(key); }
+    }
+    Ok(command)
+}
+
+/// A direct launcher helper first validates and acknowledges this exact process.
+/// It holds a process handle and waits for its complete exit before creating the
+/// launcher window or starting preparation. A failed handoff keeps this game open.
+fn coastline_restart(preload: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, GetProcessTimes, TerminateProcess, WaitForSingleObject};
+    let token = get("VICTORY_COASTLINE_SESSION");
+    let revision = get("VICTORY_COASTLINE_REVISION");
+    let launcher = std::path::PathBuf::from(get("VICTORY_COASTLINE_LAUNCHER"));
+    let home = std::path::PathBuf::from(get("VICTORY_HOME"));
+    let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    // SAFETY: all pointers address separate live FILETIME values.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut times[0], &mut times[1], &mut times[2], &mut times[3]) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let started = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+    let mut command = coastline_restart_command(&launcher, &home, std::process::id(), started, &revision, &token, preload)?;
+    let name: Vec<u16> = format!("Local\\Coastline-Restart-{token}").encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a nul-terminated event name, default security, and a new owned handle.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if event.is_null() { return Err(std::io::Error::last_os_error()); }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(event); }
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a restart is already pending"));
+    }
+    let result = (|| {
+        let mut child = command.spawn()?;
+        let began = std::time::Instant::now();
+        let acknowledged = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break Err(std::io::Error::other("Coastline refused the restart request")),
+                Ok(None) => {},
+                Err(e) => break Err(e),
+            }
+            match unsafe { WaitForSingleObject(event, 50) } {
+                WAIT_OBJECT_0 => break Ok(()),
+                WAIT_TIMEOUT if began.elapsed() < Duration::from_secs(10) => {},
+                WAIT_TIMEOUT => break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Coastline did not accept the restart")),
+                _ => break Err(std::io::Error::last_os_error()),
+            }
+        };
+        if acknowledged.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        acknowledged
+    })();
+    unsafe { CloseHandle(event); }
+    result?;
+    // Preserve the existing exit workaround for Streamline DLL unload hangs.
+    // The acknowledged helper cannot launch again until this process is gone.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0); }
+    std::process::exit(0);
+}
 /// The lines after the settings.
 const ACTIONS: [&str; 8] = [
     "SAVE AND RESTART NOW",
@@ -477,6 +609,7 @@ impl Buffers {
 
 /// The menu of a presenter.
 pub(super) struct Menu {
+    coastline: bool,
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
     /// The values at start.
@@ -506,8 +639,18 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        let coastline = get("VICTORY_COASTLINE_MENU") == "1";
+        let items = if coastline { COASTLINE_ITEMS } else { ITEMS };
+        let values: Vec<String> = items.iter().map(|i| get(i.var)).collect();
+        Menu { coastline, started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+    }
+
+    fn items(&self) -> &'static [Item] {
+        if self.coastline { COASTLINE_ITEMS } else { ITEMS }
+    }
+
+    fn repo(&self) -> &'static str {
+        if self.coastline { COASTLINE_REPO } else { REPO }
     }
 
     fn open() -> bool {
@@ -516,18 +659,18 @@ impl Menu {
 
     /// The value of the setting `var` as the menu holds it now.
     fn value(&self, var: &str) -> &str {
-        ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
+        self.items().iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
     }
 
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        self.items().get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
     }
 
     /// The rows shown, settings then actions.
     fn rows(&self) -> Vec<usize> {
-        (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+        (0..self.items().len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
     }
 
     /// The row shown `step` (+1 / -1) from the one picked, round the ends.
@@ -558,13 +701,17 @@ impl Menu {
         ];
         for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
-            let line = if let Some(item) = ITEMS.get(row) {
+            let line = if let Some(item) = self.items().get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
+                let mark = if self.coastline && !live(item) {
+                    if *value != self.started[row] { " *RESTART" } else { " RESTART" }
+                } else if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                let action = row - self.items().len();
+                let label = if self.coastline && action == 3 { "RESET SUPPORTED SETTINGS TO COASTLINE DEFAULTS" } else { ACTIONS[action] };
+                format!("{cursor} {label}")
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
         }
@@ -572,22 +719,26 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + PRELOAD {
+        let about = if self.coastline && self.at == self.items().len() + PRELOAD {
+            ["CLOSES THIS GAME, THEN PREPARES THE FULL RECORDED", "PIPELINE CATALOGUE BEFORE STARTING THE GAME AGAIN.", "CANCEL IN COASTLINE TO KEEP THE GAME CLOSED."]
+        } else if self.coastline && self.items().get(self.at).is_some_and(|i| i.var == "VICTORY_COASTLINE_DLSS") {
+            ["AUTOMATIC REQUESTS DLSS QUALITY IF FILES ARE PRESENT.", "USE COASTLINE SETTINGS TO INSTALL NVIDIA'S FILES.", "THIS CHOICE APPLIES AFTER RESTART; IT IS NOT LIVE."]
+        } else if self.at == self.items().len() + PRELOAD {
             ABOUT_PRELOAD
-        } else if self.at == ITEMS.len() + EXPORT {
+        } else if self.at == self.items().len() + EXPORT {
             ABOUT_EXPORT
-        } else if self.at == ITEMS.len() + IMPORT {
+        } else if self.at == self.items().len() + IMPORT {
             ABOUT_IMPORT
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
+        } else if self.items().get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
+        } else if self.items().get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
+        } else if self.items().get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
         {
             ABOUT_NO_DLSS
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
+        } else if self.items().get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             ABOUT_FRAMEGEN_RESTART
@@ -596,7 +747,7 @@ impl Menu {
         };
         out.extend(about.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
-        out.push(REPO.to_owned());
+        out.push(self.repo().to_owned());
         out
     }
 
@@ -622,7 +773,7 @@ impl Menu {
         out.push(String::new());
         out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
-        out.push(REPO.to_owned());
+        out.push(self.repo().to_owned());
         out
     }
 
@@ -657,13 +808,19 @@ impl Menu {
         out.push(String::new());
         out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
-        out.push(REPO.to_owned());
+        out.push(self.repo().to_owned());
         out
     }
 
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
-        let item = &ITEMS[i];
+        let item = &self.items()[i];
+        if self.coastline && item.var == "VICTORY_MENU_FPS" {
+            let fps = self.values[i].parse::<isize>().unwrap_or(60);
+            self.values[i] = (fps + step).clamp(30, 240).to_string();
+            self.note.clear();
+            return;
+        }
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
@@ -681,7 +838,7 @@ impl Menu {
     /// On Series S the scene's size and DLSS's mode are one choice: a change of either
     /// (`changed`) sets the other. DLSS off is the game's 720, and 720 picked leaves it off.
     fn match_series_s(&mut self, changed: &str) {
-        let (Some(dlss), Some(res)) = (ITEMS.iter().position(|i| i.var == DLSS), ITEMS.iter().position(|i| i.var == S_RES)) else {
+        let (Some(dlss), Some(res)) = (self.items().iter().position(|i| i.var == DLSS), self.items().iter().position(|i| i.var == S_RES)) else {
             return;
         };
         if self.value(CONSOLE) != "series-s" {
@@ -701,7 +858,7 @@ impl Menu {
 
     /// A setting the build reads at each use: changed in this run's environment at once.
     fn apply_live(&self, i: usize) {
-        let (var, value) = (ITEMS[i].var, &self.values[i]);
+        let (var, value) = (self.items()[i].var, &self.values[i]);
         // SAFETY: the variables changed here are read by this build with
         // std::env::var at each use; Windows' environment block is locked by
         // the process heap's routines, and std holds its own lock.
@@ -727,6 +884,23 @@ impl Menu {
             self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
             return false;
         };
+        if self.coastline {
+            let result = coastline_settings_text(&self.values, &get("VICTORY_COASTLINE_REVISION"), &get("VICTORY_COASTLINE_PROFILE"))
+                .and_then(|text| write_coastline_settings(&path, &text));
+            return match result {
+                Ok(()) => {
+                    // Keep the start values: saving a non-live choice does not
+                    // make it effective in the currently running renderer.
+                    self.note = "SAVED. RESTART CHOICES APPLY AT THE NEXT START".to_owned();
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Coastline menu: settings not saved");
+                    self.note = "COULD NOT SAVE COASTLINE SETTINGS".to_owned();
+                    false
+                }
+            };
+        }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -736,7 +910,7 @@ impl Menu {
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
-        for (i, item) in ITEMS.iter().enumerate() {
+        for (i, item) in self.items().iter().enumerate() {
             if self.values[i] == self.started[i] {
                 continue;
             }
@@ -772,6 +946,13 @@ impl Menu {
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
+        if self.coastline {
+            if let Err(e) = coastline_restart(preload) {
+                tracing::warn!(error = %e, "Coastline menu: restart handoff failed");
+                self.note = "RESTART FAILED. CLOSE COASTLINE AND TRY AGAIN".to_owned();
+            }
+            return;
+        }
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
@@ -905,6 +1086,14 @@ impl Menu {
 
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
+        if self.coastline {
+            self.values = COASTLINE_ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect();
+            for i in 0..self.items().len() {
+                if live(&self.items()[i]) { self.apply_live(i); }
+            }
+            self.save();
+            return;
+        }
         if let Some(path) = settings_file() {
             let _ = std::fs::remove_file(path);
         }
@@ -915,7 +1104,7 @@ impl Menu {
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
-        if self.save() && live(&ITEMS[i]) {
+        if self.save() && live(&self.items()[i]) {
             self.note = "SAVED. ON NOW".to_owned();
         }
     }
@@ -1006,10 +1195,10 @@ impl Menu {
             match vk {
                 VK_UP => self.at = self.step(-1),
                 VK_DOWN => self.at = self.step(1),
-                VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
-                VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
-                VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
-                VK_RETURN => match self.at - ITEMS.len() {
+                VK_LEFT if self.at < self.items().len() => self.change_and_save(self.at, -1),
+                VK_RIGHT if self.at < self.items().len() => self.change_and_save(self.at, 1),
+                VK_RETURN if self.at < self.items().len() => self.change_and_save(self.at, 1),
+                VK_RETURN => match self.at - self.items().len() {
                     0 => {
                         if self.save() {
                             self.restart(false);
@@ -1278,6 +1467,75 @@ mod binds {
 mod tests {
     use super::*;
 
+    #[test]
+    fn coastline_settings_handoff_is_strict_and_keeps_custom_fps() {
+        let mut values: Vec<String> = COASTLINE_ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect();
+        let revision = "0123456789abcdef0123456789abcdef";
+        values[0] = "1440p".to_owned();
+        values[2] = "137".to_owned();
+        let text = coastline_settings_text(&values, revision, "1080p").unwrap();
+        assert_eq!(text, format!("COASTLINE_MENU_V1\r\nRevision={revision}\r\nProfile=1080p\r\nResolution=1440p\r\nAutomaticDlss=1\r\nLowMemory=1\r\nFpsLimit=137\r\nMouseKeyboard=0\r\nShowFps=1\r\nShowStats=0\r\n"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("menu-settings-v1.txt");
+        write_coastline_settings(&path, "previous request").unwrap();
+        write_coastline_settings(&path, &text).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        for fps in ["29", "241", "1000", " 61", "60\nVICTORY_MENU_PLAY=bad"] {
+            values[2] = fps.to_owned();
+            assert!(coastline_settings_text(&values, revision, "1080p").is_err());
+        }
+        values[2] = "61".to_owned();
+        assert!(coastline_settings_text(&values, "bad revision", "1080p").is_err());
+        assert!(coastline_settings_text(&values, revision, "other-profile").is_err());
+        values[1] = "quality".to_owned();
+        assert!(coastline_settings_text(&values, revision, "1080p").is_err());
+    }
+
+    #[test]
+    fn coastline_menu_shows_actual_fps_and_separates_live_from_restart() {
+        let values: Vec<String> = COASTLINE_ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect();
+        let mut menu = Menu { coastline: true, started: values.clone(), values, at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        assert_eq!(menu.items().len(), 7);
+        assert!(!menu.items().iter().any(|item| matches!(item.var, MFG | FRAMEGEN | "VICTORY_BVH_BUILDER")));
+        let fps = menu.items().iter().position(|item| item.var == "VICTORY_MENU_FPS").unwrap();
+        for value in ["61", "137"] {
+            menu.values[fps] = value.to_owned();
+            assert!(menu.lines().iter().any(|line| line.contains("FRAME RATE CAP") && line.contains(value) && line.contains("RESTART")));
+        }
+        menu.change(fps, 1);
+        assert_eq!(menu.values[fps], "138");
+        assert_eq!(menu.started[fps], "60");
+        menu.values[fps] = "240".to_owned(); menu.change(fps, 1);
+        assert_eq!(menu.values[fps], "240");
+        for row in menu.rows() {
+            menu.at = row;
+            for line in menu.lines() {
+                assert!(line.len() <= COLUMNS as usize, "{line}");
+                assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+            }
+        }
+        assert!(menu.lines().iter().any(|line| line.contains("FPS AT THE TOP") && line.contains("LIVE")));
+    }
+
+    #[test]
+    fn coastline_restart_arguments_keep_identity_and_force_full_preparation() {
+        let launcher = std::path::Path::new("C:\\Coastline & user's folder\\Coastline.exe");
+        let home = std::path::Path::new("C:\\Profiles & user's folder\\Coastline");
+        let revision = "0123456789abcdef0123456789abcdef";
+        let token = "abcdef0123456789abcdef0123456789";
+        for (all, mode) in [(false, "play"), (true, "all")] {
+            let command = coastline_restart_command(launcher, home, 123, 456, revision, token, all).unwrap();
+            assert_eq!(command.get_program(), launcher.as_os_str());
+            let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args, ["--profile-dir", home.to_str().unwrap(), "--restart-engine", "123", "456", revision, token, mode]);
+        }
+        assert!(coastline_restart_command(std::path::Path::new("C:\\Windows\\powershell.exe"), home, 123, 456, revision, token, true).is_err());
+        assert!(coastline_restart_command(launcher, std::path::Path::new("relative"), 123, 456, revision, token, true).is_err());
+        assert!(coastline_restart_command(launcher, home, 0, 456, revision, token, true).is_err());
+        assert!(coastline_restart_command(launcher, home, 123, 456, "bad", token, true).is_err());
+    }
+
     /// A mark that lands ends the warm-up; one that cannot (here, beside a
     /// file of the same name) does not: the launcher arms a new warm-up
     /// whenever no mark exists, and a restart without one would come back
@@ -1300,7 +1558,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1317,7 +1575,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1332,7 +1590,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1404,7 +1662,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1455,7 +1713,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -1477,7 +1735,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1491,7 +1749,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { coastline: false, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();

@@ -31,8 +31,8 @@ This repository contains **source code and original launcher artwork only**. Gam
 - A saved **30-240 FPS limit** in Settings, defaulting to **60 FPS**, including for older settings files. It applies at the next game start, including startup screens.
 - **Emulator setup** on the home screen downloads official supporting software, with separate choices for playing and building from source.
 - **Multiplayer — Coming soon**, displayed as a disabled placeholder. Multiplayer is not implemented.
-- Separate Coastline saves and settings, shared saves between resolution profiles, and separate shader caches.
-- Upstream mouse/keyboard controls: enable **F1 → MOUSE AND KEYBOARD**, then close and restart through Coastline. F1 frees the cursor, and **KEY BINDINGS** edits keys and sensitivity. Bindings live in `%LOCALAPPDATA%\Coastline\bindings.ini` and survive updates; the toggle is per resolution profile.
+- Separate Coastline saves and settings, shared saves and compatible translated shaders between resolution profiles, and separate pipeline catalogues and sampler bookkeeping for each profile.
+- Mouse/keyboard controls: enable **F1 → MOUSE AND KEYBOARD**, then use **Save and restart** through Coastline. F1 frees the cursor, and **KEY BINDINGS** edits keys and sensitivity. Bindings live in `%LOCALAPPDATA%\Coastline\bindings.ini` and survive updates. The input toggle is now shared by the launcher and F1 and stays selected when changing resolution; its first migration reads the active profile's old input choice.
 
 The launcher closes after handing off to the emulator and prevents another start of the same packaged engine while it is running.
 
@@ -45,6 +45,23 @@ For additional coverage, **Scan game files and prepare shaders** in Settings fir
 Failed pipeline compiles are now scoped to the same compatibility fingerprint as completed work. An old engine/driver failure no longer permanently excludes a pipeline after that fingerprint changes; current crashes remain quarantined. Worker startup failures and incomplete worker output are reported as preparation errors. Progress distinguishes attempted work from successful preparation, refusals and compiler crashes. Detailed scan and pipeline counts are saved in separate preparation logs.
 
 There are no shader downloads or bundled caches. New scenes, unsupported shaders, resource loading and GPU work can still cause stalls. Preloading targets compilation pauses; it does not add missing rendering features or establish a gameplay FPS improvement. Per-session frame timing CSV files are saved alongside the engine logs.
+
+### Faster full preparation
+
+Full recorded-pipeline preparation remains the default. The cache changes reduce repeated work without selecting a smaller set of shaders:
+
+- Compatible translations can be reused between the two resolution profiles. Reuse still requires the same shader bytes, translator identity, effective shader options and host facts. Pipeline catalogues, sampler bookkeeping and native driver preparation remain profile-specific.
+- Each missing translation has one compiling owner across worker processes. Other workers recheck the stored result when that owner finishes. The operating system releases ownership if a worker is terminated; a bounded wait reports an error instead of hanging indefinitely.
+- Existing compatible entries in a profile's old shader cache are validated and reused, then copied into the shared store when possible. Existing caches do not need to be deleted.
+- A completed compiler child wakes its watchdog immediately. The preloader no longer waits for a polling sleep after every batch; the compiler-hang deadline remains in force.
+
+The first full pass still has to compile genuinely missing work. These changes do not claim a fixed speedup on a particular game or PC. Keep **Before Play** set to the full-catalogue option for maximum recorded coverage; the game-file scan can discover additional supported shader containers, but unknown pipeline variants still need their game state to be recorded.
+
+### Settings and restarting from F1
+
+When launched through Coastline, F1 offers the supported launcher settings: 1080p/1440p profile, automatic DLSS request, FPS cap, low-memory mode and mouse/keyboard input. These changes apply at the next game start. The FPS and statistics overlays remain live controls. Automatic DLSS still depends on the optional NVIDIA files being available.
+
+**Save and restart** returns through Coastline after the current emulator process exits. The next start applies the supported choices and runs the same shader-preparation path as Play. The dedicated prepare-and-restart action requests full recorded-pipeline preparation. Settings from an older launcher session cannot silently replace newer saved preferences, and arbitrary upstream environment switches are not imported.
 
 ## Emulator setup
 

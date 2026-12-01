@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use victory_hle::known_pipelines as known;
 const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
+const WATCHDOG_CHECK: Duration = Duration::from_millis(500);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
@@ -335,6 +336,46 @@ fn child(these: &[usize], each: impl FnMut(usize, f64, bool) -> Result<()>) -> R
 }
 
 fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
+    child_command_with_deadline(command, these, &mut each, LONGEST)
+}
+
+/// Completion closes the channel and wakes this wait immediately. The
+/// periodic check still handles a worker that stops producing output or
+/// closes stdout without exiting; valid pipeline records refresh `heard`.
+fn watchdog_expired(completed: mpsc::Receiver<()>, heard: &Mutex<Instant>, longest: Duration, check: Duration) -> bool {
+    loop {
+        match completed.recv_timeout(check) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if lock(heard).elapsed() > longest {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// This guard lives inside the thread scope, so even an unwinding callback
+/// closes the completion channel before the scope joins its watchdog.
+/// Reap the owned worker too: stopping the watchdog must not orphan it.
+struct ChildScope<'a> {
+    process: &'a Mutex<std::process::Child>,
+    completion: Option<mpsc::Sender<()>>,
+}
+
+impl Drop for ChildScope<'_> {
+    fn drop(&mut self) {
+        drop(self.completion.take());
+        let mut process = lock(self.process);
+        if process.try_wait().is_ok_and(|status| status.is_some()) {
+            return;
+        }
+        let _ = process.kill();
+        let _ = process.wait();
+    }
+}
+
+fn child_command_with_deadline(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>, longest: Duration) -> Result<ChildOutcome> {
     let mut process = command.spawn().context("starting a shader compiler worker")?;
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
@@ -342,25 +383,24 @@ fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(us
         anyhow::bail!("shader compiler worker has no output pipe");
     };
     let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
+    let heard = Mutex::new(Instant::now());
     let hung = AtomicBool::new(false);
     let mut progress = ChildProgress::new(these);
     let (reported, status) = std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
-                    hung.store(true, Ordering::Relaxed);
-                    let _ = lock(&process).kill();
-                    return;
-                }
+        let (completion, completed) = mpsc::channel();
+        let _cleanup = ChildScope { process: &process, completion: Some(completion) };
+        let (heard, hung, process) = (&heard, &hung, &process);
+        s.spawn(move || {
+            if watchdog_expired(completed, heard, longest, WATCHDOG_CHECK) {
+                hung.store(true, Ordering::Relaxed);
+                let _ = lock(process).kill();
             }
         });
         let reported = (|| -> Result<()> {
             for line in BufReader::new(out).lines() {
                 let line = line.context("reading shader compiler worker output")?;
                 if let Some(event) = progress.line(&line)? {
-                    *lock(&heard) = Instant::now();
+                    *lock(heard) = Instant::now();
                     if let ChildEvent::Completed { n, ms, there } = event {
                         each(n, ms, there)?;
                     }
@@ -369,29 +409,28 @@ fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(us
             Ok(())
         })();
         if reported.is_err() {
-            let _ = lock(&process).kill();
+            let _ = lock(process).kill();
         }
         // Keep the watchdog alive until the process exits, even if it closes
         // stdout first. Do not hold its mutex across a blocking wait.
         let status = loop {
-            let waited = lock(&process).try_wait();
+            let waited = lock(process).try_wait();
             match waited {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(error) => {
-                    let _ = lock(&process).kill();
-                    let _ = lock(&process).wait();
+                    let _ = lock(process).kill();
+                    let _ = lock(process).wait();
                     break Err(error);
                 }
             }
         };
-        over.store(true, Ordering::Relaxed);
         (reported, status)
     });
     reported?;
     let status = status.context("waiting for the shader compiler worker")?;
     let why = if hung.load(Ordering::Relaxed) {
-        format!("hung for {} s", LONGEST.as_secs())
+        format!("hung for {} s", longest.as_secs_f64())
     } else {
         format!("{status}")
     };
@@ -523,6 +562,28 @@ mod tests {
     #[test]
     fn worker_fixture_process() {
         let Ok(mode) = std::env::var("COASTLINE_WARM_TEST_CHILD") else { return };
+        if matches!(mode.as_str(), "hang" | "closed-stdout" | "refresh") {
+            println!("\nat 7");
+            std::io::stdout().flush().unwrap();
+            if mode == "closed-stdout" {
+                use std::os::windows::io::{AsRawHandle, FromRawHandle};
+                // SAFETY: this isolated fixture process deliberately closes its
+                // pipe and never touches stdout again before being killed/exiting.
+                let output = unsafe { std::fs::File::from_raw_handle(std::io::stdout().as_raw_handle()) };
+                drop(output);
+            }
+            if mode == "refresh" {
+                std::thread::sleep(Duration::from_secs(2));
+                println!("made 7 1.25 1\nat 11");
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+                println!("made 11 2.50 0");
+                std::io::stdout().flush().unwrap();
+                std::process::exit(0);
+            }
+            std::thread::sleep(Duration::from_secs(10));
+            std::process::exit(0);
+        }
         // Start on a new line after the test harness's test-name prefix.
         if mode == "invalid" {
             println!("\nat 99999999");
@@ -533,6 +594,9 @@ mod tests {
             }
         }
         std::io::stdout().flush().unwrap();
+        if mode == "hold" {
+            std::thread::sleep(Duration::from_secs(10));
+        }
         std::process::exit(if mode == "crash" { 37 } else { 0 });
     }
 
@@ -562,5 +626,118 @@ mod tests {
         command.stdout(Stdio::null());
         let error = child_command(&mut command, &[7], |_, _, _| panic!("unobserved worker completed work")).unwrap_err();
         assert!(error.to_string().contains("no output pipe"));
+    }
+
+    #[test]
+    fn completed_worker_notifies_watchdog_without_waiting_for_poll() {
+        let (completion, completed) = mpsc::channel();
+        let (observed, observation) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let expired = watchdog_expired(completed, &Mutex::new(Instant::now()), LONGEST, Duration::from_secs(30));
+            observed.send(expired).unwrap();
+        });
+        drop(completion);
+        // This is a generous lifecycle bound, not a sub-millisecond speed
+        // assertion. A completion must interrupt even a deliberately long wait.
+        assert_eq!(observation.recv_timeout(Duration::from_secs(5)).unwrap(), false);
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn worker_stdout_closure_does_not_disable_hang_deadline() {
+        {
+            use std::io::Read;
+            let mut probe = fixture_command("closed-stdout").spawn().unwrap();
+            let mut output = probe.stdout.take().unwrap();
+            let probe = Mutex::new(probe);
+            let (completion, _) = mpsc::channel();
+            let _cleanup = ChildScope { process: &probe, completion: Some(completion) };
+            let mut text = String::new();
+            output.read_to_string(&mut text).unwrap();
+            assert!(text.contains("at 7"));
+            assert!(lock(&probe).try_wait().unwrap().is_none(), "fixture did not close stdout while remaining alive");
+        }
+        let outcome = child_command_with_deadline(&mut fixture_command("closed-stdout"), &[7], |_, _, _| {
+            panic!("unfinished worker reported a completion");
+        }, Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.completed, 0);
+        assert_eq!(outcome.crashed.as_deref(), Some("hung for 2 s"));
+    }
+
+    #[test]
+    fn worker_hang_with_open_stdout_is_killed() {
+        let outcome = child_command_with_deadline(&mut fixture_command("hang"), &[7], |_, _, _| {
+            panic!("hung worker reported a completion");
+        }, Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.completed, 0);
+        assert_eq!(outcome.crashed.as_deref(), Some("hung for 2 s"));
+    }
+
+    #[test]
+    fn worker_activity_refreshes_hang_deadline() {
+        let mut observed = Vec::new();
+        // Total work lasts four seconds, but neither pipeline is silent for
+        // three. A deadline measured only from process start would kill it.
+        let outcome = child_command_with_deadline(&mut fixture_command("refresh"), &[7, 11], |n, _, there| {
+            observed.push((n, there));
+            Ok(())
+        }, Duration::from_secs(3)).unwrap();
+        assert_eq!(observed, vec![(7, true), (11, false)]);
+        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None });
+    }
+
+    #[test]
+    fn worker_callback_panic_stops_child_and_watchdog() {
+        {
+            let probe = Mutex::new(fixture_command("hold").spawn().unwrap());
+            let (completion, completed) = mpsc::channel();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _cleanup = ChildScope { process: &probe, completion: Some(completion) };
+                panic!("intentional fixture scope-unwind panic");
+            })).is_err();
+            assert!(panicked);
+            assert!(lock(&probe).try_wait().unwrap().is_some(), "unwinding left the worker alive");
+            assert_eq!(completed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+        let (result, observed) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let panicked = std::panic::catch_unwind(|| {
+                let _ = child_command(&mut fixture_command("hold"), &[7, 11], |_, _, _| {
+                    panic!("intentional fixture completion-callback panic");
+                });
+            }).is_err();
+            result.send(panicked).unwrap();
+        });
+        // The fixture keeps stdout open for ten seconds. Unwinding must reap
+        // it and wake the watchdog, rather than waiting for the hang deadline.
+        assert!(observed.recv_timeout(Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn synthetic_short_worker_teardown_timing() {
+        // Reproduce the previous completion polling around the same synthetic
+        // child. This reports a local measurement; there is no timing threshold
+        // and no assumption about shader/gameplay speed.
+        let finished = AtomicBool::new(false);
+        let before = Instant::now();
+        let baseline = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !finished.load(Ordering::Relaxed) {
+                    std::thread::sleep(WATCHDOG_CHECK);
+                }
+            });
+            let output = fixture_command("complete").output();
+            finished.store(true, Ordering::Relaxed);
+            output
+        }).unwrap();
+        let polling_ms = before.elapsed().as_secs_f64() * 1000.0;
+        assert!(baseline.status.success());
+        assert!(String::from_utf8(baseline.stdout).unwrap().contains("made 11 2.50 0"));
+        let before = Instant::now();
+        let outcome = child_command(&mut fixture_command("complete"), &[7, 11], |_, _, _| Ok(())).unwrap();
+        let notified_ms = before.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None });
+        println!("synthetic short-worker teardown: polling_reference_ms={polling_ms:.3}; notified_ms={notified_ms:.3}; no gameplay measurement");
     }
 }

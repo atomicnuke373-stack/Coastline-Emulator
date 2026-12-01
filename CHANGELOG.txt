@@ -1,3 +1,26 @@
+COASTLINE FULL PREPARATION UPDATE — 1 DECEMBER 2026
+
+- Keep full recorded-pipeline preparation enabled by default and preserve its
+  coverage while reducing duplicate work.
+- Reuse compatible translated shaders between resolution profiles, with
+  independent pipeline catalogues and sampler bookkeeping. Validate and reuse
+  existing profile-cache entries without deleting them or weakening fingerprints.
+- Coordinate cold translations across compiler processes using per-key OS locks;
+  recheck published results, recover after a terminated owner, and bound waits.
+- Wake the compiler watchdog immediately when its child finishes instead of
+  waiting for the old polling interval after every batch. Retain hang detection.
+- Align the supported Coastline F1 settings with the launcher and apply them
+  through its normal preparation path after the current emulator exits. Keep
+  live overlays separate from changes that require a restart, and reject stale
+  session settings instead of silently replacing newer launcher choices.
+- Require cache-reuse, process-recovery and worker-lifecycle regression evidence
+  alongside the existing rendering and launcher checks before packaging.
+
+The first full pass still compiles missing shaders and pipelines. This update
+does not claim a measured gameplay FPS increase, a fixed preload speedup, or
+discovery of every dynamically generated pipeline. The known depth limitation
+and the three earlier rendering corrections remain as documented below.
+
 COASTLINE SHADER PREPARATION EXPERIMENT — 30 NOVEMBER 2026
 
 Built on the rendering-correctness branch, retaining its three rendering fixes

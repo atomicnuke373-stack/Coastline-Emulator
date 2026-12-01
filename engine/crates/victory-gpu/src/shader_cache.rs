@@ -10,23 +10,52 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use victory_pipeline::{Cache, CacheKey};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
+struct ShaderCaches {
+    primary: Cache,
+    legacy: Option<Cache>,
+}
+
+impl ShaderCaches {
+    fn open(profile: PathBuf, shared: Option<PathBuf>) -> Result<Self, String> {
+        let legacy = Cache::open(&profile).map_err(|error| error.to_string())?;
+        let Some(shared) = shared.filter(|path| !path.as_os_str().is_empty() && *path != profile) else {
+            return Ok(Self { primary: legacy, legacy: None });
+        };
+        let primary = Cache::open(&shared).map_err(|error| error.to_string())?;
+        Ok(Self { primary, legacy: Some(legacy) })
+    }
+}
+
+static CACHE: OnceLock<ShaderCaches> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+// A live but stuck owner must not leave another compiler waiting indefinitely.
+// Offline pipeline workers have a separate 180-second watchdog.
+const FILL_WAIT: Duration = Duration::from_secs(120);
 
-/// Keeps translated shaders in `dir` from now on.
+/// `dir` remains the profile's shader directory. An explicit shared translation
+/// directory does not move the profile's sampler book or pipeline catalogue.
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
-    match Cache::open(dir) {
+    let shared = std::env::var_os("VICTORY_SHADER_CACHE_DIR").filter(|path| !path.is_empty()).map(PathBuf::from);
+    let cache = match ShaderCaches::open(dir.clone(), shared.clone()) {
+        Err(error) if shared.is_some() => {
+            tracing::warn!(%error, "shared shader cache unavailable; using the profile cache");
+            ShaderCaches::open(dir, None)
+        }
+        result => result,
+    };
+    match cache {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
@@ -138,7 +167,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn load(container: &[u8], persistence: Persistence) -> Result<(HostShader, bool), String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     let (shader, fresh) = match (CACHE.get(), persistence) {
-        (Some(cache), _) => cached(cache, &build(), container, persistence, translate),
+        (Some(cache), _) => cached_with_legacy(&cache.primary, cache.legacy.as_ref(), &build(), container, persistence, translate),
         (None, Persistence::BestEffort) => translate(container).map(|shader| (shader, true)),
         (None, Persistence::Required) => Err("no shader cache".to_owned()),
     }?;
@@ -152,8 +181,20 @@ fn entry_key(build: &[u8; 32], container: &[u8]) -> CacheKey {
     CacheKey::from_parts("shader.dxil", 2, &[build, container])
 }
 
+#[cfg(test)]
 fn cached(
     cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    persistence: Persistence,
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
+) -> Result<(HostShader, bool), String> {
+    cached_with_legacy(cache, None, build, container, persistence, translate)
+}
+
+fn cached_with_legacy(
+    cache: &Cache,
+    legacy: Option<&Cache>,
     build: &[u8; 32],
     container: &[u8],
     persistence: Persistence,
@@ -170,12 +211,45 @@ fn cached(
     if let Some(hit) = read() {
         return Ok(hit);
     }
-    // Only cold fills take a lock. Recheck after waiting for the worker that
-    // may have completed this key. Other processes publish by atomic rename.
-    static FILLS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
-    let _fill = FILLS[usize::from(key.as_bytes()[0])].lock().unwrap_or_else(|e| e.into_inner());
+    // A per-key OS lock covers translation and atomic publication across all
+    // warm workers and profiles, not just threads in this process. A killed
+    // owner releases the handle; another owner rechecks and can finish the fill.
+    let _fill = match cache.lock_fill(&key, FILL_WAIT) {
+        Ok(guard) => guard,
+        Err(error) => {
+            if let Some(hit) = read() {
+                return Ok(hit); // Published at the timeout/error boundary.
+            }
+            // A validated legacy entry is already durable and usable by this
+            // profile even if migration cannot take its publication lock.
+            if let Some((shader, _)) = legacy.and_then(|old| legacy_entry(old, &key)) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%error, "using validated profile shader without shared-cache migration");
+                return Ok((shader, false));
+            }
+            // Required precompilation must not claim a stored/shared result.
+            if matches!(persistence, Persistence::Required) || error.kind() == std::io::ErrorKind::TimedOut {
+                return Err(format!("locking shader cache entry {}: {error}", path.display()));
+            }
+            // Preserve gameplay on filesystems that cannot coordinate fills.
+            // Do not publish uncoordinated output over another owner's work.
+            tracing::warn!(%error, "shader cache fill unavailable; translating without storing");
+            let shader = translate(container)?;
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return Ok((shader, true));
+        }
+    };
     if let Some(hit) = read() {
         return Ok(hit);
+    }
+    if let Some((shader, bytes)) = legacy.and_then(|old| legacy_entry(old, &key)) {
+        if let Err(error) = cache.publish(&key, &bytes) {
+            // The validated old entry is retained. Required preparation can
+            // still reuse it on the next run; no new translation is claimed.
+            tracing::warn!(%error, "using validated profile shader; shared-cache migration could not be saved");
+        }
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok((shader, false));
     }
     let shader = translate(container)?;
     MISSES.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +260,12 @@ fn cached(
         tracing::debug!(path = %path.display(), %error, "using translated shader without disk cache");
     }
     Ok((shader, true))
+}
+
+fn legacy_entry(cache: &Cache, key: &CacheKey) -> Option<(HostShader, Vec<u8>)> {
+    let bytes = std::fs::read(cache.path_for(key)).ok()?;
+    let shader = decode(key, &bytes)?;
+    Some((shader, bytes))
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
@@ -447,6 +527,7 @@ mod tests {
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.file_name() == ".locks" { continue; }
             if e.path().is_dir() {
                 files.extend(walk(&e.path()));
             } else {
@@ -545,6 +626,226 @@ mod tests {
             let proof = output.lines().find(|line| line.starts_with("Process ")).expect("child ran");
             println!("{proof}");
         }
+    }
+
+    const PROCESS_BUILD: [u8; 32] = [0x61; 32];
+
+    struct CacheChild(std::process::Child);
+
+    impl CacheChild {
+        fn start(root: &std::path::Path, profile: &str, id: &str, mode: &str, source: &str) -> Self {
+            Self(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shader_cache::tests::cache_fill_worker_process", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("VICTORY_TEST_FILL_ROOT", root)
+                .env("VICTORY_TEST_FILL_PROFILE", profile)
+                .env("VICTORY_TEST_FILL_ID", id)
+                .env("VICTORY_TEST_FILL_MODE", mode)
+                .env("VICTORY_TEST_FILL_SOURCE", source)
+                .env("VICTORY_SHADER_CACHE_DIR", root.join("shared"))
+                .env("VICTORY_SAMPLER_ORDER", "1")
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
+                .spawn().unwrap())
+        }
+
+        fn finish(&mut self) {
+            let began = std::time::Instant::now();
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    let mut errors = String::new();
+                    if let Some(mut stderr) = self.0.stderr.take() {
+                        use std::io::Read;
+                        stderr.read_to_string(&mut errors).unwrap();
+                    }
+                    assert!(status.success(), "cache worker {status}: {errors}");
+                    return;
+                }
+                assert!(began.elapsed() < Duration::from_secs(15), "cache worker did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn kill(&mut self) {
+            self.0.kill().unwrap();
+            assert!(!self.0.wait().unwrap().success());
+        }
+    }
+
+    impl Drop for CacheChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn wait_for_file(path: &std::path::Path) {
+        let began = std::time::Instant::now();
+        while !path.is_file() {
+            assert!(began.elapsed() < Duration::from_secs(15), "did not observe {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn profile_shaders(root: &std::path::Path, profile: &str) -> PathBuf {
+        root.join("profiles").join(profile).join("cache").join("shaders")
+    }
+
+    #[test]
+    #[ignore = "child fixture invoked by required parent process tests"]
+    fn cache_fill_worker_process() {
+        let root = PathBuf::from(std::env::var_os("VICTORY_TEST_FILL_ROOT").expect("parent fixture root"));
+        let profile = std::env::var("VICTORY_TEST_FILL_PROFILE").unwrap();
+        let id = std::env::var("VICTORY_TEST_FILL_ID").unwrap();
+        let mode = std::env::var("VICTORY_TEST_FILL_MODE").unwrap();
+        let source = std::env::var("VICTORY_TEST_FILL_SOURCE").unwrap();
+        let local = profile_shaders(&root, &profile);
+        use_shader_cache(local.clone());
+        let caches = CACHE.get().expect("cache initialization succeeded");
+        let key = entry_key(&PROCESS_BUILD, source.as_bytes());
+        assert_eq!(caches.primary.path_for(&key), Cache::open(root.join("shared")).unwrap().path_for(&key));
+        assert_eq!(caches.legacy.as_ref().unwrap().path_for(&key), Cache::open(&local).unwrap().path_for(&key));
+        #[cfg(windows)]
+        if mode == "reuse" {
+            let expected = std::fs::read(local.with_file_name("pipelines").join("static-samplers.txt")).unwrap();
+            assert!(crate::pipeline::samplers::order().ends_with(&expected), "shared translations moved the profile sampler book");
+        }
+        std::fs::write(root.join(format!("ready-{id}")), b"ready").unwrap();
+        wait_for_file(&root.join("go"));
+        let (actual, fresh) = cached_with_legacy(&caches.primary, caches.legacy.as_ref(), &PROCESS_BUILD,
+            source.as_bytes(), Persistence::Required, |_| {
+                assert_ne!(mode, "reuse", "a compatible prepared shader was recompiled");
+                if mode == "hold" {
+                    std::fs::write(root.join(format!("entered-{id}")), b"owns fill lock").unwrap();
+                    wait_for_file(&root.join(format!("release-{id}")));
+                } else {
+                    // A second invocation for this key fails even if it races.
+                    let file = root.join(format!("translated-{}", key.to_hex()));
+                    drop(std::fs::File::create_new(file).expect("the same cache key was translated twice"));
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                Ok(shader())
+            }).unwrap();
+        assert_eq!(actual, shader());
+        std::fs::write(root.join(format!("result-{id}")), if fresh { b"new".as_slice() } else { b"hit".as_slice() }).unwrap();
+    }
+
+    #[test]
+    fn concurrent_processes_translate_each_key_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut children: Vec<_> = (0..6).map(|n| CacheChild::start(dir.path(),
+            if n % 2 == 0 { "1080p" } else { "1440p" }, &n.to_string(), "fill", "same-shader")).collect();
+        for n in 0..6 { wait_for_file(&dir.path().join(format!("ready-{n}"))); }
+        std::fs::write(dir.path().join("go"), b"go").unwrap();
+        for child in &mut children { child.finish(); }
+        let fresh = (0..6).filter(|n| std::fs::read(dir.path().join(format!("result-{n}"))).unwrap() == b"new").count();
+        assert_eq!(fresh, 1);
+        let cache = Cache::open(dir.path().join("shared")).unwrap();
+        let key = entry_key(&PROCESS_BUILD, b"same-shader");
+        assert_eq!(decode(&key, &std::fs::read(cache.path_for(&key)).unwrap()), Some(shader()));
+        assert_eq!(walk(&dir.path().join("shared")).len(), 1, "only one complete translation was published");
+        println!("6 cache processes / 2 profiles: one translation, five validated hits");
+    }
+
+    #[test]
+    fn independent_keys_compile_while_another_key_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go"), b"go").unwrap();
+        let mut owner = CacheChild::start(dir.path(), "1080p", "owner", "hold", "held-shader");
+        wait_for_file(&dir.path().join("entered-owner"));
+        let mut other = CacheChild::start(dir.path(), "1440p", "other", "fill", "different-shader");
+        other.finish();
+        assert!(owner.0.try_wait().unwrap().is_none(), "owner must still hold its unrelated key");
+        assert_eq!(std::fs::read(dir.path().join("result-other")).unwrap(), b"new");
+        std::fs::write(dir.path().join("release-owner"), b"release").unwrap();
+        owner.finish();
+    }
+
+    #[test]
+    fn killed_translation_owner_releases_key_for_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go"), b"go").unwrap();
+        let mut owner = CacheChild::start(dir.path(), "1080p", "owner", "hold", "recover-shader");
+        wait_for_file(&dir.path().join("entered-owner"));
+        let mut next = CacheChild::start(dir.path(), "1440p", "next", "fill", "recover-shader");
+        wait_for_file(&dir.path().join("ready-next"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(next.0.try_wait().unwrap().is_none(), "another process bypassed a live owner");
+        assert!(!dir.path().join("result-next").exists());
+        owner.kill();
+        next.finish();
+        assert_eq!(std::fs::read(dir.path().join("result-next")).unwrap(), b"new");
+        let cache = Cache::open(dir.path().join("shared")).unwrap();
+        assert_eq!(cached(&cache, &PROCESS_BUILD, b"recover-shader", Persistence::Required,
+            |_| panic!("recovery did not publish a reusable entry")), Ok((shader(), false)));
+    }
+
+    #[test]
+    fn compatible_profiles_share_translations_and_preserve_legacy_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = b"legacy-shader";
+        let key = entry_key(&PROCESS_BUILD, source);
+        let old = Cache::open(profile_shaders(dir.path(), "1080p")).unwrap();
+        let bytes = encode(&key, &shader());
+        old.publish(&key, &bytes).unwrap();
+        for profile in ["1080p", "1440p"] {
+            let book = profile_shaders(dir.path(), profile).with_file_name("pipelines");
+            std::fs::create_dir_all(&book).unwrap();
+            std::fs::write(book.join("static-samplers.txt"), format!("profile book {profile}\n")).unwrap();
+        }
+        std::fs::write(dir.path().join("go"), b"go").unwrap();
+        for profile in ["1080p", "1440p"] {
+            let mut child = CacheChild::start(dir.path(), profile, profile, "reuse", "legacy-shader");
+            child.finish();
+            assert_eq!(std::fs::read(dir.path().join(format!("result-{profile}"))).unwrap(), b"hit");
+        }
+        let shared = Cache::open(dir.path().join("shared")).unwrap();
+        assert_eq!(std::fs::read(shared.path_for(&key)).unwrap(), bytes);
+        assert_eq!(std::fs::read(old.path_for(&key)).unwrap(), bytes, "migration must retain the prepared profile entry");
+        for profile in ["1080p", "1440p"] {
+            let book = profile_shaders(dir.path(), profile).with_file_name("pipelines").join("static-samplers.txt");
+            assert_eq!(std::fs::read_to_string(book).unwrap(), format!("profile book {profile}\n"));
+        }
+        assert!(!dir.path().join("pipelines").exists(), "no shared sampler/pipeline directory should be created");
+    }
+
+    #[test]
+    fn incompatible_or_damaged_legacy_entries_are_not_reused() {
+        for case in ["different-build", "different-container", "damaged"] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = Cache::open(dir.path().join("profile")).unwrap();
+            let primary = Cache::open(dir.path().join("shared")).unwrap();
+            let build = [9; 32];
+            let key = entry_key(&build, b"wanted");
+            let old_key = entry_key(&[8; 32], b"wanted");
+            let old_bytes = encode(&old_key, &shader());
+            old.publish(&old_key, &old_bytes).unwrap();
+            match case {
+                "different-container" => old.publish(&key, &encode(&entry_key(&build, b"other"), &shader())).unwrap(),
+                "damaged" => old.publish(&key, b"VSH2 damaged").unwrap(),
+                _ => {}
+            }
+            let calls = AtomicU64::new(0);
+            assert_eq!(cached_with_legacy(&primary, Some(&old), &build, b"wanted", Persistence::Required, |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(shader())
+            }), Ok((shader(), true)), "{case}");
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{case}");
+            assert_eq!(std::fs::read(old.path_for(&old_key)).unwrap(), old_bytes);
+            assert_eq!(cached_with_legacy(&primary, Some(&old), &build, b"wanted", Persistence::Required,
+                |_| panic!("a valid published replacement must be reused")), Ok((shader(), false)));
+        }
+    }
+
+    #[test]
+    fn required_cache_lock_failure_does_not_claim_a_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join(".locks"), b"cannot create lock directory").unwrap();
+        let error = cached(&cache, &PROCESS_BUILD, b"unwritten", Persistence::Required,
+            |_| panic!("uncoordinated required translation must not start")).unwrap_err();
+        assert!(error.contains("locking shader cache entry"), "{error}");
+        assert!(!cache.path_for(&entry_key(&PROCESS_BUILD, b"unwritten")).exists());
     }
 
     #[test]

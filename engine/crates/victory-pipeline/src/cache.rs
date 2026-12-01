@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -55,6 +56,37 @@ impl Cache {
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Coordinates a cold fill of one key across threads and processes. Keep
+    /// the returned file alive until publication, and recheck the entry after
+    /// acquiring it: another compiler may have completed while we waited.
+    ///
+    /// The operating system releases ownership when the handle closes, even
+    /// if its process is terminated. Lock files deliberately remain on disk:
+    /// deleting one could let a new process lock a different inode while an
+    /// older handle still owns the original. File existence is never ownership.
+    pub fn lock_fill(&self, key: &CacheKey, timeout: Duration) -> io::Result<File> {
+        let hex = key.to_hex();
+        let dir = self.root.join(".locks").join(&hex[..2]);
+        std::fs::create_dir_all(&dir)?;
+        let file = File::options().read(true).write(true).create(true).truncate(false)
+            .open(dir.join(&hex[2..]))?;
+        let began = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+            let remaining = timeout.saturating_sub(began.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                    format!("timed out waiting for cache fill {}", key.to_hex())));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -120,6 +152,35 @@ fn create_tempfile_in(dir: &Path, counter: &AtomicU64) -> io::Result<(PathBuf, F
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn fill_lock_times_out_without_stealing_live_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = CacheKey::from_parts("test.fill-lock", 1, &[b"same"]);
+        let owner = cache.lock_fill(&key, Duration::from_secs(1)).unwrap();
+        let began = Instant::now();
+        let error = cache.lock_fill(&key, Duration::from_millis(40)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() >= Duration::from_millis(40));
+        assert!(matches!(cache.lock_fill(&key, Duration::ZERO), Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        drop(owner);
+        assert!(cache.lock_fill(&key, Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn fill_locks_are_per_key_and_reusable_after_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let first = CacheKey::from_parts("test.fill-lock", 1, &[b"first"]);
+        let second = CacheKey::from_parts("test.fill-lock", 1, &[b"second"]);
+        let a = cache.lock_fill(&first, Duration::ZERO).unwrap();
+        let b = cache.lock_fill(&second, Duration::ZERO).unwrap();
+        drop(a);
+        // The lock file remains, but ownership does not: no stale-file/PID cleanup.
+        let a = cache.lock_fill(&first, Duration::ZERO).unwrap();
+        drop((a, b));
+    }
 
     struct Upper {
         version: u32,
