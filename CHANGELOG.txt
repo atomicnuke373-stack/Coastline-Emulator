@@ -1,3 +1,78 @@
+COASTLINE CONSOLIDATED RENDERING AND MEMORY UPDATE - 1 DECEMBER 2026
+
+Recovered the pending work after the last tested e81e42f package and reconciled
+it with the earlier unmerged runtime and resource fixes.
+
+Texture and memory correctness
+- Preserve the previous accepted bytes and identity within a texture's current
+  staging allocation when conversion fails, and keep the conversion retryable.
+- Keep failed one-shot conversions scheduled after their staging allocation
+  is released, without changing or publishing a replacement descriptor.
+- Use bounded reusable conversion workspaces and stream BCPack decode in small
+  chunks. Keep byte-exact BC7 packing and malformed-input checks.
+- Refresh sparse textures on observed mapping/write notifications immediately.
+- Count resident interior texture pages even when both endpoint pages are absent;
+  keep this restored correction mandatory in the Windows validation batch.
+- Pin deferred texture publication to the descriptor actually uploaded; wait
+  for background GPU completion, preserve retries and refuse false completion.
+- Compact committed texture fallbacks even when sparse residency is enabled;
+  real sparse resources retain their original mip numbering.
+- Keep reserved sparse allocations out of the ordinary texture pool, and
+  refresh deferred texture contents before callbacks consume their mip state.
+- Verify sparse mip contents as missing levels arrive, with texture pooling
+  and batching enabled, through both ordinary and submission-prelude uploads.
+- Preserve physical source pages across overlapping alias operations.
+- Rejoin adjacent Windows memory placeholders before remapping a contiguous
+  physical run after overlapping aliases have split its previous mapping.
+
+Runtime and compilation
+- Replace one sleeping thread per delayed callback with a shared timer and an
+  idle-expiring worker pool, including cleanup and termination race fixes.
+- Keep queued and running callbacks alive after their queue handle closes,
+  and release canceled delayed callbacks without waiting for the timer deadline.
+- Bind provider completion, cancellation and scheduling to the original call,
+  so an old canceled provider cannot act on a reused asynchronous block. Allow
+  immediate title callbacks to begin and finish their own replacement call.
+- Retain pending shader/pipeline records on disk failures, roll back partial
+  appends and cap pending catalogue memory. This is not power-loss durability.
+- Keep compiler-worker executable and working-directory identity stable across
+  replacement batches. Include precise missing-path diagnostics in logs.
+- Release completed shader-cache fill locks explicitly so inherited process
+  handles cannot delay the next owner; keep active fills exclusive.
+- Track image stores/atomics as shared-memory writes. Reduce concurrent runtime
+  driver compilations under low system commit headroom.
+- Keep optional guard/mapping batching and early-list diagnostics separate from
+  ordinary defaults. No picture-quality reductions were enabled.
+
+Rendering and menu
+- Correct console kind-10 mesh dispatch to use X with Y/Z=1; preserve ordinary
+  compute zero-dimension semantics and invalid/unfilled-record handling.
+- Clear only non-finite fog-scattering cells before brightness integration.
+- Apply exact unsigned integer power-of-two shader simplifications; signed and
+  floating-point operations retain their semantics.
+- Classify skipped rendering work in the health log for later scene diagnosis.
+- Redesign F1, keep its FPS overlay allocation small, and retain menu image
+  buffers only for the GPU work that still needs them. Fix unsupported help text.
+- Copy F1/FPS pixels using upload-buffer byte offsets rather than GPU addresses;
+  verify queued repaints and resizing after a nonzero scratch allocation.
+- Associate input devices with the existing single offline user.
+
+Validation requirements
+Packaging requires the exact revision's portable, Windows, shader, launcher,
+texture, callback, mapping and GPU readback fixtures. Additional cases exercise
+32 pending menu repaints/resizes and immediate sparse updates within one frame.
+The package includes those results and its complete corresponding source.
+
+Remaining verification
+The pickup squares, distant roof appearance and indoor shadows require affected
+game-scene comparison. Real RTX 5070 Ti performance, the complete user's pipeline
+catalogue, and practical 16 GB system-RAM use are not established by WARP tests.
+The previously disclosed native depth limitation remains. No FPS target or full
+ray-tracing correction is claimed by this update.
+Recreated texture staging can still upload its zero fallback on a failed first
+conversion before a subsequent retry succeeds. This batch fixes lost retries;
+it does not yet preserve an older GPU image across that staging-recreation case.
+
 COASTLINE FULL PREPARATION UPDATE — 1 DECEMBER 2026
 
 - Keep full recorded-pipeline preparation enabled by default and preserve its

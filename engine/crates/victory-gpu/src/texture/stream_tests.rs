@@ -19,6 +19,96 @@ const BYTES: usize = SIDE * SIDE * 4;
 
 #[test]
 #[ignore = "requires D3D12; run explicitly with --features diagnostics and --ignored"]
+fn announced_sparse_texture_refresh_is_immediate() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, SEC_RESERVE};
+
+    const NAME: &str = "texture::stream_tests::announced_sparse_texture_refresh_is_immediate";
+    const CHILD: &str = "COASTLINE_TEST_ANNOUNCED_TEXTURE";
+    assert!(cfg!(feature = "diagnostics"), "this fixture requires diagnostics for WARP selection");
+    if std::env::var_os(CHILD).is_none() {
+        let hardware = std::env::var_os("VICTORY_TEST_TEXTURE_HARDWARE").is_some_and(|v| v == "1");
+        let result = Command::new(std::env::current_exe().expect("test executable"))
+            .args([NAME, "--ignored", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("VICTORY_D3D12_WARP", if hardware { "0" } else { "1" })
+            .env("VICTORY_TEXTURE_GUARD", "1")
+            .env("VICTORY_TEXTURE_NO_WAIT", "0")
+            .env("VICTORY_COMMITTED_QUERY", "1")
+            .env("VICTORY_LEVELS_ON_DEMAND", "0")
+            .env("VICTORY_THIN", "0")
+            .output().expect("launch isolated mapping-notification fixture");
+        print!("{}", String::from_utf8_lossy(&result.stdout));
+        eprint!("{}", String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success(), "mapping-notification child failed: {}", result.status);
+        return;
+    }
+
+    let host = crate::host::host().expect("required D3D12 device unavailable; mapping fixture did not run");
+    // A reserved section, rather than ordinary private memory, takes the
+    // actual view-memory guard/journal path used by streamed textures.
+    // This child's placed-resource identities retain the view until exit.
+    // SAFETY: a new private pagefile section and a view holding its own
+    // reference; only explicitly committed pages below are written.
+    let memory = unsafe {
+        let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE, 0, 64 << 10, std::ptr::null());
+        assert!(!section.is_null());
+        let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 64 << 10);
+        CloseHandle(section);
+        assert!(!view.Value.is_null());
+        view.Value.cast::<u8>()
+    };
+    let fill_page = |page: usize, byte: u8| {
+        let at = memory.wrapping_add(page * PAGE);
+        // SAFETY: a page within the private reserved view; the commit makes
+        // it writable before filling. Existing guards are opened explicitly.
+        assert_eq!(unsafe { VirtualAlloc(at.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>(), at);
+        crate::watch::writing(at as usize, PAGE);
+        // SAFETY: this page was just committed, and its guard is open.
+        unsafe { std::ptr::write_bytes(at, byte, PAGE) };
+    };
+    fill_page(0, 0x23);
+    let desc = [3, 0, 0, 0, SIDE as u32, 0, SIDE as u32, 0x10001, 28, 1, 0, 1, 0, 0];
+    let object = crate::resource::texture_at(memory as u64, &desc).expect("placed texture");
+    let copy = crate::resource::host_copy(object).expect("host copy");
+    let staging = super::staging(object, &copy, 0).expect("staging");
+    let readback = host.read_back_buffer(BYTES as u64).expect("readback");
+    let mut expected = vec![0; BYTES];
+    expected[..PAGE].fill(0x23);
+    staging.refresh();
+    let frame = crate::frame::current();
+    {
+        let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        assert_ne!(last.asked, 0, "fixture must use the real guard journal");
+        assert_eq!(last.partial, Some(frame));
+    }
+    check_readback(host, object, &copy.texture, &staging, &readback, &expected);
+
+    // A new page arrives inside the same 30-frame polling interval. Merely
+    // consuming its journal stamp without refreshing would lose this update.
+    fill_page(1, 0xb7);
+    crate::watch::title_memory_remapped(memory.wrapping_add(PAGE) as usize, PAGE);
+    expected[PAGE..2 * PAGE].fill(0xb7);
+    assert_eq!(crate::frame::current(), frame);
+    assert!(!staging.exact.load(Relaxed));
+    staging.refresh();
+    check_readback(host, object, &copy.texture, &staging, &readback, &expected);
+
+    // A write into an already-present page receives the same immediate
+    // treatment; there is still no exact/bake override or new frame.
+    crate::watch::writing(memory as usize, PAGE);
+    // SAFETY: the first page remains committed and writing opened its guard.
+    unsafe { std::ptr::write_bytes(memory, 0x3d, PAGE) };
+    expected[..PAGE].fill(0x3d);
+    assert_eq!(crate::frame::current(), frame);
+    staging.refresh();
+    check_readback(host, object, &copy.texture, &staging, &readback, &expected);
+    println!("Coastline sparse mapping/write notification fixture passed: 3 GPU readbacks in one frame.");
+}
+
+#[test]
+#[ignore = "requires D3D12; run explicitly with --features diagnostics and --ignored"]
 fn sparse_texture_reuse_readback() {
     assert!(
         cfg!(feature = "diagnostics"),
@@ -102,6 +192,23 @@ fn sparse_texture_reuse_readback() {
                 "fixture requires a tightly packed linear guest layout"
             );
             assert_eq!(staging.footprints.len(), 1);
+            let rejected_first = vec![0xa7; BYTES];
+            {
+                let mut last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+                assert!(!last.apply(super::digest(&rejected_first), BYTES, || {
+                    staging.detile_with(&rejected_first, |candidate, held| {
+                        assert!(staging.detile_parts(&rejected_first, candidate, held));
+                        false
+                    })
+                }));
+                assert!(last.content.hash().is_none());
+                assert!(!last.content.filled());
+                assert!(last.content.retry_pending());
+            }
+            // Rejecting the first conversion must not expose old pooled
+            // allocation contents. There is no accepted image yet: zero.
+            check_readback(host, object, &copy.texture, &staging, &readback, &vec![0; BYTES]);
+            checks += 1;
             for (step, (readable, inaccessible, clear)) in [
                 (15u8, 0u8, false),
                 (5, 0, false),
@@ -147,13 +254,51 @@ fn sparse_texture_reuse_readback() {
             check_readback(host, object, &copy.texture, &staging, &readback, &prior);
             checks += 2;
 
+            // Inject failure after the real layout converter has already
+            // written candidate pixels. The normal transaction must retain
+            // every accepted byte and its identity, clear retry suppressors,
+            // and leave GPU-visible contents unchanged. Then retry through
+            // the ordinary refresh path using the same guest contents.
+            let next = set_pages(memory, 15, 0, false, 223 + generation * 13 + owner);
+            staging.dirty.store(false, Relaxed); // The readback above uploaded this image.
+            let detiled = staging.detiled.load(Relaxed);
+            let judged = staging.judged();
+            {
+                let mut last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+                let accepted_hash = last.content.hash();
+                assert!(accepted_hash.is_some());
+                last.asked = 17;
+                last.partial = Some(29);
+                assert!(!last.apply(super::digest(&next), BYTES, || {
+                    staging.detile_with(&next, |candidate, held| {
+                        assert!(staging.detile_parts(&next, candidate, held));
+                        candidate[..PAGE].fill(0xa5);
+                        false
+                    })
+                }));
+                assert_eq!(last.content.hash(), accepted_hash);
+                assert!(last.content.filled());
+                assert!(last.content.retry_pending());
+                assert_eq!(last.asked, 0);
+                assert_eq!(last.partial, None);
+            }
+            assert!(!staging.dirty.load(Relaxed));
+            assert_eq!(staging.detiled.load(Relaxed), detiled);
+            assert_eq!(staging.judged(), judged);
+            check_readback(host, object, &copy.texture, &staging, &readback, &prior);
+            staging.exact.store(true, Relaxed);
+            staging.refresh();
+            assert!(!staging.last.lock().unwrap_or_else(|e| e.into_inner()).content.retry_pending());
+            check_readback(host, object, &copy.texture, &staging, &readback, &next);
+            checks += 2;
+
             // The next generation allocates fresh staging over the same
             // placed-resource identity, as after eviction.
             super::unstage(object);
         }
     }
     println!(
-        "sparse texture validation: {checks} required-device GPU readbacks passed; valid zeros, unreadable pages, watched/hash transitions and staging reuse"
+        "sparse texture validation: {checks} required-device GPU readbacks passed; valid zeros, unreadable pages, watched/hash transitions, transactional conversion failure/retry and staging reuse"
     );
 }
 

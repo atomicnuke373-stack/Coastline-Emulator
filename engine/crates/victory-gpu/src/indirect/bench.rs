@@ -95,7 +95,7 @@ if ((has_count & 1u) != 0) {
 if (id.x >= eff_count) return;
 uint src_at = args_offset + id.x * stride;
 uint dst_at = id.x * stride;
-uint cost;
+uint cost = 0;
 uint2 draw_counts = uint2(0, 0);
 uint3 groups = uint3(0, 0, 0);
 if (kind <= 1) {
@@ -117,22 +117,18 @@ if (kind <= 1) {
     cost = g.x * g.y * g.z * 64u;
     groups = g;
 } else {
-    // Mesh dispatches: the console's are one-dimensional.
-    uint3 g = src_args.Load3(src_at);
-    // Ahead of its draw, a record over the most a dispatch runs is a
-    // slot the title has not filled (the title leaves all
-    // ones there): empty, and not counted below either.
-    if (ahead && g.x > 65535u) {
-        g = uint3(0, 0, 0);
-    }
+    // Console mesh arguments use X alone. Invalid/unfilled records are
+    // empty whether clamped ahead or singly, as in the production clamp.
+    uint x = src_args.Load(src_at);
     // Diagnostics, in the budget buffer's next words: the largest
     // group count a mesh record asked for, and the groups asked in all.
-    uint was;
-    budget.InterlockedMax(4, g.x, was);
-    budget.InterlockedAdd(8, min(g.x, 1u << 24), was);
-    g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-    cost = g.x * g.y * g.z * 128u;
-    groups = g;
+    if (x <= 65535u) {
+        uint was;
+        budget.InterlockedMax(4, x, was);
+        budget.InterlockedAdd(8, x, was);
+        cost = x * 128u;
+        groups = uint3(x, 1u, 1u);
+    }
 }
 bool over = false;
 if (cost > 0) {

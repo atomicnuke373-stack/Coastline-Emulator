@@ -10,8 +10,10 @@
 //!   value whether anything reads the new one or not).
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
-//!   and back, a join of one value) give their operand. Float arithmetic is
-//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   and back, a join of one value) give their operand. Unsigned division
+//!   and remainder by a constant power of two become a shift and a mask.
+//!   Float arithmetic is left alone: `x + 0.0` and `x * 1.0` are not `x`
+//!   for every `x`.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -524,6 +526,34 @@ impl Module {
                         _ => return None,
                     };
                     return Some(self.k(ty, bits, r));
+                }
+                // Thread-coordinate reconstruction divides the flat lane
+                // id by fixed group dimensions. For a power-of-two divisor,
+                // these unsigned operations are exactly a logical shift or
+                // a low-bit mask, including inputs with the sign bit set.
+                // No signed arithmetic, floating point or zero divisor is
+                // changed. The shift is always strictly below the width:
+                // `int_k` has already restricted the divisor to that width.
+                if matches!(op, Bin::UDiv | Bin::URem)
+                    && let Some(divisor) = kb
+                    && divisor.is_power_of_two()
+                {
+                    if divisor == 1 {
+                        return Some(if op == Bin::UDiv {
+                            a
+                        } else {
+                            self.k(ty, bits, 0)
+                        });
+                    }
+                    let (op, operand) = if op == Bin::UDiv {
+                        (Bin::LShr, u64::from(divisor.trailing_zeros()))
+                    } else {
+                        (Bin::And, divisor - 1)
+                    };
+                    let operand = self.k(ty, bits, operand);
+                    self.insts[i as usize].op = Op::Bin(op, a, operand);
+                    *changed = true;
+                    return None;
                 }
                 match (op, ka, kb) {
                     (
@@ -1212,6 +1242,9 @@ impl Module {
         }
     }
 }
+
+#[cfg(test)]
+mod power_of_two_tests;
 
 #[cfg(test)]
 mod tests {

@@ -2,6 +2,7 @@
 /dist/
 /releases/
 **/target/
+**/__pycache__/
 **/nvidia-sdk/
 **/amd-sdk/
 *.exe

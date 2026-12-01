@@ -649,6 +649,18 @@ fn mesh_kept(pipeline: usize) -> bool {
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
 }
 
+/// Keep an explicit mesh experiment's reason, before inspecting pipeline
+/// readiness. In `skip` mode even the hash filter must not query a pipeline.
+fn mesh_skip_reason(mode: u8, kept: impl FnOnce() -> bool) -> Option<&'static str> {
+    if mode == 1 {
+        Some("mesh draws are switched off (VICTORY_MESH_TEST=skip)")
+    } else if !kept() {
+        Some("mesh draw excluded by VICTORY_MESH_TEST=keep filter")
+    } else {
+        None
+    }
+}
+
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -1089,6 +1101,17 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
     crate::pipeline::note_drop(pipeline as This);
+    mark_traced_drop();
+}
+
+#[cfg(feature = "diagnostics")]
+fn dropped_for(event: crate::render_health::Event, why: String) {
+    crate::pipeline::note_classified(event, why);
+    mark_traced_drop();
+}
+
+#[cfg(feature = "diagnostics")]
+fn mark_traced_drop() {
     if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
         last.push_str(" DROPPED");
     }
@@ -2704,7 +2727,7 @@ impl State {
         n[0] = 1;
         for index in self.bake_sources(p, heap) {
             let Some(handle) = heap.handle(index) else { continue };
-            let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
+            let Some((view, key)) = host.prepare_texture_slot(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_ref().or(Some(&view)) {
@@ -3314,7 +3337,10 @@ impl State {
             let mut partly = None;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
-            let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            let (held, held_key) = rest(1, || {
+                heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle))
+                    .map_or((None, None), |(view, key)| (Some(view), Some(key)))
+            });
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
@@ -3410,7 +3436,7 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_only()
+                && crate::resource::held_copies()
                 && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
@@ -3419,20 +3445,21 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
-            let (view, bake_key) = timed(6, || {
+            let (view, upload_key) = timed(6, || {
                 if sync_bake {
-                    match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
+                    match heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle)) {
                         Some((view, key)) => (Some(view), Some(key)),
                         None => (None, None),
                     }
                 } else if shows_other || late {
                     // The view read at the start of this slot's turn (read
                     // again, the views' table was asked twice a slot).
-                    (held.clone(), None)
+                    (held, held_key)
                 } else {
                     (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
                 }
             });
+            let bake_key = if sync_bake { upload_key } else { None };
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
                 if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
@@ -3497,8 +3524,8 @@ impl State {
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                        if let Some(handle) = heap.handle(index) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle));
+                        if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                            shown(1, || host.texture_slot_show_after(list, index, handle, key));
                         }
                     } else {
                         at_once(false);
@@ -3528,8 +3555,8 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
+                    if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                        host.texture_slot_show_ahead(job, index, handle, key);
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -3566,11 +3593,11 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                shown(2, || host.texture_slot_flip(list, index, handle));
+            if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
-            if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle));
+            if late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                shown(1, || host.texture_slot_show_after(list, index, handle, key));
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -3712,7 +3739,10 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+                crate::pipeline::note_classified(
+                    crate::render_health::Event::PipelineIntentionallyOmitted,
+                    "a stage of the ray-tracing structure builder, which is off".to_owned(),
+                );
                 self.list_dropped_roots([x, y, z]);
             }
             return;
@@ -3732,10 +3762,14 @@ impl State {
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("a dispatch with a graphics pipeline".to_owned());
             return;
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("dispatch resources could not be bound".to_owned());
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4347,8 +4381,8 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = mesh_test() != 1
-            && mesh_kept(self.pipeline)
+        let skipped = mesh_skip_reason(mesh_test(), || mesh_kept(self.pipeline));
+        let ran = skipped.is_none()
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -4376,7 +4410,11 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            if let Some(why) = skipped {
+                dropped_for(crate::render_health::Event::PipelineDiagnosticSkip, why.to_owned());
+            } else {
+                dropped(self.pipeline);
+            }
         }
     }
 
@@ -5046,7 +5084,14 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            if lost {
+                dropped_for(
+                    crate::render_health::Event::OtherOperationRefused,
+                    "indexed rectangles without an available host rectangle stage".to_owned(),
+                );
+            } else {
+                dropped(self.pipeline);
+            }
         }
     }
 }
@@ -5142,6 +5187,11 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_classified(
+                crate::render_health::Event::PipelineIntentionallyOmitted,
+                "indirect stage of the ray-tracing structure builder, which is off".to_owned(),
+            );
             return false;
         }
         const DRAW: u32 = 0;
@@ -5209,8 +5259,16 @@ impl State {
             why("no host signature");
             return false;
         };
-        if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
-            why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+        if kind == MESH
+            && let Some(reason) = mesh_skip_reason(mesh_test(), || mesh_kept(self.pipeline))
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_classified(
+                crate::render_health::Event::PipelineDiagnosticSkip,
+                format!("indirect kind {kind}: {reason}"),
+            );
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = reason;
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
@@ -5972,6 +6030,21 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn mesh_skip_reason_preserves_the_experiment_and_short_circuit() {
+        use super::mesh_skip_reason;
+        assert_eq!(
+            mesh_skip_reason(1, || panic!("skip must not inspect pipeline readiness")),
+            Some("mesh draws are switched off (VICTORY_MESH_TEST=skip)"),
+        );
+        assert_eq!(
+            mesh_skip_reason(0, || false),
+            Some("mesh draw excluded by VICTORY_MESH_TEST=keep filter"),
+        );
+        assert_eq!(mesh_skip_reason(0, || true), None);
+        assert_eq!(mesh_skip_reason(2, || true), None, "scissor mode still draws");
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {

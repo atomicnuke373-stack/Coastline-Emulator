@@ -27,6 +27,28 @@ single-block proof, checked arithmetic, a 4,096-iteration ceiling and additional
 validation:
 https://github.com/trustno1-coder/VIctory-NVIDIA/commit/1d5362804a736c7b4f4d36857ee3da323c2a9115
 
+Additional GPL-3.0-or-later runtime/rendering corrections adapted and validated
+for this integration (original notices remain in the corresponding source):
+Deferred texture descriptor identity:
+https://github.com/trustno1-coder/VIctory-NVIDIA/commit/3d65cbed55a61c160aff3d7842d3d0af2a39918e
+Bounded BCPack decoding and byte-equivalent BC7 packing:
+https://github.com/trustno1-coder/VIctory-NVIDIA/commit/08abcb7b0ca4470030ddc2f533a97e8d538d6bc2
+https://github.com/ProjectLeonida/mandy/commit/e5f9f3b47a20b684458e7e1df5297d51c6f1a4cf
+XAsync provider races, shared timer and worker lifecycle:
+https://github.com/trustno1-coder/VIctory-NVIDIA/commit/44dfab5354a980d7f2463ad7028309fa13c1f35c
+https://github.com/trustno1-coder/VIctory-NVIDIA/commit/eaad238a10e3d5a12aed7a9843764321ad2a3e27
+Pending pipeline catalogue retry:
+https://github.com/trustno1-coder/VIctory-NVIDIA/commit/6ab55f9ee09915d3f4aeec1e5793402d57dc2b66
+Mesh dimensions and non-finite scattering guards (via vilocity):
+https://github.com/ProjectLeonida/mandy/commit/0eab02a8bcffbb9d1609f9c2fba40c2357513d06
+https://github.com/ProjectLeonida/mandy/commit/860f956e8301866a1921e038065ac3c89883f273
+Memory mapping/guard batching and cached refresh worker count:
+https://github.com/trustno1-coder/VIctory-NVIDIA/commit/59605c930db5ce8eddababd3a737b5ab323221d0
+https://github.com/readmet3xt-lab/foxhound/commit/dd8c48abbf65cc6f55308e87e524049d18bcbd52
+https://github.com/readmet3xt-lab/foxhound/commit/e659ba8c42b3f014f52d0e41849e977674a44efc
+Compact committed mip fallbacks:
+https://github.com/DoubleGhosty/cool_fox/commit/fc3bae9aacd977a7a3b5504143aa727568d5429a
+
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is
 not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.

@@ -630,6 +630,22 @@ pub(crate) fn read_all(start: u64) {
     }
 }
 
+/// A one-shot texture upload can outlive its entry in the staging cache.
+/// Keep failed conversions independently of that staging allocation, so an
+/// unchanged source fingerprint cannot permanently hide the failed upload.
+/// Only scheduling is changed: a failed older upload must not replace a
+/// newer descriptor or publish its stale resource.
+static CONVERSION_RETRIES: Mutex<std::collections::BTreeSet<u64>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn conversion_failed(start: u64) {
+    CONVERSION_RETRIES.lock().unwrap_or_else(|e| e.into_inner()).insert(start);
+}
+
+/// Avoid attempting a persistently invalid conversion on every frame. A
+/// new mapping/write or an existing earlier due date may still retry sooner.
+const CONVERSION_RETRY_FRAMES: u64 = 30;
+
 /// Title memory by the placed texture views that describe it: per span of
 /// memory (its start, its end at full size) the title slots holding a
 /// view of a texture that takes exactly that span. A console title need
@@ -945,29 +961,123 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
+    // A huge mapping call must not retain one entry per page without limit.
+    // Flushing a chunk only publishes queue notes; the actual mapping and
+    // protection changes still obey the caller's existing locks.
+    let (gathered, flush) = GATHERED.with_borrow_mut(|kept| {
+        if let Some(kept) = kept {
+            kept.push((at, len));
+            (true, (kept.len() >= 4096).then(|| std::mem::take(kept)))
+        } else {
+            (false, None)
+        }
+    });
+    if let Some(flush) = flush {
+        remapped_ranges(flush);
+    }
+    if gathered {
+        return;
+    }
+    remapped_ranges([(at, len)]);
+}
+
+thread_local! {
+    /// Mapping notifications collected on this thread until the outer
+    /// mapping operation completes. Other mapping/guard work stays immediate.
+    static GATHERED: std::cell::RefCell<Option<Vec<(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keep the queue notifications of one mapping call in order, then publish
+/// them while taking its mutex once. Nested calls join the outer batch and
+/// unwinding also publishes every notification already made.
+pub(crate) fn remapped_gathered<R>(f: impl FnOnce() -> R) -> R {
+    struct Flush;
+    impl Drop for Flush {
+        fn drop(&mut self) {
+            if let Some(kept) = GATHERED.with_borrow_mut(Option::take) {
+                remapped_ranges(kept);
+            }
+        }
+    }
+    if GATHERED.with_borrow(Option::is_some) {
+        return f();
+    }
+    GATHERED.with_borrow_mut(|kept| *kept = Some(Vec::new()));
+    let _flush = Flush;
+    f()
+}
+
+fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
+    let mut ranges = None;
+    for (at, len) in spans {
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if !ranges_intersect((start, end), (SPANNED[0].load(Relaxed), SPANNED[1].load(Relaxed))) {
+            continue;
+        }
+        let ranges = ranges.get_or_insert_with(|| REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        STALE[1].fetch_add(1, Relaxed);
+        // Pages are mapped one after the other.
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            // No pass runs: the slots there are looked at when due.
+            STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+}
+
+/// Half-open ranges, including an empty or saturated mapping notification.
+fn ranges_intersect((start, end): (u64, u64), (low, high): (u64, u64)) -> bool {
+    start < end && low < high && start < high && low < end
+}
+
+#[cfg(test)]
+mod remapped_batch_tests {
+    use super::*;
+
+    #[test]
+    fn empty_adjacent_and_overflowed_ranges_do_not_invalidate_other_textures() {
+        assert!(!ranges_intersect((10, 10), (0, 20)));
+        assert!(!ranges_intersect((10, 20), (15, 15)));
+        assert!(!ranges_intersect((0, 10), (10, 20)));
+        assert!(!ranges_intersect((20, 30), (10, 20)));
+        assert!(!ranges_intersect((u64::MAX, u64::MAX), (0, u64::MAX)));
+        assert!(ranges_intersect((5, 15), (10, 20)));
+        assert!(ranges_intersect((10, 20), (10, 20)));
+        assert!(ranges_intersect((u64::MAX - 1, u64::MAX), (1, u64::MAX)));
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+
+    #[test]
+    fn nested_mapping_batches_are_bounded_and_unwinding_flushes_them() {
+        assert!(GATHERED.with_borrow(Option::is_none));
+        let failed = std::panic::catch_unwind(|| {
+            remapped_gathered(|| {
+                remapped(0, 0);
+                remapped_gathered(|| {
+                    remapped(0, 0);
+                    assert_eq!(GATHERED.with_borrow(|kept| kept.as_ref().unwrap().len()), 2);
+                });
+                for _ in 0..(4096 * 2) {
+                    remapped(0, 0);
+                    assert!(GATHERED.with_borrow(|kept| kept.as_ref().unwrap().len()) < 4096);
+                }
+                panic!("injected mapping failure");
+            });
+        });
+        assert!(failed.is_err());
+        assert!(GATHERED.with_borrow(Option::is_none));
+        remapped_gathered(|| remapped(0, 0));
+        assert!(GATHERED.with_borrow(Option::is_none));
     }
-    ranges.push((start, end));
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -2400,7 +2510,8 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.queue(super::queue_site::OTHER).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN)
+            || !CONVERSION_RETRIES.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2509,26 +2620,34 @@ impl HostHeap {
         slots.len()
     }
 
-    /// Makes the slots of the textures filled with less than was mapped
-    /// ([`read_short`]) due from the next frame on. Returns how many.
+    /// Makes slots due after a short read or failed conversion. Conversion
+    /// retries outlive one-shot staging and clear the cached fingerprint;
+    /// table-read textures already retry through their next submission.
     pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {
         if self.sampler {
             return 0;
         }
         let starts = std::mem::take(&mut SHORT.lock().unwrap_or_else(|e| e.into_inner()).0);
-        if starts.is_empty() {
+        let retries = std::mem::take(&mut *CONVERSION_RETRIES.lock().unwrap_or_else(|e| e.into_inner()));
+        if starts.is_empty() && retries.is_empty() {
             return 0;
         }
-        let mut slots: Vec<u32> = {
+        let mut slots: Vec<(u32, u64)> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+            starts.iter().flat_map(|&start| placed.slots_at(start))
+                .map(|slot| (slot, frame.saturating_add(1)))
+                .chain(retries.iter().flat_map(|&start| placed.slots_at(start))
+                    .map(|slot| (slot, frame.saturating_add(CONVERSION_RETRY_FRAMES))))
+                .collect()
         };
         slots.sort_unstable();
-        slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        // Sorted by slot, then due date: a short read takes precedence if
+        // the same upload also failed conversion.
+        slots.dedup_by_key(|entry| entry.0);
+        slots.retain(|&(slot, _)| !self.tabled_lately(slot, frame));
         let mut textures = self.queue(super::queue_site::MADE_DUE);
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+        for &(slot, due) in &slots {
+            textures.changed(slot, frame, due);
         }
         slots.len()
     }
@@ -2809,28 +2928,27 @@ impl HostHeap {
         matches!((view(shown), view(key)), (Some(a), Some(b)) if same_placed_texture(&a, &b))
     }
 
-    /// Slot `index` is made from the record at `handle` (what it is now)
+    /// Slot `index` is made from the record `key` at `handle`
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        self.flip(list, index, handle, key, None);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        if self.show_later(index, handle, key) {
+            self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
-    /// What slot `index` shows until the texture the record at `handle` views
-    /// is shown. False: it shows it, or there is none.
-    fn show_later(&self, index: u32, handle: u64) -> bool {
+    /// What slot `index` shows until the uploaded record `key` is shown.
+    /// A changed record leaves the slot and its pending work alone.
+    fn show_later(&self, index: u32, handle: u64, key: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
             return false;
@@ -2840,7 +2958,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if shown == key {
+            if shown == key || record_key(handle) != key {
                 return false;
             }
             // (As `mirror`.)
@@ -2869,11 +2987,11 @@ impl HostHeap {
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
-    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
-        if !self.show_later(index, handle) {
+    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
+        if !self.show_later(index, handle, key) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
@@ -2889,20 +3007,20 @@ impl HostHeap {
             && !crate::texture::BAKING.get()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
-            && let Some(view) = super::view(handle)
+            && let Some((view, key)) = self.prepare_texture_slot(index, handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            return self.texture_slot_show_after(list, index, handle, key);
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -2991,11 +3109,9 @@ impl HostHeap {
         key != 0 && record_key(handle) == key
     }
 
-    /// Looks up `(view, key)` for slot `index` prior to a synchronous bake
-    /// upload without replacing its current host descriptor with `neutral()`;
-    /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
-    /// updates `Spans`/stride tracking once the GPU copy finishes.
-    pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
+    /// Reads one record for both preparing an upload and publishing its view.
+    /// The key identifies that upload even if the title later rewrites `handle`.
+    pub(crate) fn prepare_texture_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
         if index >= self.count {
             return None;
         }
@@ -7073,6 +7189,162 @@ pub(crate) fn list_views() -> bool {
 #[cfg(test)]
 mod bake_flip_tests {
     use super::*;
+
+    #[test]
+    fn failed_one_shot_conversions_remain_due_after_staging_is_released() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            assert!(
+                !std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_some_and(|v| v == "1"),
+                "required D3D12 descriptor heap unavailable; one-shot conversion retry fixture did not run"
+            );
+            return;
+        };
+        let index = 1;
+        let start = 0x7fea_1234_0000u64;
+        let view = |address: u64| {
+            let mut desc = [0; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(heap.note_buffer(index, Some(&view(start)), false).is_empty());
+        let old_write = heap.texture_slots_due(u64::MAX, 4).0[0].1;
+        // The pass recorded an upload and cached its unchanged source
+        // fingerprint before that upload's conversion actually ran.
+        heap.texture_slot_recheck(index, old_write, 1000, (start, 4096), 77, 0, 90);
+        assert!(heap.texture_slot_checked(index).is_some());
+        {
+            let _made = heap.made.lock(index);
+            heap.made.set(index, 0xfeed);
+            heap.quick_is(index, 0xfeed);
+        }
+        conversion_failed(start);
+        conversion_failed(start); // Duplicate lists do not multiply the work.
+        assert!(heap.texture_news().1, "bake-pass caching must notice the failed conversion");
+        assert_eq!(heap.texture_slots_short(100), 1);
+        assert!(heap.texture_slot_checked(index).is_none());
+        assert!(heap.texture_slots_due(100 + CONVERSION_RETRY_FRAMES - 1, 4).0.is_empty());
+        let retry = heap.texture_slots_due(100 + CONVERSION_RETRY_FRAMES, 4).0;
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].0, index);
+        assert_ne!(retry[0].1, old_write);
+        // A stale completion cannot take the newer retry out of the queue.
+        heap.texture_slot_done(index, old_write, None);
+        assert_eq!(heap.texture_slots_due(u64::MAX, 4).0, retry);
+        assert_eq!(heap.made.get(index), Some(0xfeed));
+        assert_eq!(heap.quick[index as usize].load(Ordering::Acquire), 0xfeed);
+
+        // Even a slot already marked completely done, with no cached
+        // staging or fingerprint left, gets another independent attempt.
+        heap.texture_slot_done(index, retry[0].1, None);
+        assert!(heap.texture_slots_due(u64::MAX, 4).0.is_empty());
+        conversion_failed(start);
+        assert_eq!(heap.texture_slots_short(200), 1);
+        let retry = heap.texture_slots_due(200 + CONVERSION_RETRY_FRAMES, 4).0;
+        assert_eq!(retry.len(), 1);
+        heap.texture_slot_done(index, retry[0].1, None);
+
+        // Actual missing-page evidence retains its next-frame priority.
+        conversion_failed(start);
+        read_short(start);
+        assert_eq!(heap.texture_slots_short(300), 1);
+        assert_eq!(heap.texture_slots_due(301, 4).0.len(), 1);
+        read_all(start);
+
+        // A new descriptor now points elsewhere. An old upload's late
+        // failure must not reset that descriptor or schedule its old bytes.
+        assert!(heap.note_buffer(index, Some(&view(start + 0x10_0000)), false).is_empty());
+        let before = heap.texture_slots_due(u64::MAX, 4).0;
+        conversion_failed(start);
+        assert_eq!(heap.texture_slots_short(400), 0);
+        assert_eq!(heap.texture_slots_due(u64::MAX, 4).0, before);
+        assert_eq!(heap.made.get(index), Some(0xfeed));
+        println!("Coastline one-shot texture conversion retry fixture passed.");
+    }
+
+    #[test]
+    fn stale_show_later_keeps_the_replacement_and_the_upload_key() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, release};
+        use crate::object::{S_OK, This};
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+
+        let (Some(device), Some(host_heap)) = (host(), HostHeap::new(false, 1)) else {
+            assert!(
+                !std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_some_and(|v| v == "1"),
+                "required D3D12 adapter/descriptor heap unavailable; upload-key fixture did not run"
+            );
+            eprintln!("no host adapter or descriptor heap; skipped");
+            return;
+        };
+        let extended = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let title = TitleHeap(raw);
+        let guest = crate::descriptor::heap(title.0);
+        let index = 0;
+        let handle = guest.handle(index).expect("registered descriptor slot");
+
+        // Two synthetic 2D views of equal shape, with different title backing.
+        let view = |address: u32| {
+            let mut desc = [0; 16];
+            (desc[0], desc[1], desc[2], desc[5], desc[10]) = (98, 4, 5768, 1, address);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        crate::descriptor::record(handle, view(0x10000));
+        assert_eq!(crate::descriptor::view(handle), Some(view(0x10000)));
+        let (_, uploaded) = host_heap.prepare_texture_slot(index, handle).expect("first placed view");
+        crate::descriptor::record(handle, view(0x20000));
+        assert_eq!(crate::descriptor::view(handle), Some(view(0x20000)));
+        let (_, replacement) = host_heap.prepare_texture_slot(index, handle).expect("replacement placed view");
+        assert_ne!(uploaded, replacement);
+
+        // The title recorded both descriptors while its deferred host slot was empty.
+        assert!(guest.host.set(Some(host_heap)).is_ok());
+        let heap = guest.host().expect("test host heap");
+        let list = device.new_list().expect("host list for a deferred flip");
+        let owner = std::ptr::from_ref(heap) as usize;
+        let list_address = std::ptr::from_ref(&list) as usize;
+        let pending_flip = || {
+            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.iter().find(|p| p.origin.0 == list_address && p.flip.heap == owner && p.flip.index == index)
+                .map(|p| (p.id, p.flip.key))
+        };
+
+        // A newer guest record with an empty host slot must not inherit the old upload.
+        assert_eq!(heap.made.get(index), Some(0));
+        heap.texture_slot_show_after(&list, index, handle, uploaded);
+        assert_eq!(pending_flip(), None);
+        {
+            let _made = heap.made.lock(index);
+            heap.made.set(index, replacement);
+            heap.quick_is(index, replacement);
+        }
+        heap.texture_slot_show_after(&list, index, handle, uploaded);
+        assert_eq!(heap.made.get(index), Some(replacement));
+        assert_eq!(heap.quick[index as usize].load(Ordering::Acquire), replacement);
+        assert_eq!(pending_flip(), None);
+
+        // An upload that only schedules a flip still belongs to the first key.
+        heap.texture_slot_flip(&list, index, handle, uploaded);
+        let (id, key) = pending_flip().expect("pending upload flip");
+        assert_eq!(key, uploaded);
+        let landed = take_pending_list_flip(id).expect("upload flip");
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(landed);
+        assert_eq!(heap.texture_slots_flip(), 0);
+        assert_eq!(heap.made.get(index), Some(replacement));
+        println!("Coastline stale descriptor upload-key fixture passed.");
+    }
 
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {

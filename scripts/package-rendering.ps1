@@ -13,7 +13,7 @@ if ($report.schema -ne 2) { throw 'Validation schema 2 with explicit depth confo
 if (!$report.success -or $report.depth_bounds_diagnostic -ne 'passed' -or $report.required_warp_fixture -ne 'passed' -or $report.required_shader_fixture -ne 'passed' -or $report.required_loop_fixture -ne 'passed' -or $report.required_preload_regressions -ne 'passed') {
     throw 'Successful required validation, including preload regressions, the native depth diagnostic and all three rendering fixtures, is required.'
 }
-foreach ($gate in @('required_translation_cache_regressions','required_cache_lock_regressions','required_launcher_settings_regressions')) {
+foreach ($gate in @('required_translation_cache_regressions','required_cache_lock_regressions','required_launcher_settings_regressions','required_shader_strength_regressions','required_texture_transaction_regressions','required_render_health_regressions','required_menu_visual_regressions','required_plain_engine_check','required_menu_lifetime_regressions','required_runtime_batch_regressions')) {
     if ($report.$gate -ne 'passed') { throw "Successful required validation is missing: $gate" }
 }
 if ($report.depth_conformance -notin @('conformant','known-warp-limitation')) { throw 'Depth conformance must be explicit; diagnostic success alone is insufficient.' }
@@ -40,7 +40,7 @@ because it suppressed required late pixel-shader UAV writes.
     if ($limitations.Count -ne 0) { throw 'Conformant depth results must not contain unsupported limitation claims.' }
     $depthNote = 'Depth conformance: all specification assertions in the required WARP diagnostic passed.'
 }
-$requiredStages = @('toolchain','depth-bounds-diagnostic','rust-formats-regressions','rust-gpu-regressions','rust-pipeline-regressions','rust-shader-regressions','rust-preload-regressions','required-sparse-texture-warp','required-partial-store-warp','required-loop-warp','launcher-regressions','build')
+$requiredStages = @('toolchain','depth-bounds-diagnostic','rust-formats-regressions','rust-gpu-regressions','rust-pipeline-regressions','rust-shader-regressions','rust-preload-regressions','required-sparse-texture-warp','required-partial-store-warp','required-loop-warp','required-menu-lifetime-warp','required-runtime-batch','required-experiments','plain-engine-check','launcher-regressions','build')
 $actualStages = @($report.stages | ForEach-Object { $_.name })
 if ($actualStages.Count -ne $requiredStages.Count -or ($actualStages -join ',') -ne ($requiredStages -join ',')) {
     throw 'The evidence must contain every required validation stage exactly once in the recorded order.'
@@ -75,6 +75,9 @@ foreach ($relative in @('README.txt','CHANGELOG.txt','CREDITS.txt','LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $root $relative) -Destination $stage
 }
 Copy-Item -LiteralPath (Join-Path $evidence 'validation.json') -Destination (Join-Path $stage 'validation')
+Copy-Item -LiteralPath (Join-Path $evidence 'menu-preview') -Destination (Join-Path $stage 'validation/menu-preview') -Recurse
+New-Item -ItemType Directory -Path (Join-Path $stage 'tools') -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $root 'engine/scripts/render-health-summary.py') -Destination (Join-Path $stage 'tools')
 foreach ($step in $report.stages) {
     if ($step.log -notmatch '^[0-9]+-[a-z0-9-]+\.log$') { throw 'Unexpected validation log path.' }
     Copy-Item -LiteralPath (Join-Path $evidence $step.log) -Destination (Join-Path $stage 'validation')
@@ -98,6 +101,20 @@ The required sparse-texture, partial-image-store and constant-trip-loop
 execution/readback fixtures passed on D3D12 WARP. Depth status is stated above.
 Full-preparation worker, shared-cache, cross-process recovery and launcher
 settings/restart regression checks also passed.
+This revision adds transactional texture conversion with bounded reusable CPU
+scratch, exact integer shader simplifications, classified rendering diagnostics,
+and the redesigned F1 panel. The texture fixture includes 78 GPU readbacks and
+forced conversion failures. Menu pixel/layout fixtures and the plain engine
+compile check passed; production-painter previews are in validation/menu-preview.
+Failed first conversions after staging recreation can still show a temporary
+zero fallback; descriptor-level retries now survive the staging allocation.
+The additional batch validates descriptor replacement, deferred-upload retries,
+same-frame mapping refresh, 32 pending menu repaint/resize images, compact and
+sparse mip identity, mesh dispatch, fog finite-value handling, callback lifetime,
+overlapping memory aliases and offline input-user lookup. Missing devices fail
+the explicitly required GPU fixtures. The full logs record every executed test.
+CPU conversion work adds a private-buffer clear and copy for changed textures;
+real gameplay speed and peak memory still require measurements on your PC.
 Other device-dependent tests may have skipped; see the individual logs.
 Hardware GPU behaviour, gameplay performance and visual parity have not been
 validated by this build workflow. No game, saves, caches or optional NVIDIA
@@ -125,6 +142,13 @@ $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullNa
     required_translation_cache_regressions=$report.required_translation_cache_regressions
     required_cache_lock_regressions=$report.required_cache_lock_regressions
     required_launcher_settings_regressions=$report.required_launcher_settings_regressions
+    required_shader_strength_regressions=$report.required_shader_strength_regressions
+    required_texture_transaction_regressions=$report.required_texture_transaction_regressions
+    required_render_health_regressions=$report.required_render_health_regressions
+    required_menu_visual_regressions=$report.required_menu_visual_regressions
+    required_plain_engine_check=$report.required_plain_engine_check
+    required_menu_lifetime_regressions=$report.required_menu_lifetime_regressions
+    required_runtime_batch_regressions=$report.required_runtime_batch_regressions
     depth_bounds_diagnostic=$report.depth_bounds_diagnostic
     depth_conformance=$report.depth_conformance
     known_limitations=$report.known_limitations

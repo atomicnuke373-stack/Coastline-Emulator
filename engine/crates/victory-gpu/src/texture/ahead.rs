@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -100,7 +100,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
+    if copy.ahead.load(Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
@@ -118,7 +118,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+    if copy.ahead.compare_exchange(NONE, PENDING, AcqRel, Acquire).is_err() {
         return turned_down();
     }
     super::PICKING.set(Some(there));
@@ -127,7 +127,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        copy.ahead.store(LISTED, Release);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
@@ -168,18 +168,29 @@ pub(crate) fn drain() -> usize {
     waiting
 }
 
-/// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
-        return;
+/// A list is about to record an upload into `copy`: one on its way here must
+/// finish first, and no other is taken after it. A bounded wait expiring is
+/// not completion: false leaves the caller's upload due for a later attempt.
+pub(crate) fn listed(copy: &HostTexture) -> bool {
+    listed_state(&copy.ahead, std::time::Duration::from_secs(1))
+}
+
+fn listed_state(ahead: &AtomicU8, longest: std::time::Duration) -> bool {
+    if ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire) != Err(PENDING) {
+        return true;
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    // PENDING is set before a job joins ON_THEIR_WAY. Inspecting only that
+    // collection can therefore mistake a still-being-created job for a
+    // completed one and record a competing upload into the same texture.
+    while ahead.load(Acquire) == PENDING {
+        let Some(left) = longest.checked_sub(started.elapsed()) else { break };
+        way = LANDED.wait_timeout(way, left.min(std::time::Duration::from_millis(50)))
+            .unwrap_or_else(|e| e.into_inner()).0;
     }
+    ahead.load(Acquire) != PENDING
 }
 
 /// The copy queue and its threads, made on first use.
@@ -254,7 +265,10 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+                // A failed Signal/wait does not prove that the GPU released
+                // the allocations. Do not reset that allocator, publish the
+                // callbacks, or report a texture ready after such a failure.
+                crate::host::fail(format_args!("background texture upload did not complete: {e}"));
             }
             finish(jobs);
         }
@@ -277,6 +291,12 @@ impl Worker {
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            let completed = self.fence.GetCompletedValue();
+            if completed == u64::MAX || completed < value {
+                crate::host::fail(format_args!(
+                    "background texture upload fence did not complete: requested {value}, observed {completed}"
+                ));
+            }
         }
         Ok(())
     }
@@ -314,7 +334,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {
@@ -352,7 +372,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -363,6 +383,75 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_copy_cannot_be_claimed_as_completed_when_the_wait_expires() {
+        // Also covers the interval between claiming PENDING and registering
+        // a Job: no ON_THEIR_WAY entry exists for this state.
+        let ahead = AtomicU8::new(PENDING);
+        assert!(!listed_state(&ahead, std::time::Duration::ZERO));
+        assert_eq!(ahead.load(Acquire), PENDING);
+        ahead.store(DONE, Release);
+        assert!(listed_state(&ahead, std::time::Duration::ZERO));
+        let fresh = AtomicU8::new(NONE);
+        assert!(listed_state(&fresh, std::time::Duration::ZERO));
+        assert_eq!(fresh.load(Acquire), LISTED);
+    }
+
+    #[test]
+    fn a_list_waits_for_the_actual_background_completion_state() {
+        let ahead = AtomicU8::new(PENDING);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+                ahead.store(DONE, Release);
+                LANDED.notify_all();
+            });
+            assert!(listed_state(&ahead, std::time::Duration::from_secs(5)));
+        });
+        assert_eq!(ahead.load(Acquire), DONE);
+    }
+
+    #[test]
+    fn a_deferred_upload_can_retry_on_the_same_command_list() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = crate::host::host() else {
+            assert!(
+                !std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_some_and(|v| v == "1"),
+                "required D3D12 device unavailable; deferred-upload retry fixture did not run"
+            );
+            return;
+        };
+        let desc = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).expect("linear layout") as usize;
+        // SAFETY: private memory retained with the test's placed-resource
+        // identity until process exit, like the other upload fixtures.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        let texture = crate::resource::texture_at(at as u64, &desc).expect("placed texture");
+        let copy = crate::resource::host_copy(texture).expect("host texture");
+        let list = host.new_list().expect("command list");
+        copy.ahead.store(PENDING, Release);
+        let _ = crate::residency::take_staging_deferred();
+        super::super::UPLOAD_STAGED.set(false);
+        super::super::upload_from(&list, texture, 0);
+        assert!(crate::residency::take_staging_deferred());
+        assert!(!super::super::UPLOAD_STAGED.get());
+        assert!(!super::super::upload_listed(&list, texture, 0));
+        assert!(!list.used(texture as usize));
+
+        // The reservation can now be used by the list. Its earlier attempt
+        // must not have consumed either of the once-per-list upload keys.
+        copy.ahead.store(LISTED, Release);
+        super::super::upload_from(&list, texture, 0);
+        assert!(super::super::UPLOAD_STAGED.get());
+        assert!(super::super::upload_listed(&list, texture, 0));
+        assert!(list.used(texture as usize));
+        assert!(!crate::residency::take_staging_deferred());
+        list.close();
+        println!("Coastline deferred texture upload same-list retry fixture passed.");
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the

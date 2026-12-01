@@ -185,6 +185,10 @@ impl Pending {
 
     fn make(&self) {
         self.make_with(|| {
+            // Acquire only inside the once-only initializer. A second
+            // caller waiting for this same pipeline must not hold a permit
+            // needed by the thread that is actually constructing it.
+            let _turn = CommitGate::enter();
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
@@ -217,12 +221,20 @@ impl Pending {
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    missing_detail(p).map(|(_, reason)| reason)
+}
+
+/// One state observation supplies both the bounded counter and its contextual
+/// reason. Do not classify pending work by parsing a human-readable message.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn missing_detail(p: &Pending) -> Option<(crate::render_health::Event, String)> {
+    use crate::render_health::Event;
     if let Some(why) = p.left_out {
-        return Some(format!("left out on purpose: {why}"));
+        return Some((Event::PipelineIntentionallyOmitted, format!("left out on purpose: {why}")));
     }
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        None => Some((Event::PipelineStillPending, "being made".into())),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -231,9 +243,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
+                (Event::PipelineBuildRefused, format!("refused {:?}", p.shaders))
             } else {
-                failed.join(" + ")
+                (Event::ShaderTranslationFailed, failed.join(" + "))
             })
         }
     }
@@ -325,11 +337,16 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
+/// `VICTORY_EARLY_LIST=0` delays only the historical list until first use,
+/// for diagnosing ordering-sensitive sky/cloud artifacts with a warm cache.
+/// Known opening-scene producers retain their priority in either mode.
 pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+    static LIST: OnceLock<bool> = OnceLock::new();
+    let list = *LIST.get_or_init(|| std::env::var_os("VICTORY_EARLY_LIST").is_none_or(|v| v != "0"));
+    if !p.shaders.is_empty() && (p.scene_input || list && super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -643,6 +660,107 @@ fn workers() -> bool {
     })
 }
 
+/// How many pipeline workers may run the driver's compiler at once for the
+/// system's commit left (bytes): every worker above 6 GiB, two from there,
+/// one under 3 GiB. Each compile holds the driver's compiler memory; on a
+/// PC with 32 GB of RAM and an 8 GB card, a dozen of them at once while a
+/// title loads its first scene took the system's commit to its limit and
+/// the title's next allocation failed (access violation, 4 GB of commit
+/// left at the last memory line). `VICTORY_PIPELINE_COMMIT_GATE=0`: none.
+fn compiles_allowed(commit_left: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    match commit_left {
+        n if n >= 6 * GIB => usize::MAX,
+        n if n >= 3 * GIB => 2,
+        _ => 1,
+    }
+}
+
+/// The system's commit left (bytes), `None` if Windows does not say.
+#[cfg(windows)]
+fn commit_left() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data; zero is a valid value.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a plain query into our own struct.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPageFile)
+}
+
+/// Shared by every real pipeline initialization, including direct builds.
+/// Waiters hold neither the pipeline queue nor a compile permit. Timed
+/// rechecks allow other processes freeing commit to increase concurrency.
+struct CompileBudget {
+    active: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl CompileBudget {
+    const fn new() -> Self {
+        Self { active: Mutex::new(0), changed: Condvar::new() }
+    }
+
+    fn enter(&self, mut allowed: impl FnMut() -> usize, mut waiting: impl FnMut(usize)) -> CommitGate<'_> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        loop {
+            // Even with no available commit, let one compile make progress.
+            // This is concurrency control, not an allocation guarantee.
+            let limit = allowed().max(1);
+            if *active < limit {
+                *active += 1;
+                return CommitGate { budget: self };
+            }
+            if !waited {
+                waited = true;
+                waiting(limit);
+            }
+            active = self.changed.wait_timeout(active, Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+/// A compiler permit, released on success, refusal, or unwinding. It is
+/// acquired inside `Pending::make_with`'s once-only initializer and dropped
+/// before that initializer returns or its panic is converted to refusal.
+struct CommitGate<'a> {
+    budget: &'a CompileBudget,
+}
+
+/// Compiles that waited for commit since the start.
+static COMMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+impl CommitGate<'static> {
+    fn enter() -> Self {
+        static BUDGET: CompileBudget = CompileBudget::new();
+        static ON: OnceLock<bool> = OnceLock::new();
+        let enabled = *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMMIT_GATE").is_none_or(|v| v != "0"));
+        BUDGET.enter(
+            || if enabled { commit_left().map_or(usize::MAX, compiles_allowed) } else { usize::MAX },
+            |allowed| {
+                if COMMIT_WAITS.fetch_add(1, Ordering::Relaxed).wrapping_add(1).is_power_of_two() {
+                    tracing::warn!(
+                        commit_left_mib = commit_left().unwrap_or(0) >> 20,
+                        allowed,
+                        "pipeline workers held back: the system's commit is short (VICTORY_PIPELINE_COMMIT_GATE=0 turns it off)"
+                    );
+                }
+            },
+        )
+    }
+}
+
+impl Drop for CommitGate<'_> {
+    fn drop(&mut self) {
+        let mut active = self.budget.active.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(*active > 0);
+        *active -= 1;
+        drop(active);
+        self.budget.changed.notify_all();
+    }
+}
+
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
@@ -664,6 +782,107 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiles_are_held_back_when_commit_is_short() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(compiles_allowed(16 * GIB), usize::MAX);
+        assert_eq!(compiles_allowed(6 * GIB), usize::MAX);
+        assert_eq!(compiles_allowed(6 * GIB - 1), 2);
+        assert_eq!(compiles_allowed(4 * GIB), 2);
+        assert_eq!(compiles_allowed(3 * GIB), 2);
+        assert_eq!(compiles_allowed(3 * GIB - 1), 1);
+        assert_eq!(compiles_allowed(2 * GIB), 1);
+        assert_eq!(compiles_allowed(0), 1);
+    }
+
+    #[test]
+    fn commit_gate_blocks_at_capacity_and_wakes_after_release() {
+        use std::sync::mpsc;
+        for capacity in [1, 2] {
+            let budget = CompileBudget::new();
+            let mut held: Vec<_> = (0..capacity).map(|_| budget.enter(|| capacity, |_| panic!("free slot blocked"))).collect();
+            std::thread::scope(|scope| {
+                let (waiting_tx, waiting_rx) = mpsc::channel();
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let budget = &budget;
+                let worker = scope.spawn(move || {
+                    let _permit = budget.enter(|| capacity, |_| { waiting_tx.send(()).unwrap(); });
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(3)).expect("release admitted compiler");
+                });
+                let waited = waiting_rx.recv_timeout(Duration::from_secs(3));
+                let entered_early = entered_rx.try_recv().is_ok();
+                // Always release the worker before assertions, including on
+                // the failure path, so a broken fixture cannot strand it.
+                drop(held.pop());
+                let resumed = entered_early || entered_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+                let active = *budget.active.lock().unwrap();
+                let _ = release_tx.send(());
+                let joined = worker.join();
+                assert!(waited.is_ok(), "the extra compiler did not wait at capacity {capacity}");
+                assert!(!entered_early, "too many compilers were admitted at capacity {capacity}");
+                assert!(resumed, "a free slot did not wake the waiting compiler");
+                assert_eq!(active, capacity);
+                joined.expect("waiting compiler completed");
+            });
+            drop(held);
+            assert_eq!(*budget.active.lock().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn commit_gate_rechecks_headroom_without_an_existing_compile_finishing() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        let budget = CompileBudget::new();
+        let limit = AtomicUsize::new(1);
+        let held = budget.enter(|| 1, |_| panic!("first compiler blocked"));
+        std::thread::scope(|scope| {
+            let (waiting_tx, waiting_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (budget, limit) = (&budget, &limit);
+            let worker = scope.spawn(move || {
+                let _permit = budget.enter(|| limit.load(Ordering::Acquire), |_| { waiting_tx.send(()).unwrap(); });
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).expect("release newly admitted compiler");
+            });
+            let waited = waiting_rx.recv_timeout(Duration::from_secs(3));
+            // Another application frees commit: no permit drops and no
+            // condition-variable signal accompanies this larger allowance.
+            limit.store(2, Ordering::Release);
+            let resumed = entered_rx.recv_timeout(Duration::from_secs(3));
+            let active = *budget.active.lock().unwrap();
+            let _ = release_tx.send(());
+            let joined = worker.join();
+            assert!(waited.is_ok());
+            assert!(resumed.is_ok(), "the headroom increase was not rechecked");
+            assert_eq!(active, 2, "the original compiler must still own its permit");
+            joined.expect("headroom waiter completed");
+        });
+        drop(held);
+        assert_eq!(*budget.active.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn commit_gate_releases_permits_after_refusal_and_caught_build_panics() {
+        let budget = CompileBudget::new();
+        for panics in [false, true] {
+            let pipeline = Pending::new(Vec::new(), None);
+            pipeline.make_with(|| {
+                let _permit = budget.enter(|| 1, |_| panic!("previous build leaked its permit"));
+                if panics { panic!("synthetic driver compiler failure"); }
+                None
+            });
+            assert!(matches!(pipeline.made.get(), Some(None)));
+            assert_eq!(*budget.active.lock().unwrap(), 0, "a completed refusal retained compiler capacity");
+            let next = budget.enter(|| 1, |_| panic!("failed build blocked the next compiler"));
+            assert_eq!(*budget.active.lock().unwrap(), 1);
+            drop(next);
+        }
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
@@ -733,6 +952,18 @@ mod tests {
             missing(&p).as_deref(),
             Some("left out on purpose: shades ray-tracing hits without BVH, left out")
         );
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(missing_detail(&p).unwrap().0, crate::render_health::Event::PipelineIntentionallyOmitted);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn health_reason_distinguishes_pending_from_completed_refusal() {
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(missing_detail(&p).unwrap().0, crate::render_health::Event::PipelineStillPending);
+        p.make_with(|| None);
+        assert_eq!(missing_detail(&p).unwrap().0, crate::render_health::Event::PipelineBuildRefused);
+        assert!(missing(&p).unwrap().starts_with("refused "));
     }
 
     #[test]

@@ -2677,6 +2677,12 @@ struct CardPlan {
     sends: Option<send::Memory>,
 }
 
+/// Host-only work, with an explicit dependency on preceding texture refreshes.
+struct HostWork {
+    work: Box<dyn Fn() + Send>,
+    after_textures: bool,
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
@@ -2693,7 +2699,7 @@ enum Step {
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
-    Host(Box<dyn Fn() + Send>, (usize, usize)),
+    Host(HostWork, (usize, usize)),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
@@ -6178,6 +6184,9 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
+            if crate::watch::guard_batch() {
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -7846,7 +7855,7 @@ impl HostList {
                     words.add(k).write_volatile(0);
                 }
             });
-            deferred.copies.push(Step::Host(notes, (0, 0)));
+            deferred.copies.push(Step::Host(HostWork { work: notes, after_textures: false }, (0, 0)));
             drop(deferred);
             if let Some(card) = card {
                 self.zero_card_budget(card);
@@ -8095,13 +8104,20 @@ impl HostList {
 
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
+        self.deferred().copies.push(Step::Host(HostWork { work: Box::new(work), after_textures: false }, (0, 0)));
+    }
+
+    /// As [`HostList::defer_host`], after earlier texture refreshes finish.
+    /// Notes of uploaded contents and tile ownership consume the refreshed
+    /// staging state; unrelated host work can leave those refreshes batched.
+    pub(crate) fn defer_host_after_textures(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Host(HostWork { work: Box::new(work), after_textures: true }, (0, 0)));
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
+        self.deferred().copies.push(Step::Host(HostWork { work: Box::new(work), after_textures: false }, (from, from + len)));
     }
 
     /// Brings a texture's staging buffer up to date when the list is
@@ -8234,17 +8250,27 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work, _) => {
+                Step::Run(_) | Step::Host(..) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
-                    if matches!(step, Step::Run(_)) {
-                        batch.title_written();
-                        // (It may write anywhere, a heap's records too.)
-                        if crate::heap_marks::on() {
-                            crate::heap_marks::prep_wrote();
+                    let work = match step {
+                        Step::Run(work) => {
+                            batch.title_written();
+                            // (It may write anywhere, a heap's records too.)
+                            if crate::heap_marks::on() {
+                                crate::heap_marks::prep_wrote();
+                            }
+                            work
                         }
-                    }
+                        Step::Host(work, _) => {
+                            if work.after_textures {
+                                batch.refresh_textures();
+                            }
+                            &work.work
+                        }
+                        _ => unreachable!(),
+                    };
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
@@ -8397,6 +8423,22 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 
 /// Counts into [`SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>);
+
+/// View-memory ranges whose copies the submission refreshes. The optional
+/// guard batch publishes their changed pages before refresh workers start.
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, at.saturating_add(*len)));
+            }
+        }
+    }
+    out
+}
 
 impl Split {
     fn begin() -> Split {
@@ -10177,7 +10219,7 @@ impl Meter {
                     );
                 }
             }
-            if crate::resource::held_only() {
+            if crate::resource::held_copies() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
                 tracing::info!(

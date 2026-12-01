@@ -1324,10 +1324,15 @@ struct Hosted {
 /// bytes.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
+    held_copies() && !crate::tiles::wanted()
+}
+
+/// Compact committed fallbacks too: requesting sparse resources does not
+/// mean every texture is eligible for sparse residency.
+#[cfg(windows)]
+pub(crate) fn held_copies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1427,7 +1432,7 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || !held_only() {
+    if this.is_null() || !held_copies() {
         return;
     }
     let r = resource(this);
@@ -1754,8 +1759,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
+        // A reserved resource still has the title's complete mip chain.
+        // Only a committed fallback can renumber its first resident mip.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        if tiled.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_copies() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -3023,8 +3030,10 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
+    // in no texel). Reserved textures must reach CreateReservedResource:
+    // a placed pool allocation has no independently mappable tiles.
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -5245,29 +5254,114 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
     }
 
+    /// Read every host mip through the GPU, excluding row padding.
+    #[cfg(windows)]
+    fn mip_bytes(copy: &HostTexture) -> Vec<Vec<u8>> {
+        mip_bytes_from(copy, 0)
+    }
+
+    /// Read the requested native host mips without touching earlier levels
+    /// that a reserved texture may not have mapped yet.
+    #[cfg(windows)]
+    fn mip_bytes_from(copy: &HostTexture, first: u32) -> Vec<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().unwrap();
+        // SAFETY: a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        assert!(first < u32::from(desc.MipLevels));
+        let count = u32::from(desc.MipLevels) - first;
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+        let mut rows = vec![0u32; count as usize];
+        let mut row_bytes = vec![0u64; count as usize];
+        let mut total = 0u64;
+        // SAFETY: output arrays each hold `count` entries.
+        unsafe { host.device.GetCopyableFootprints(&desc, first, count, 0,
+            Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), Some(&mut total)); }
+        let buffer = host.read_back_buffer(total).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: live resources, an open list, valid subresources and copy footprints.
+        unsafe {
+            let before = copy.state.swap(D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, std::sync::atomic::Ordering::Relaxed);
+            // A prelude-only upload restores the previous state, including
+            // COPY_SOURCE after an earlier readback. Equal-state transition
+            // barriers are invalid; that resource is already ready to read.
+            if before != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
+                list.list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                    D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            for (sub, footprint) in footprints.iter().enumerate() {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(copy.texture.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: first + sub as u32 },
+                };
+                let into = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                };
+                list.list.CopyTextureRegion(&into, 0, 0, 0, &from, None);
+                std::mem::ManuallyDrop::into_inner(from.pResource);
+                std::mem::ManuallyDrop::into_inner(into.pResource);
+            }
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        let mut pointer = std::ptr::null_mut();
+        // SAFETY: the synchronous GPU copy completed; mapping covers `total` bytes.
+        let bytes = unsafe {
+            buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut pointer)).unwrap();
+            std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize)
+        };
+        let output = footprints.iter().enumerate().map(|(i, f)| {
+            (0..rows[i] as usize).flat_map(|row| {
+                let at = f.Offset as usize + row * f.Footprint.RowPitch as usize;
+                bytes[at..at + row_bytes[i] as usize].iter().copied()
+            }).collect()
+        }).collect();
+        // SAFETY: the mapping is no longer referenced; CPU wrote nothing.
+        unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })); }
+        output
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
     #[test]
     fn a_placed_texture_is_kept_from_the_level_viewed() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        if crate::host::host().is_none() || !held_only() {
+        if crate::host::host().is_none() || !held_copies() {
+            assert!(std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_none(), "required compact texture fixture needs a D3D12 device and retained copies");
             return;
         }
         // 256x256 BC7, nine levels, 4 KiB blocks.
         let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = placed_bytes(&desc).unwrap();
-        let part = placed_bytes_from(&desc, 2).unwrap();
+        // Sparse residency may be requested globally, but this texture is
+        // below its size floor and must use the compact committed path.
+        // SAFETY: the words have the exact resource-description layout.
+        let d: ResourceDesc = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let layout = texture_layout(&d).unwrap();
+        let part = layout.planes[0].layout.bytes_from(read_from(&layout.planes[0].layout, 2));
         assert!(part * 8 < whole, "{part} of {whole}");
         assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
         // SAFETY: memory of our own that stays.
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        // SAFETY: our committed allocation holds `whole` bytes.
+        let source = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), whole as usize) };
+        for (i, byte) in source.iter_mut().enumerate() { *byte = (i.wrapping_mul(31) ^ (i / 251)) as u8; }
         let texture = texture_at(at as u64, &desc).unwrap();
         want_level(texture, 2);
         let copy = host_copy(texture).unwrap();
         // SAFETY: a live texture.
         let d = unsafe { copy.texture.GetDesc() };
         assert_eq!((copy.base, d.Width, d.Height, d.MipLevels), (2, 64, 64, 7));
+        let upload = crate::host::host().unwrap().new_list().unwrap();
+        crate::texture::upload_from(&upload, texture, 2);
+        upload.close();
+        crate::host::host().unwrap().execute_sync_internal(&upload);
+        let compact_bytes = mip_bytes(&copy);
         want_level(texture, 5);
         assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
         want_level(texture, 0);
@@ -5276,6 +5370,84 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+        let upload = crate::host::host().unwrap().new_list().unwrap();
+        crate::texture::upload_from(&upload, texture, 0);
+        upload.close();
+        crate::host::host().unwrap().execute_sync_internal(&upload);
+        assert_eq!(compact_bytes, mip_bytes(&more)[2..], "retained mips must be byte-identical to the full texture");
+    }
+
+    /// A real reserved texture keeps native mip numbering when a view
+    /// asks for smaller mips that a committed fallback would compact.
+    #[cfg(windows)]
+    #[test]
+    fn a_sparse_texture_keeps_native_mip_numbers() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if !crate::tiles::wanted() {
+            assert!(std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_none(), "required sparse mip fixture needs sparse residency enabled");
+            return;
+        }
+        assert!(crate::pool::on(), "this fixture must exercise sparse allocation with texture pooling enabled");
+        let host = crate::host::host().unwrap();
+        let desc = [3u32, 0, 0, 0, 1024, 0, 1024, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: the description has the exact resource-description layout.
+        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let layout = texture_layout(&d).unwrap();
+        let part = layout.planes[0].layout.bytes_from(read_from(&layout.planes[0].layout, 2));
+        assert!(whole >= crate::tiles::floor() && part < whole);
+        // SAFETY: reserve our own address range and commit its smaller mips.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        assert_eq!(unsafe { VirtualAlloc(at, part as usize, MEM_COMMIT, PAGE_READWRITE) }, at);
+        // SAFETY: only this committed prefix is touched; all larger mips
+        // remain reserved. Constant BC7 bytes are unchanged by detiling.
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0x5a, part as usize); }
+        let texture = texture_at(at as u64, &desc).unwrap();
+        want_level(texture, 2);
+        let copy = host_copy(texture).unwrap();
+        assert!(copy.tiled.is_some(), "reserved BC7 texture expected on this tiled-resource host");
+        // SAFETY: live host texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        assert_eq!(d.Layout, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE);
+        assert_eq!((copy.base, d.Width, d.Height, d.MipLevels), (0, 1024, 1024, 9));
+        let upload = host.new_list().unwrap();
+        crate::texture::upload_from(&upload, texture, 2);
+        upload.close();
+        host.execute_sync_internal(&upload);
+        let retained = mip_bytes_from(&copy, 2);
+        assert_eq!(retained.len(), 7);
+        for (i, bytes) in retained.iter().enumerate() {
+            let side = 1024usize >> (i + 2);
+            assert_eq!(bytes.len(), side.div_ceil(4).pow(2) * 16);
+            assert!(bytes.iter().all(|&byte| byte == 0x5a), "native mip {} must contain its resident guest bytes", i + 2);
+        }
+
+        // Larger levels arrive without reallocating or renumbering the
+        // reserved texture. Preserve the already committed smaller mips.
+        // SAFETY: commit our entire reservation before filling new bytes.
+        assert_eq!(unsafe { VirtualAlloc(at, whole as usize, MEM_COMMIT, PAGE_READWRITE) }, at);
+        let rest = at.cast::<u8>().wrapping_add(part as usize);
+        crate::watch::writing(rest as usize, (whole - part) as usize);
+        // SAFETY: the range was just committed, and excludes the old prefix.
+        unsafe { std::ptr::write_bytes(rest, 0xa7, (whole - part) as usize); }
+        crate::watch::title_memory_remapped(rest as usize, (whole - part) as usize);
+        want_level(texture, 0);
+        assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+        let upload = host.new_list().unwrap();
+        crate::texture::upload_from(&upload, texture, 0);
+        upload.close();
+        host.execute_sync_internal(&upload);
+        let complete = mip_bytes(&copy);
+        assert_eq!(complete.len(), 9);
+        assert_eq!(retained, complete[2..], "native resident mips must survive the larger levels arriving");
+        for (level, bytes) in complete[..2].iter().enumerate() {
+            let side = 1024usize >> level;
+            assert_eq!(bytes.len(), side.div_ceil(4).pow(2) * 16);
+            assert!(bytes.iter().all(|&byte| byte == 0xa7), "native mip {level} must contain newly arrived guest bytes");
+        }
+        println!("Coastline sparse native-mip fixture passed: pooling enabled, 16 mip readbacks across partial/full residency; prelude={}.", crate::texture::prelude_uploads());
     }
 
     /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases

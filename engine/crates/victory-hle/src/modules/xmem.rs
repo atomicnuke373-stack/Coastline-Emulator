@@ -1354,6 +1354,14 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
                 })
             })
             .count();
+        if run > 1 {
+            // Earlier aliases may have split this range into page-sized
+            // views. Unmapping leaves separate placeholders; replacing
+            // them with one section view requires joining them first.
+            // A range inside an untouched larger placeholder is still
+            // split by `place` in the usual way.
+            one_placeholder(&mut physical, base + i * PAGE, run * PAGE);
+        }
         if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
@@ -1428,21 +1436,15 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     // before the views, as there).
     let _changing = victory_gpu::title_memory_remapping();
     let mut physical = physical();
-    unmap(&mut physical, to, len);
+    alias_held(&mut physical, to, from, len, runs_in_one, lazy)
+}
+
+/// An alias operation while the remapping and physical-view locks are held.
+/// Snapshot source section references before unmapping any destination:
+/// overlapping or identical ranges must still refer to their original pages.
+fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_in_one: bool, lazy: Option<Soft>) -> bool {
     if from == 0 {
-        return true;
-    }
-    // A range mapped onto itself (shifted) is looked up page by page as it
-    // changes, as before.
-    if to < from + len && from < to + len {
-        for k in (0..len).step_by(PAGE) {
-            let Some(slice) = physical.slice_at(from + k) else {
-                return false;
-            };
-            if !place(&mut physical, to + k, PAGE, slice, lazy) {
-                return false;
-            }
-        }
+        unmap(physical, to, len);
         return true;
     }
     // The pages to show, up to the first that is not mapped physical
@@ -1458,6 +1460,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
             }
         }
     }
+    unmap(physical, to, len);
     let runs = runs_of(&slices);
     if super::dstorage::stream_log::on() {
         MAPPING[15].fetch_add(slices.len() as u64, Ordering::Relaxed);
@@ -1472,8 +1475,8 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
             let base = to + k * PAGE;
             let len = run * PAGE;
             let one = run > 1
-                && if one_placeholder(&mut physical, base, len) {
-                    if !map(&mut physical, base, len, slices[k].clone()) {
+                && if one_placeholder(physical, base, len) {
+                    if !map(physical, base, len, slices[k].clone()) {
                         return false;
                     }
                     true
@@ -1482,11 +1485,11 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
                     // one placeholder the title reserved, which is cut there
                     // (else nothing is changed, and it goes page by page).
                     (k..k + run).all(|page| !physical.holes.contains_key(&(to + page * PAGE)))
-                        && map_as(&mut physical, base, len, slices[k].clone(), true)
+                        && map_as(physical, base, len, slices[k].clone(), true)
                 };
             if !one {
                 for page in k..k + run {
-                    if !map(&mut physical, to + page * PAGE, PAGE, slices[page].clone()) {
+                    if !map(physical, to + page * PAGE, PAGE, slices[page].clone()) {
                         return false;
                     }
                 }
@@ -1496,7 +1499,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
         return found;
     }
     for (k, slice) in slices.into_iter().enumerate() {
-        if !place(&mut physical, to + k * PAGE, PAGE, slice, lazy) {
+        if !place(physical, to + k * PAGE, PAGE, slice, lazy) {
             return false;
         }
     }
@@ -1576,12 +1579,44 @@ fn alias_runs() -> bool {
     *ON
 }
 
+/// Hold the mapping locks once for a serial batch and coalesce descriptor
+/// invalidations. Off by default until measured with the title's workload.
+fn map_once() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_ONCE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+fn alias_all(ranges: &[(u64, u64, u64)], runs_in_one: bool, lazy: bool) -> bool {
+    let _busy = Busy::begin();
+    let _changing = victory_gpu::title_memory_remapping();
+    let mut physical = physical();
+    victory_gpu::title_memory_notes_gathered(|| {
+        ranges.iter().all(|&(to, from, len)| {
+            alias_held(&mut physical, to as usize, from as usize, len as usize, runs_in_one, lazy.then_some(Soft::NotedCopies))
+        })
+    })
+}
+
+fn aliases_serial(ranges: &[(u64, u64, u64)]) -> bool {
+    if map_once() {
+        alias_all(ranges, alias_runs(), soft_views() & SOFT_COPIES != 0)
+    } else {
+        ranges.iter().all(|&(to, from, len)| alias(to, from, len))
+    }
+}
+
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
-    if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| alias(to, from, len));
+    if side_by_side() <= 1
+        || ranges.iter().any(|&(to, from, len)| {
+            from != 0 && to < from.saturating_add(len) && from < to.saturating_add(len)
+        })
+    {
+        // Splitting an overlapping range into independent groups would let
+        // an earlier group replace source pages needed by a later one.
+        return aliases_serial(ranges);
     }
     // By the page: the address, and the one whose page it is to show.
     let pages: Vec<(usize, Option<usize>)> = ranges
@@ -1591,7 +1626,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         })
         .collect();
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges.iter().all(|&(to, from, len)| alias(to, from, len));
+        return aliases_serial(ranges);
     }
     let mut ok = true;
     let mut at = 0;
@@ -1613,7 +1648,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        ok &= change(&mut physical, ops);
+        ok &= if map_once() {
+            victory_gpu::title_memory_notes_gathered(|| change(&mut physical, ops))
+        } else {
+            change(&mut physical, ops)
+        };
     }
     ok
 }
@@ -3100,6 +3139,80 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    #[test]
+    fn overlapping_aliases_keep_the_original_source_pages() {
+        let mut pages = [0usize; 4];
+        let mut n = pages.len();
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        for runs in [false, true] {
+            for (to, from, count) in [(0usize, 0usize, 4usize), (1, 0, 3), (0, 1, 3)] {
+                assert_eq!(
+                    XMemMapPhysicalPages(base, 4, pages.as_ptr()),
+                    base,
+                    "reset original pages before runs={runs}, {from} -> {to}, count={count}"
+                );
+                for k in 0..4 {
+                    assert!(write_physical(&pages[k..k + 1], 0, &[10 + k as u8]));
+                }
+                let address = |k| base as u64 + (k * PAGE) as u64;
+                assert!(alias_as(address(to), address(from), (count * PAGE) as u64, runs, false));
+                for k in 0..4 {
+                    let source = if (to..to + count).contains(&k) { from + k - to } else { k };
+                    // SAFETY: every page remains mapped throughout this operation.
+                    let byte = unsafe { base.cast::<u8>().add(k * PAGE).read() };
+                    assert_eq!(byte, 10 + source as u8, "runs={runs}, {from} -> {to}, page={k}");
+                }
+            }
+        }
+        assert!(alias_as(base as u64, 0, (4 * PAGE) as u64, false, false));
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        {
+            let mut physical = physical();
+            assert!(one_placeholder(&mut physical, base as usize, 4 * PAGE));
+            physical.holes.remove(&(base as usize));
+        }
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn a_batched_alias_reads_changes_from_earlier_ranges() {
+        let mut pages = [0usize; 4];
+        let mut n = pages.len();
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        assert_eq!(XMemMapPhysicalPages(base, 4, pages.as_ptr()), base);
+        for k in 0..4 {
+            assert!(write_physical(&pages[k..k + 1], 0, &[20 + k as u8]));
+        }
+        let address = |k| base as u64 + (k * PAGE) as u64;
+        assert!(alias_all(&[
+            (address(1), address(0), PAGE as u64),
+            (address(2), address(1), PAGE as u64),
+            (address(0), address(0), (3 * PAGE) as u64),
+        ], false, false));
+        for k in 0..3 {
+            // SAFETY: the three destination pages have all been mapped.
+            assert_eq!(unsafe { base.cast::<u8>().add(k * PAGE).read() }, 20);
+        }
+        // A hole preserves the old partial-success rule: preceding pages
+        // are copied, the operation returns false, the remaining pages unmap.
+        assert!(alias_as(address(1), 0, PAGE as u64, false, false));
+        assert!(!alias_all(&[(address(2), address(0), (2 * PAGE) as u64)], false, false));
+        assert_eq!(unsafe { base.cast::<u8>().add(2 * PAGE).read() }, 20);
+        assert_eq!(query(base.wrapping_byte_add(3 * PAGE)).host.State, MEM_RESERVE);
+        assert!(alias_all(&[(address(0), 0, (4 * PAGE) as u64)], false, false));
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        {
+            let mut physical = physical();
+            assert!(one_placeholder(&mut physical, base as usize, 4 * PAGE));
+            physical.holes.remove(&(base as usize));
+        }
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
     }
 
     /// Lazy views (`VICTORY_LAZY_VIEWS`): mapped in the books, told of, a
