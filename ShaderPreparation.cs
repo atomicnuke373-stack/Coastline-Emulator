@@ -13,10 +13,18 @@ namespace Coastline
     {
         public static string DescribeProgress(string line)
         {
+            var scan = Regex.Match(line, @"^shader scan: files=(\d+) ready=(\d+) translated=(\d+) cached=(\d+) failed=(\d+) unreadable=(\d+) oversized=(\d+)(?: corrupt=(\d+))?");
+            if (scan.Success) return "Scanning game files · " + scan.Groups[1].Value + " files · " + scan.Groups[2].Value
+                + " shaders ready (" + scan.Groups[3].Value + " new, " + scan.Groups[4].Value + " reused) · " + scan.Groups[5].Value
+                + " failed · " + scan.Groups[6].Value + " unreadable, " + scan.Groups[7].Value + " oversized files"
+                + (scan.Groups[8].Success && scan.Groups[8].Value != "0" ? " · " + scan.Groups[8].Value + " corrupt records" : "");
             var start = Regex.Match(line, @"(\d+) to make, (\d+) processes");
-            if (start.Success) return "Preparing " + start.Groups[1].Value + " cached shaders with " + start.Groups[2].Value + " workers…";
+            if (start.Success) return "Preparing " + start.Groups[1].Value + " recorded pipelines with " + start.Groups[2].Value + " workers…";
             var count = Regex.Match(line, @"^(\d+) of (\d+), (\d+) s");
-            if (count.Success) return "Prepared " + count.Groups[1].Value + " of " + count.Groups[2].Value + " cached shaders · " + count.Groups[3].Value + " seconds";
+            if (count.Success) return "Processed " + count.Groups[1].Value + " of " + count.Groups[2].Value + " recorded pipelines · " + count.Groups[3].Value + " seconds";
+            var summary = Regex.Match(line, @"^(\d+) prepared, (\d+) refused, (\d+) crashed; (\d+) of (\d+) processed");
+            if (summary.Success) return "Pipeline pass · " + summary.Groups[1].Value + " prepared · " + summary.Groups[2].Value
+                + " refused · " + summary.Groups[3].Value + " compiler crashes · " + summary.Groups[4].Value + " of " + summary.Groups[5].Value + " processed";
             return null; // Full diagnostics belong in the log, not the launcher.
         }
         public static bool HasCachedPipelines(ProcessStartInfo start, bool allDiscovered = false)
@@ -28,9 +36,32 @@ namespace Coastline
 
         // Reuse precisely the game's executable path, cache and shader options.
         // The driver's cache can differ between copies of the same executable.
-        public static Task<int> RunAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel, bool allDiscovered = false)
+        public static Task<int> RunAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel, bool allDiscovered = false, int workers = 2)
         {
-            start.Arguments = allDiscovered ? "warm --jobs 2" : "warm --jobs 2 --used";
+            return RunCommandAsync(start, "warm --jobs " + Preferences.ValidShaderWorkers(workers) + (allDiscovered ? "" : " --used"), log, progress, cancel);
+        }
+
+        // Scanning can find translations before a pipeline catalogue exists.
+        // Use a separate process for each step so scan/compiler memory is freed
+        // before pipeline warming. Do not invoke preload's retaining library step.
+        public static async Task<int> RunDeepAsync(ProcessStartInfo scanStart, ProcessStartInfo warmStart, string log, IProgress<string> progress, CancellationToken cancel, int workers = 2)
+        {
+            cancel.ThrowIfCancellationRequested();
+            string gameDirectory = scanStart.EnvironmentVariables["VICTORY_GAME_DIR"];
+            if (String.IsNullOrWhiteSpace(gameDirectory) || !Directory.Exists(gameDirectory))
+                throw new DirectoryNotFoundException("Select an existing local game folder before scanning shaders.");
+            if (progress != null) progress.Report("Step 1 of 2 · Scanning local game files for supported shaders…");
+            int exit = await RunCommandAsync(scanStart, "shaders " + Engine.Quote(gameDirectory) + " --jobs " + Preferences.ValidShaderWorkers(workers),
+                log + ".scan.log", progress, cancel).ConfigureAwait(false);
+            if (exit != 0) return exit;
+            cancel.ThrowIfCancellationRequested();
+            if (progress != null) progress.Report("Step 2 of 2 · Preparing all recorded shader pipelines…");
+            return await RunAsync(warmStart, log + ".pipelines.log", progress, cancel, true, workers).ConfigureAwait(false);
+        }
+
+        private static Task<int> RunCommandAsync(ProcessStartInfo start, string arguments, string log, IProgress<string> progress, CancellationToken cancel)
+        {
+            start.Arguments = arguments;
             start.RedirectStandardOutput = true; start.RedirectStandardError = true;
             start.EnvironmentVariables["VICTORY_LOG_FILE"] = log + ".engine.log";
             return Task.Run(() => {

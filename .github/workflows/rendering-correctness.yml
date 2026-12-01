@@ -1,0 +1,80 @@
+name: Coastline rendering validation
+
+on:
+  push:
+    branches: ['rendering-correctness-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coastline-rendering-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  portable:
+    name: Portable rendering regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Run portable regression suites
+        working-directory: engine
+        run: cargo +1.98.1 test --locked -p victory-formats -p victory-shader -p victory-pipeline --lib
+      - name: Test the production texture-content state on Linux
+        working-directory: engine
+        run: |
+          mkdir -p target/rendering-validation
+          rustup run 1.98.1 rustc --edition=2024 --test crates/victory-gpu/tests/texture_content_portable.rs -o target/rendering-validation/texture-content-tests
+          target/rendering-validation/texture-content-tests
+      - name: Test the production rendering health log on Linux
+        working-directory: engine
+        run: |
+          rustup run 1.98.1 rustc --edition=2024 --test crates/victory-gpu/tests/render_health_portable.rs -o target/rendering-validation/render-health-tests
+          target/rendering-validation/render-health-tests
+
+  windows:
+    name: Windows build and required WARP fixture
+    needs: portable
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust installation failed.' }
+      - name: Validate and build this source revision
+        run: ./scripts/validate-rendering.ps1
+      - name: Package experimental binaries and corresponding source
+        run: ./scripts/package-rendering.ps1
+      - name: Upload experimental Windows package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Coastline-rendering-${{ github.sha }}-Windows-x64
+          path: |
+            dist/Coastline-rendering-*-Windows-x64.zip
+            dist/Coastline-rendering-*-Windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload validation evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Coastline-rendering-evidence-${{ github.sha }}
+          path: build/rendering-validation/evidence/
+          if-no-files-found: warn
+          retention-days: 14

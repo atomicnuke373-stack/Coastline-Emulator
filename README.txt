@@ -1,4 +1,20 @@
-COASTLINE EMULATOR — SUNSET LAUNCHER 0.1.4 PREVIEW
+COASTLINE EMULATOR — RENDERING EXPERIMENTAL BUILD
+
+This branch adds texture-refresh and shader-translation correctness fixes.
+BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
+in a generated experimental package. The validation/ directory contains the
+Windows test results. Hardware gameplay and visual parity still need testing.
+
+The rendering changes address three specific faults:
+- Valid zero-filled texture updates no longer retain an older image merely
+  because the new pixels are zero; unreadable memory is handled separately.
+- Partial-channel texture stores map packed source values to the right channels,
+  including half-precision values and zero-filled omitted channels.
+- Statically proven constant-trip shader loops can use their required iteration
+  count, up to 4,096, instead of being cut off by the ordinary pixel-stage cap.
+  Unproven loops and explicit user overrides keep their existing limits.
+Rendering-health CSV observations help locate remaining fallback paths. This is
+not a full ray-tracing implementation or a measured visual-parity release.
 
 Extract the whole ZIP to a folder, then open Coastline.exe.
 Press Play story and choose game_scarlett_master.exe from your own local game
@@ -17,22 +33,40 @@ Settings has a 30-240 FPS slider, saved between launches. The default is 60 FPS,
 including when upgrading older settings. It applies from the next game start,
 including startup screens. A cap is a maximum, not a promised gameplay rate.
 
-Play automatically prepares previously used shader pipelines before launching the
-game, using the same executable, resolution profile, adapter and cache. Progress
-appears on the home screen; Cancel preparation stops the compiler processes and
-keeps completed work. The game starts only after preparation succeeds. This may
-take several minutes after an update or moving Coastline; completed compatible
-work is skipped on subsequent launches.
+Play now prepares the full recorded pipeline catalogue before starting the game,
+including pipelines not previously used. This is the default for new and existing
+settings. In Settings -> Shader preparation -> Before Play, choose Previously used
+pipelines for a shorter pass. Full preparation can take a long time on the first
+pass or after an update; compatible completed work is reused on later launches.
 
-Settings -> Prepare all discovered shaders covers the entire locally recorded
-pipeline catalogue, including pipelines not drawn with yet. It can take much longer
-than normal pre-launch preparation. Two compiler workers limit concurrent work;
-cancellation is available throughout. This does not download shaders or game files.
-The emulator needs a prior session to discover pipelines: it cannot precompile
-every unseen scene on the first-ever launch. New scenes, rejected shaders, resource
-loading and GPU work can still cause stalls. Preparation logs and per-session frame
-timing CSV files are available through Open logs. Manual preparation uses the
-settings currently shown without saving other changes.
+For more shader coverage, choose Settings -> Scan game files and prepare shaders.
+It first scans your selected local game folder for supported shader containers,
+then prepares the full recorded pipeline catalogue. The scan can run before first
+play and find translations that have not been recorded by gameplay. It does not
+invent unknown pipeline combinations or dynamically generated shaders. The scan
+and pipeline steps run as separate processes to release memory between steps.
+The current scanner recognizes DXBC and supported SGD5 records; it skips known
+media/texture extensions and files larger than 2 GiB. Failed translations and
+unreadable/oversized files are counted in its log. No shaders are downloaded.
+
+Prepare all discovered shaders still offers a catalogue-only pass. Both actions
+use the same executable, resolution profile, adapter, cache and shader options as
+gameplay. Compiler workers can be 1, 2 or 4; 2 remains the default. More workers
+may finish sooner but consume more CPU and memory, without increasing discovery
+coverage. The actions use the settings shown without saving unrelated changes.
+
+Cancel preparation stops the process tree and keeps completed compatible work.
+Cancelling automatic preparation also leaves the game stopped. Old pipeline
+crashes are retried when the relevant engine/driver/settings fingerprint changes;
+current crashes remain quarantined. Worker-start failures and incomplete worker
+output now stop preparation with an error instead of implying success. Progress
+distinguishes processed work from ready pipelines, refusals and compiler crashes.
+
+New scenes, rejected shaders, resource loading and GPU work can still cause stalls.
+Preloading targets compilation pauses; it does not add missing rendering features
+or establish a higher gameplay FPS. Open logs provides separate scan/pipeline logs,
+per-session frame timings and rendering-health CSVs. Rendering-health counts are
+observations of fallback paths, not an image-quality score.
 
 EMULATOR SETUP
 The home screen's Emulator setup button offers official dependency downloads.
@@ -71,23 +105,38 @@ of F1 edits keys, mouse buttons and sensitivity. Custom bindings are stored at
 %LOCALAPPDATA%\Coastline\bindings.ini and are preserved by updates. The input
 toggle is saved per resolution profile. It is off until you enable it.
 
-Requirements for this preview: Windows 11 x64, .NET Framework 4.8, a suitable
+Requirements for this build: Windows 11 x64, .NET Framework 4.8, a suitable
 Direct3D 12 GPU/driver, and your own supported game files. The package has been
-checked on this PC, not certified for every machine. Making gameplay practical
-on 16 GB of system RAM remains ongoing work. No new FPS claim is made here.
+validated only as recorded in validation/; the required graphics fixtures use
+D3D12 WARP, Microsoft's software device. They do not establish compatibility or
+performance on every graphics card. Making gameplay practical on 16 GB of system
+RAM remains ongoing work. No new FPS or visual-parity claim is made here.
 
-The engine combines NVIDIA v2026.11.28.03 with the accepted V6/Neptune work
-and the DLSS correction, at cbed6f15b9c84e751f3656445b6cb6accb8ab9dd.
-See CHANGELOG.txt for included work, exclusions and validation limits.
+KNOWN DEPTH LIMITATION
+The tested Windows WARP device ignored depth bounds with ordinary depth testing
+disabled. The attempted ALWAYS/no-write workaround also lost required pixel-shader memory
+writes, so that production change was withdrawn. This build retains native
+depth state and delivers the texture-update, partial-store and proven-loop
+corrections. Validation records depth conformance separately, including the
+known WARP limitation and the strict test excluded from the broad software-GPU
+suite. That strict test remains available in source. See BUILD-INFO.txt and
+validation/validation.json for the actual result of this package's run.
+
+The imported engine combined NVIDIA v2026.11.28.03 with the accepted V6/Neptune
+work and the DLSS correction, at cbed6f15b9c84e751f3656445b6cb6accb8ab9dd.
+This experimental branch modifies that source. See the corresponding source's
+ENGINE-SOURCE.txt and engine/docs/rendering-correctness.md for the new changes.
+CHANGELOG.txt records the earlier preview history.
 
 SOURCE AND BUILD
-Coastline source: source\launcher-source.zip. Extract it, then run build.ps1 using
-Windows PowerShell or PowerShell 7. It uses the Windows .NET Framework C# compiler
-and WPF libraries, with no downloaded launcher packages. The original generated
-sunset art is embedded into Coastline.exe. Build output is under build\.
-Engine source: source\engine-source.zip. Its README and Rust build instructions
-are included in that archive. The engine binary remains engine\victory.exe;
-Coastline is the launcher name and retains the engine's original attribution.
+Complete corresponding source: source\coastline-source.zip. Extract it, install
+the build dependencies above, then run build-all.ps1 in PowerShell 7 to compile
+both launcher and engine. To build only the launcher, run build.ps1. It uses the
+Windows .NET Framework C# compiler and WPF libraries, with no downloaded launcher
+packages. The original generated sunset art is embedded into Coastline.exe.
+Build output is under build\. Engine-specific instructions are in engine/README.md.
+The engine binary remains engine\victory.exe; Coastline is the launcher name and
+retains the engine's original attribution.
 
-The source repository and local downloadable package are separate. This ZIP has
-not been published. The package contains no game executable or game assets.
+Experimental packages are produced by the repository's rendering-validation
+workflow. The package contains no game executable or game assets.

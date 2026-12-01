@@ -25,6 +25,12 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+#[cfg(test)]
+pub(super) mod image_store_tests;
+#[cfg(test)]
+mod loop_tests;
+mod trips;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -410,17 +416,19 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Proven execution counts for bounded, single-block scalar loops.
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
 
-/// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
+/// Legacy numeric sentinel for the stage's loop policy, unless an
+/// explicit [`super::loop_limit`] overrides it. The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
-// shortcut: a genuine loop of more iterations than this is cut short too.
+/// until the driver resets it. A conditional backedge at the limit takes
+/// its normal exit; an unconditional one leaves the program (a pixel
+/// discards). See `count_iteration` for the actual per-stage defaults.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
@@ -2115,6 +2123,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
         }
     }
@@ -2774,6 +2783,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.trips = trips::find(p, &order);
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -11566,6 +11576,14 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
+        // The load/sample zero-mask convention must never turn a store
+        // into an unintended write of its first VGPR. Nonzero store masks
+        // have specified packed-source semantics; keep the zero case
+        // explicit until its memory effect has a native reference.
+        let raw_dmask = *dmask;
+        if name == "image_store" && raw_dmask == 0 {
+            return Err("an image store with no channels");
+        }
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
@@ -11737,13 +11755,16 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
+            // An atomic on this entry establishes an integer view, even
+            // when a later store supplies several packed components.
+            // Signed extension of packed 16-bit integers needs format
+            // information not established here (the one-channel case
+            // below is safe only when its value is known to be small).
+            let is_counter = self.is_counter(src);
+            if is_counter && raw_dmask != 1 && *d16 {
+                return Err("a 16-bit image store of some channels");
             }
+            let counter = raw_dmask == 1 && is_counter;
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11780,24 +11801,45 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = Vec::new();
-            for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+            // RDNA2 ISA 8.2.1/8.2.5: enabled components are packed in
+            // consecutive VGPRs; the whole texel is written and missing
+            // components become zero. DXIL typed stores require mask 0xF
+            // and four defined values; the bound format ignores channels
+            // it does not have. Adapted from VIctory's partial-store work
+            // (76520648bdfcd6cf79c03939d892b6fff7689138), preserving this
+            // base's integer-counter inference and d16 restrictions.
+            let mut vals = if is_counter {
+                [self.s.m.i32(0); 4]
+            } else {
+                [self.s.m.f32(0); 4]
+            };
+            let mut packed = 0u8;
+            for (channel, out) in vals.iter_mut().enumerate() {
+                if raw_dmask & (1 << channel) == 0 {
+                    continue;
+                }
+                // d16: two enabled f16 components per VGPR, low half first.
+                let r = if *d16 { packed / 2 } else { packed };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                *out = if is_counter {
+                    self.i32_of(v)?
+                } else if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if packed % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
+                    let low = self.s.m.i32(0xFFFF);
+                    x = self.s.m.bin(self.cur, Bin::And, x, low);
                     let f32t = self.s.t.f32;
                     self.s
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 } else {
                     self.float_of(v)?
-                });
+                };
+                packed += 1;
             }
+            let props = if is_counter { (kind | 0x1000 | rov, 0x105) } else { props };
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -11807,7 +11849,7 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
-                "textureStore.f32",
+                if is_counter { "textureStore.i32" } else { "textureStore.f32" },
                 Attr::NoUnwind,
                 void,
                 67,
@@ -13433,18 +13475,26 @@ impl<'a> Lower<'a> {
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
         // (PS_Textured_Eight, 2026-11-24, run 12).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
+        // shortcut: an unproven pixel loop past 128 iterations, a vertex or mesh loop
         // past 256 or a compute loop past 4,096 is cut short. (They were
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        // A simple constant-trip loop can safely reach its own exit;
+        // `trips` proves every scalar update without overflow and caps the
+        // result at 4,096. It only raises this loop's guard, never removes
+        // it. An explicit diagnostics override always takes precedence.
+        let limit = super::loop_limit_override().unwrap_or_else(|| {
+            let stage = if self.s.pixel {
+                1 << 7
+            } else if self.s.mesh.is_some() || self.s.threads.is_none() {
+                1 << 8
+            } else {
+                1 << 12
+            };
+            stage.max(self.trips.get(&to).copied().unwrap_or(0))
+        });
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -13659,7 +13709,7 @@ mod tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
@@ -13818,7 +13868,7 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
-    fn lower_with(
+    pub(super) fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,

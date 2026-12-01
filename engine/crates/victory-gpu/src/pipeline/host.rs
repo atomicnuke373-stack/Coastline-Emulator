@@ -890,6 +890,18 @@ fn graphics_depth_bounds_pipeline(
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    graphics_depth_bounds_stream(device, root, d, depth, name)
+}
+
+/// The literal native stream constructor, also used by the diagnostic
+/// control with an explicit native descriptor independent of guest decoding.
+fn graphics_depth_bounds_stream(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC1,
+    name: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream {
@@ -1228,21 +1240,126 @@ mod tests {
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
     fn depth_bounds_pipeline_loads_and_filters_draws() {
+        run_depth_bounds_fixture(false);
+    }
+
+    /// Required software-device comparison. A precisely checked existing
+    /// WARP limitation is reported explicitly; it is never called conformance.
+    /// The strict specification test above remains available and unchanged.
+    #[test]
+    #[ignore = "requires explicitly selected D3D12 WARP and its debug layer"]
+    fn depth_bounds_warp_diagnostic() {
+        assert!(cfg!(feature = "diagnostics"), "enable diagnostics for this required WARP check");
+        assert!(crate::switch::on("VICTORY_D3D12_WARP"), "explicit WARP selection is required");
+        assert!(crate::switch::on("VICTORY_D3D12_DEBUG"), "the debug layer is required");
+        run_depth_bounds_fixture(true);
+    }
+
+    fn run_depth_bounds_fixture(warp_diagnostic: bool) {
+        use windows::core::Interface;
+
         let Some(host) = host() else {
+            assert!(!warp_diagnostic, "the required WARP device is unavailable");
             return;
         };
         if !host.depth_bounds() {
+            assert!(!warp_diagnostic, "the required WARP device did not advertise depth bounds");
             eprintln!("no host depth bounds support; skipped");
             return;
         }
+        if warp_diagnostic {
+            let warp = crate::host::warp_adapter().expect("a verified software adapter");
+            let warp = warp.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>().unwrap();
+            // SAFETY: querying the identity of two live D3D12/DXGI objects.
+            let (expected, actual) = unsafe { (warp.GetDesc1().unwrap().AdapterLuid, host.device.GetAdapterLuid()) };
+            assert_eq!(actual, expected, "the tested device must be the verified WARP adapter");
+            eprintln!("depth-bounds WARP adapter verified");
+        }
+        // Host submission drains InfoQueue into tracing. A callback retains
+        // errors before that drain, including validation of no-DSV draws.
+        struct DebugMessages {
+            queue: ID3D12InfoQueue1,
+            cookie: u32,
+            counts: Box<[std::sync::atomic::AtomicU64; 2]>,
+        }
+        impl Drop for DebugMessages {
+            fn drop(&mut self) {
+                // SAFETY: registered with this queue; context remains alive.
+                let _ = unsafe { self.queue.UnregisterMessageCallback(self.cookie) };
+            }
+        }
+        unsafe extern "system" fn debug_message(
+            _: D3D12_MESSAGE_CATEGORY,
+            severity: D3D12_MESSAGE_SEVERITY,
+            id: D3D12_MESSAGE_ID,
+            description: PCSTR,
+            context: *mut std::ffi::c_void,
+        ) {
+            use std::io::Write;
+            // SAFETY: the registered context and D3D12 message live for the
+            // callback; the guard unregisters before releasing the context.
+            let counts = unsafe { &*context.cast::<[std::sync::atomic::AtomicU64; 2]>() };
+            if severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                counts[1].fetch_add(1, Ordering::Relaxed);
+            }
+            if counts[0].fetch_add(1, Ordering::Relaxed) < 64 && !description.is_null() {
+                let text = unsafe { CStr::from_ptr(description.as_ptr().cast()) }.to_string_lossy();
+                let _ = writeln!(std::io::stderr(), "D3D12 callback {} severity {}: {text}", id.0, severity.0);
+            }
+        }
+        let debug = host.device.cast::<ID3D12InfoQueue1>().ok().map(|queue| {
+            let mut counts = Box::new([std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)]);
+            let mut cookie = 0;
+            // SAFETY: boxed context remains allocated until after unregister.
+            unsafe {
+                queue.RegisterMessageCallback(
+                    Some(debug_message),
+                    D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+                    std::ptr::from_mut(counts.as_mut()).cast(),
+                    &mut cookie,
+                ).expect("register the depth-bounds debug callback");
+            }
+            DebugMessages { queue, cookie, counts }
+        });
+        if crate::switch::on("VICTORY_D3D12_DEBUG") {
+            assert!(debug.is_some(), "the requested D3D12 debug callback must be available");
+        }
         let Some(dxc) = dxc() else {
+            assert!(!warp_diagnostic, "the required PC shader compiler is unavailable");
             eprintln!("no PC dxc.exe; skipped");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let params = [D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        }];
+        let (root, root_blob) = root_signature(&host.device, &params, &[], false).unwrap();
+        // The production root signature enables directly indexed heaps even
+        // when this shader only uses a root UAV. D3D12 requires both heaps to
+        // be bound before setting that signature (debug message 1419).
+        let make_heap = |kind| -> ID3D12DescriptorHeap {
+            // SAFETY: one valid shader-visible heap of the requested type.
+            unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                }).unwrap()
+            }
+        };
+        let views = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        let samplers = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 
         let mut g = GraphicsState::default();
         // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
@@ -1262,6 +1379,8 @@ mod tests {
         // SAFETY: `sub` is a complete subobject 21.
         unsafe { g.read(21, (&raw const sub).cast()) };
         assert!(g.depth_bounds);
+        assert!(!g.depth.DepthEnable.as_bool(), "guest depth must stay disabled");
+        assert_eq!(g.depth1(), sub.1, "guest decoding must preserve the native depth descriptor");
         assert!(g.describe().contains("depth-bounds"));
         g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
         g.targets.NumRenderTargets = 1;
@@ -1294,12 +1413,60 @@ mod tests {
         let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        let cached_pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made again");
+        assert!(!g.depth.DepthEnable.as_bool(), "PSO construction must preserve guest depth state");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the depth-bounds pipeline was compiled again instead of loaded from the library"
         );
+        // Diagnostic control only: keep the guest-off cases above unchanged.
+        // ALWAYS with no depth writes should have the same ordinary depth-test
+        // outcome, while retaining depth bounds. This distinguishes a runtime
+        // interaction with DepthEnable from lost bounds state or stale depth.
+        let mut always_depth = sub.1;
+        always_depth.DepthEnable = true.into();
+        always_depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        always_depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        let always_pso = graphics_depth_bounds_pipeline(
+            &host.device,
+            &root,
+            &desc,
+            always_depth,
+            &format!("{name}-depth-always-control"),
+        )
+        .expect("always-pass/no-write depth control PSO made");
+        let raw_pso = graphics_depth_bounds_stream(
+            &host.device, &root, &desc, sub.1, &format!("{name}-raw-native-depth-off"),
+        ).expect("unnormalized native depth-off diagnostic PSO made");
+
+        let uav_pipeline = |early: bool, depth_format: DXGI_FORMAT| {
+            let flag = if early { "[earlydepthstencil]" } else { "" };
+            let source = format!(
+                "RWByteAddressBuffer hits : register(u0); {flag}
+                 float4 main(float4 p : SV_Position) : SV_Target {{
+                     hits.Store(4 * (uint(p.y) * 4 + uint(p.x)), 0x13579BDF);
+                     return 1;
+                 }}"
+            );
+            let shader = compile(&dxc, dir.path(), &source, "ps_6_5");
+            let mut desc = desc.clone();
+            desc.PS = code(&shader);
+            desc.DSVFormat = depth_format;
+            let name = super::super::library::name(
+                "graphics depth-bounds UAV test", &root_blob, &[&vs, &shader],
+                &format!("{}; native DSV format {}", g.describe(), depth_format.0),
+            );
+            let production = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+                .expect("guest-depth-off UAV pipeline made");
+            let raw = graphics_depth_bounds_stream(&host.device, &root, &desc, sub.1, &format!("{name}-raw-native-depth-off"))
+                .expect("unnormalized native UAV diagnostic pipeline made");
+            (production, raw)
+        };
+        let (late_uav, raw_late_uav) = uav_pipeline(false, DXGI_FORMAT_D32_FLOAT);
+        let (early_uav, raw_early_uav) = uav_pipeline(true, DXGI_FORMAT_D32_FLOAT);
+        let (late_no_dsv, _) = uav_pipeline(false, DXGI_FORMAT_UNKNOWN);
+        let (early_no_dsv, _) = uav_pipeline(true, DXGI_FORMAT_UNKNOWN);
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
@@ -1355,14 +1522,14 @@ mod tests {
                 },
             },
         );
-        let readback = {
+        let make_buffer = |bytes, heap_type, flags, state| {
             let heap = D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_READBACK,
+                Type: heap_type,
                 ..Default::default()
             };
             let rd = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: 1024,
+                Width: bytes,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -1371,17 +1538,18 @@ mod tests {
                     Quality: 0,
                 },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
                 ..Default::default()
             };
             let mut out: Option<ID3D12Resource> = None;
-            // SAFETY: valid readback buffer description.
+            // SAFETY: valid buffer and heap descriptions.
             unsafe {
                 host.device
                     .CreateCommittedResource(
                         &heap,
                         D3D12_HEAP_FLAG_NONE,
                         &rd,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        state,
                         None,
                         &mut out,
                     )
@@ -1389,17 +1557,51 @@ mod tests {
             }
             out.unwrap()
         };
+        // Four colour rows, four D32 rows (256-byte pitches), then sixteen
+        // per-pixel UAV words. Retain actual depth and side effects as well
+        // as colour so native behaviour is checked beyond visibility.
+        let readback = make_buffer(2112, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let hits = make_buffer(64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        let zeros = make_buffer(64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // SAFETY: this CPU-written upload buffer contains sixteen zero words.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::write_bytes(at.cast::<u8>(), 0, 64);
+            zeros.Unmap(0, None);
+        }
 
-        let run_draw = |min: f32, max: f32| -> u8 {
+        let run_draw = |min: f32, max: f32, replay: bool, native_after: bool, bind_depth: bool, read_only: bool, pipeline: &ID3D12PipelineState| -> (u8, f32, [u32; 16]) {
             let mut state = crate::draw::State::default();
-            let first_list = host.new_list().unwrap();
-            state.set_depth_bounds(&first_list, min, max);
-            first_list.close();
-            // Replay onto a second host list, exercising `State::replay`.
+            let first_list = replay.then(|| host.new_list().unwrap());
+            if let Some(first_list) = &first_list {
+                state.set_depth_bounds(first_list, min, max);
+                first_list.close();
+            }
             let list = host.new_list().unwrap();
-            state.replay(&list);
+            if replay {
+                // Replay onto a second host list, exercising `State::replay`.
+                state.replay(&list);
+            } else if !native_after {
+                // Independent control: bypass the emulator's state recording
+                // and replay, keeping the same PSO, views and resources.
+                let native = list.list.cast::<ID3D12GraphicsCommandList1>().unwrap();
+                // SAFETY: an open list on the checked depth-bounds device.
+                unsafe { native.OMSetDepthBounds(min, max) };
+            }
             let rtv = host.rtv(Some(&color), None);
-            let dsv = host.dsv(&depth, None);
+            let clear_dsv = host.dsv(&depth, None);
+            let dsv = if read_only {
+                host.dsv(&depth, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+                    ..Default::default()
+                }))
+            } else {
+                clear_dsv
+            };
+            let draw_depth_state = if read_only { D3D12_RESOURCE_STATE_DEPTH_READ } else { D3D12_RESOURCE_STATE_DEPTH_WRITE };
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -1416,15 +1618,29 @@ mod tests {
             };
             // SAFETY: open command list, live resources and views.
             unsafe {
+                list.list.CopyBufferRegion(&hits, 0, &zeros, 0, 64);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &hits, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
                 list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
-                list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                list.list.ClearDepthStencilView(clear_dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                if read_only {
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ,
+                    )]);
+                }
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, bind_depth.then_some(&dsv));
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
+                list.list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
                 list.list.SetGraphicsRootSignature(&root);
-                list.list.SetPipelineState(&pso);
+                list.list.SetGraphicsRootUnorderedAccessView(0, hits.GetGPUVirtualAddress());
+                list.list.SetPipelineState(pipeline);
                 list.list
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                if native_after {
+                    list.list.cast::<ID3D12GraphicsCommandList1>().unwrap().OMSetDepthBounds(min, max);
+                }
                 list.list.DrawInstanced(3, 1, 0, 0);
                 list.list.ResourceBarrier(&[crate::host::transition(
                     &color,
@@ -1458,21 +1674,192 @@ mod tests {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 )]);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &depth,
+                    draw_depth_state,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let depth_dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 1024,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_D32_FLOAT,
+                                Width: 4,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let depth_src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&depth),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&depth_dst, 0, 0, 0, &depth_src, None);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &depth,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                )]);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &hits, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyBufferRegion(&readback, 2048, &hits, 0, 64);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &hits, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
             }
             list.close();
             host.execute(&[&list]);
             let mut ptr = std::ptr::null_mut();
-            // SAFETY: `execute` waited for the GPU; readback holds 1024 bytes.
+            // SAFETY: `execute` waited for the GPU; readback holds 2112 bytes.
             unsafe {
                 readback.Map(0, None, Some(&mut ptr)).unwrap();
                 let pixel = *ptr.cast::<u8>();
+                let stored_depth = ptr.cast::<u8>().add(1024).cast::<f32>().read();
+                let writes = std::array::from_fn(|i| ptr.cast::<u8>().add(2048 + i * 4).cast::<u32>().read());
                 readback.Unmap(0, None);
-                pixel
+                (pixel, stored_depth, writes)
             }
         };
 
-        assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
-        assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+        let mut results = Vec::new();
+        for (source, pipeline) in [("created", &pso), ("library-loaded", &cached_pso), ("depth-always-control", &always_pso)] {
+            for (path, replay, native_after) in [("native-before", false, false), ("native-after", false, true), ("replayed", true, false)] {
+                for (min, max, expected) in [(0.6, 1.0, 0), (0.4, 0.6, 255)] {
+                    let (pixel, stored_depth, writes) = run_draw(min, max, replay, native_after, true, false, pipeline);
+                    assert_eq!(writes, [0; 16], "the plain pixel shader must not write the UAV");
+                    eprintln!("depth bounds {source}/{path} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, expected_colour={expected}");
+                    results.push((source, path, min, max, expected, pixel, stored_depth));
+                }
+            }
+        }
+        // Observe the unmodified native DepthEnable=false stream separately.
+        // The production guest-off paths above retain strict reject/pass checks
+        // in the conformance test; the WARP diagnostic compares both paths.
+        let mut raw_results = Vec::new();
+        for (min, max, within) in [(0.6, 1.0, false), (0.4, 0.6, true)] {
+            let (pixel, stored_depth, writes) = run_draw(min, max, false, true, true, false, &raw_pso);
+            eprintln!("depth bounds raw-native depth-off [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, specification_colour={}", if within { 255 } else { 0 });
+            assert_eq!(stored_depth, 0.5);
+            assert_eq!(writes, [0; 16]);
+            if within {
+                assert_eq!(pixel, 255, "the raw native accepting control must draw");
+            }
+            raw_results.push((min, max, pixel));
+        }
+        let mut raw_uav_results = Vec::new();
+        for (early, pipeline) in [(false, &raw_late_uav), (true, &raw_early_uav)] {
+            for (min, max) in [(0.6, 1.0), (0.4, 0.6)] {
+                let (pixel, stored_depth, writes) = run_draw(min, max, false, true, true, false, pipeline);
+                eprintln!("depth bounds raw-native UAV early={early} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, writes={writes:x?}");
+                assert_eq!(stored_depth, 0.5);
+                raw_uav_results.push((early, min, max, pixel, writes));
+            }
+        }
+        // Depth bounds without a bound DSV pass. Without early-depth flags a
+        // rejected pixel still executes its UAV write; forced early depth
+        // suppresses those writes. The guest's ordinary depth remains off.
+        let mut uav_results = Vec::new();
+        for (early, pipeline, no_dsv) in [(false, &late_uav, &late_no_dsv), (true, &early_uav, &early_no_dsv)] {
+            for (bind_depth, read_only) in [(true, false), (true, true), (false, false)] {
+                for (min, max, within) in [(0.6, 1.0, false), (0.4, 0.6, true)] {
+                    let passes = within || !bind_depth;
+                    let pipeline = if bind_depth { pipeline } else { no_dsv };
+                    let (pixel, stored_depth, writes) = run_draw(min, max, false, true, bind_depth, read_only, pipeline);
+                    let expected_pixel = if passes { 255 } else { 0 };
+                    let expected_write = if passes || !early { 0x13579BDF } else { 0 };
+                    eprintln!("depth bounds UAV early={early} DSV={bind_depth} read_only={read_only} [{min}, {max}]: colour={pixel}, stored_depth={stored_depth}, writes={writes:x?}");
+                    uav_results.push((early, bind_depth, read_only, min, max, pixel, stored_depth, writes, expected_pixel, expected_write));
+                }
+            }
+        }
+        assert_eq!(results.len(), 18, "all created, cached and replayed controls must execute");
+        assert_eq!(raw_results.len(), 2);
+        assert_eq!(raw_uav_results.len(), 4);
+        assert_eq!(uav_results.len(), 12, "all writable/read-only/absent DSV cases must execute");
+        assert!(!g.depth.DepthEnable.as_bool(), "guest state remains unchanged after all draws");
+        for (_, _, _, _, _, _, stored_depth) in &results {
+            assert_eq!(*stored_depth, 0.5, "guest depth must remain unchanged");
+        }
+        for (_, _, _, _, _, _, stored_depth, _, _, _) in &uav_results {
+            assert_eq!(*stored_depth, 0.5, "guest depth must remain unchanged");
+        }
+        if let Some(debug) = &debug {
+            assert_eq!(debug.counts[1].load(Ordering::Relaxed), 0, "the depth-bounds fixture emitted D3D12 validation errors");
+        }
+        if warp_diagnostic {
+            // Equality alone is insufficient: independently require either
+            // the specification's complete output family or the exact native
+            // WARP bounds-ignored family already observed. Anything else is
+            // a new failure, never an accepted known limitation.
+            for (source, path, min, max, expected, pixel, _) in &results {
+                if *source == "depth-always-control" {
+                    assert_eq!(pixel, expected, "native ALWAYS control {path}: [{min}, {max}]");
+                } else {
+                    let raw = raw_results.iter().find(|(lo, hi, _)| lo == min && hi == max).unwrap();
+                    assert_eq!(*pixel, raw.2, "production {source}/{path} differs from raw native [{min}, {max}]");
+                }
+            }
+            for (early, bind_depth, read_only, min, max, pixel, _, writes, _, _) in &uav_results {
+                if *bind_depth {
+                    let raw = raw_uav_results.iter().find(|(e, lo, hi, _, _)| e == early && lo == min && hi == max).unwrap();
+                    assert_eq!((*pixel, *writes), (raw.3, raw.4), "production UAV differs from native: early={early} read_only={read_only} [{min}, {max}]");
+                } else {
+                    assert_eq!(*pixel, 255, "UNKNOWN-format no-DSV draws must pass");
+                    assert_eq!(*writes, [0x13579BDF; 16], "no-DSV draws must execute every pixel's UAV write");
+                }
+            }
+            let conformant = results.iter().all(|(_, _, _, _, expected, pixel, _)| expected == pixel)
+                && uav_results.iter().all(|(_, _, _, _, _, pixel, _, writes, expected_pixel, expected_write)| {
+                    pixel == expected_pixel && *writes == [*expected_write; 16]
+                });
+            let known = raw_results.iter().all(|(_, _, pixel)| *pixel == 255)
+                && raw_uav_results.iter().all(|(_, _, _, pixel, writes)| *pixel == 255 && *writes == [0x13579BDF; 16]);
+            assert!(conformant || known, "unrecognized WARP depth-bounds outputs; neither conformant nor the exact known native limitation");
+            let status = if conformant { "conformant" } else { "known-warp-limitation" };
+            eprintln!("depth-bounds WARP diagnostic: {status}; 36 draws checked");
+            return;
+        }
+        if results.iter().any(|(_, _, _, _, expected, pixel, depth)| expected != pixel || *depth != 0.5) {
+            // SAFETY: a live device and message queue. Print directly so a test
+            // failure retains diagnostics even without a tracing subscriber.
+            unsafe {
+                eprintln!("depth-bounds device status: {:?}", host.device.GetDeviceRemovedReason());
+                if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
+                    for index in 0..queue.GetNumStoredMessages().min(64) {
+                        let mut size = 0usize;
+                        if queue.GetMessage(index, None, &mut size).is_err() || size == 0 || size > 64 * 1024 {
+                            continue;
+                        }
+                        let mut bytes = vec![0u64; size.div_ceil(8)];
+                        let at = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if queue.GetMessage(index, Some(at), &mut size).is_ok() {
+                            let message = &*at;
+                            let text = std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength);
+                            eprintln!("D3D12 {} severity {}: {}", message.ID.0, message.Severity.0, String::from_utf8_lossy(text).trim_end_matches('\0'));
+                        }
+                    }
+                } else {
+                    eprintln!("D3D12 info queue unavailable; rerun in a fresh process with VICTORY_D3D12_DEBUG=1 and --features diagnostics");
+                }
+            }
+        }
+        for (source, path, min, max, expected, pixel, stored_depth) in results {
+            assert_eq!(stored_depth, 0.5, "{source}/{path}: the depth clear must be visible");
+            assert_eq!(pixel, expected, "{source}/{path}: depth 0.5 against bounds [{min}, {max}]");
+        }
+        for (early, bind_depth, read_only, min, max, pixel, stored_depth, writes, expected_pixel, expected_write) in uav_results {
+            assert_eq!(stored_depth, 0.5, "guest depth must remain unchanged");
+            assert_eq!(pixel, expected_pixel, "early={early} DSV={bind_depth} read_only={read_only}: bounds [{min}, {max}]");
+            assert_eq!(writes, [expected_write; 16], "early={early} DSV={bind_depth} read_only={read_only}: UAV effects at bounds [{min}, {max}]");
+        }
+        eprintln!("depth-bounds guest-off readback, cache, UAV, read-only DSV and no-DSV checks passed");
     }
 
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {

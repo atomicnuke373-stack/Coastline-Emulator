@@ -292,6 +292,8 @@ impl Memory {
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
+            #[cfg(feature = "diagnostics")]
+            crate::render_health::record(crate::render_health::Event::MemoryPagesRefused, 1);
         }
         ours
     }
@@ -718,6 +720,8 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        #[cfg(feature = "diagnostics")]
+        crate::render_health::record(crate::render_health::Event::MemoryFaultEntries, pages.len() as u64);
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -958,6 +962,10 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
+    #[cfg(feature = "diagnostics")]
+    if builds && asks_size(written, constants, threads) {
+        crate::render_health::record(crate::render_health::Event::RtSizeRequestsRecorded, 1);
+    }
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }

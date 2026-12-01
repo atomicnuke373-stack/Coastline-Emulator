@@ -1,5 +1,22 @@
 # Coastline Emulator
 
+## Rendering correctness branch
+
+This branch adds texture staging-coherence repairs, packed image-store support,
+proven constant-trip shader-loop bounds, rendering-health telemetry and required
+Windows upload/readback fixtures.
+See [the implementation and validation record](engine/docs/rendering-correctness.md).
+Use `scripts/validate-rendering.ps1` and `scripts/package-rendering.ps1` to build
+an experimental package with its corresponding source and exact validation
+manifest. Gameplay performance, visual parity and full ray tracing still require
+separate validation. The 0.1.4 notes below describe the imported release base.
+
+**Known depth limitation:** The tested Windows WARP device ignored depth bounds
+when ordinary depth testing was disabled. An attempted ALWAYS/no-write workaround
+was withdrawn because it suppressed required late pixel-shader UAV writes. Production depth state remains
+native. The build records this conformance limitation explicitly; it does not
+claim a depth-bounds fix. The strict conformance test remains available separately.
+
 An experimental Windows Xbox Series emulator project with the native **Sunset** launcher. Coastline combines the previously tested local VIctory-NVIDIA / Neptune integration with a simple Windows interface.
 
 **0.1.4 preview** integrates VIctory-NVIDIA `v2026.11.28.03` controls and the local DLSS camera-constant correction. See [CHANGELOG.txt](CHANGELOG.txt) for the release scope and limitations. Changes that failed local performance comparisons remain experimental.
@@ -9,7 +26,7 @@ This repository contains **source code and original launcher artwork only**. Gam
 ## What's included
 
 - A native `Coastline.exe` launcher built from the C# and XAML in this repository.
-- The complete emulator source under [`engine/`](engine/), matching the local preview's engine revision `cbed6f15b9c84e751f3656445b6cb6accb8ab9dd`.
+- The complete emulator source under [`engine/`](engine/), imported from engine revision `cbed6f15b9c84e751f3656445b6cb6accb8ab9dd` and modified by the rendering-correctness changes listed above.
 - Play story, remembered local game location, 1080p and 1440p profiles, automatic DLSS Quality when available, and memory-saving defaults.
 - A saved **30-240 FPS limit** in Settings, defaulting to **60 FPS**, including for older settings files. It applies at the next game start, including startup screens.
 - **Emulator setup** on the home screen downloads official supporting software, with separate choices for playing and building from source.
@@ -19,9 +36,15 @@ This repository contains **source code and original launcher artwork only**. Gam
 
 The launcher closes after handing off to the emulator and prevents another start of the same packaged engine while it is running.
 
-**Play prepares previously used shaders automatically** before starting the game. The home screen shows progress and a Cancel preparation button; completed compatible work is reused on later launches. Preparation uses the game's exact engine path, adapter, profile and shader options, with two compiler workers. It can take several minutes after an update or relocation.
+**Play prepares all discovered shader pipelines automatically** before starting the game, including recorded pipelines that have not been used yet. This is also the default when upgrading an older settings file. Settings → Shader preparation → Before Play offers **Previously used pipelines** for a shorter preparation pass. The first full-catalogue pass can take substantially longer; compatible completed work is reused on later launches. Progress and cancellation are available throughout.
 
-For broader preparation, **Prepare all discovered shaders** in Settings compiles the full locally recorded pipeline catalogue, including pipelines not drawn with yet. This can take much longer. Both modes preserve completed work when cancelled and stop their compiler children. There are no shader downloads or bundled caches. A new profile needs a session to discover pipelines; unseen scenes, refused shaders, resource loading and GPU work can still cause stalls. Manual preparation does not save other settings edits. Per-session frame timing CSV files are saved alongside the engine logs.
+For additional coverage, **Scan game files and prepare shaders** in Settings first scans the selected local game folder for supported shader containers, then prepares the full recorded pipeline catalogue. This action works before first play: the file scan can find translations that have never entered the runtime catalogue. It cannot reconstruct unknown pipeline combinations or dynamically generated shaders. The existing scanner supports DXBC and supported SGD5 records, skips known media/texture extensions and files larger than 2 GiB, and reports failed translations and unreadable/oversized files. The scan and pipeline preparation use separate processes to release scan/compiler memory between steps.
+
+**Prepare all discovered shaders** remains available for a catalogue-only pass. Both actions use the exact gameplay executable, adapter, selected profile and shader options. Choose **1, 2 or 4 compiler workers**; the default remains 2. More workers increase concurrent CPU and memory use, rather than the number of shaders that can ultimately be found. Both actions preserve compatible completed work when cancelled and stop their compiler children. Manual preparation uses the settings currently shown without saving unrelated edits.
+
+Failed pipeline compiles are now scoped to the same compatibility fingerprint as completed work. An old engine/driver failure no longer permanently excludes a pipeline after that fingerprint changes; current crashes remain quarantined. Worker startup failures and incomplete worker output are reported as preparation errors. Progress distinguishes attempted work from successful preparation, refusals and compiler crashes. Detailed scan and pipeline counts are saved in separate preparation logs.
+
+There are no shader downloads or bundled caches. New scenes, unsupported shaders, resource loading and GPU work can still cause stalls. Preloading targets compilation pauses; it does not add missing rendering features or establish a gameplay FPS improvement. Per-session frame timing CSV files are saved alongside the engine logs.
 
 ## Emulator setup
 
@@ -54,7 +77,7 @@ Preferences, logs, saves and caches are under `%LOCALAPPDATA%\Coastline`. Previo
 
 ## Validation and current limits
 
-The launcher passed **90 assertions**, including real process argument handling, environment isolation, duplicate-start detection, preferences, FPS cap migration and persistence, both shader-preparation modes and child-process cancellation, profile selection and invalid-file handling. Dependency downloads passed **29 additional checks** covering redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. Native UI checks verified automatic preparation, cancellation without starting the game, launch after preparation, and the full-catalogue option. All three official installers were also downloaded and verified without running them.
+The launcher regression suite covers real process argument handling, environment isolation, duplicate-start detection, preference migration and persistence, shader coverage and worker choices, the two-stage file scan, cancellation of compiler children, profile selection and invalid-file handling. Dependency checks cover redirect restrictions, signatures, checksums, cancelled/interrupted transfers, stalled response streams and preservation of existing files. The rendering workflow also requires the command-line application's scanner and worker-protocol regressions before packaging. Exact results for a generated package are in its `validation/` directory. Native UI and actual gameplay on the target PC remain separate checks for this experimental change.
 
 ```powershell
 .\test.ps1 -EvidenceRoot "$env:TEMP\Coastline-tests"

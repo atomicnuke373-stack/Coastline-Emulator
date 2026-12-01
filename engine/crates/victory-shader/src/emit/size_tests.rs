@@ -239,6 +239,7 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
             0xF044_3108, // image_atomic_add v2, v[0:1], s[8:15] dmask:0x1 2D glc
             0x0002_0200,
             value, // v_mov_b32 v3, ..
+            0x7E08_0280, // v4 = 0, second packed component when present
             store[0],
             store[1],
             0x7E08_0281, // v_mov_b32 v4, 1
@@ -264,8 +265,53 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     }
     // Sixteen bits of a number only the card knows may be signed.
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
-    // A store of two channels says nothing about the view.
-    assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+    // Atomics establish the integer view for a later packed store too.
+    let shader = program([0xF020_1308, 0x0002_0300], 0x7E06_0289).expect("translates");
+    let texel = [[0.0; 4]; 1];
+    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 10, "{label}: packed integer store");
+    }
+    // Packed d16 integer signedness is still unproven.
+    assert!(program([0xF020_1308, 0x8002_0300], 0x7E06_0289).is_err());
+}
+
+/// Execute the partial-store mapping, including overwriting nonzero old
+/// channels, on a real D3D12 device or WARP. Explicit invocation requires
+/// a device: no available adapter is a failed fixture, not a passing skip.
+#[test]
+#[ignore = "requires an explicitly available D3D12 adapter"]
+fn partial_image_store_gpu_readback() {
+    let cases = [
+        (1u32, [1.0f32, 0.0, 0.0, 0.0]),
+        (2, [0.0, 1.0, 0.0, 0.0]),
+        (3, [1.0, -2.0, 0.0, 0.0]),
+        (5, [1.0, 0.0, -2.0, 0.0]),
+        (7, [1.0, -2.0, 0.5, 0.0]),
+        (9, [1.0, 0.0, 0.0, -2.0]),
+        (14, [0.0, 1.0, -2.0, 0.5]),
+        (15, [1.0, -2.0, 0.5, 4.0]),
+    ];
+    for d16 in [false, true] {
+        for (mask, expected) in cases {
+            // Shared with a portable binding-contract regression: exactly
+            // one texture UAV at heap entry zero, initialized to 9 in the
+            // shader before the partial store. No unrelated buffer views.
+            let shader = super::lower::image_store_tests::partial_store_shader(mask, d16);
+            if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                validator.validate(&mut shader.dxil.clone()).expect("store fixture DXIL validates");
+            }
+            let views = [View::TextureUav(1, 1)];
+            eprintln!("partial-store execution mask={mask:#x} d16={d16}");
+            let outputs = run(&shader, &views);
+            assert!(!outputs.is_empty(), "no D3D12 adapter executed the store fixture");
+            for (label, got) in outputs {
+                assert_eq!(got, expected.map(f32::to_bits), "{label}: mask={mask:#x} d16={d16}");
+            }
+            eprintln!("partial-store readback mask={mask:#x} d16={d16}: passed");
+        }
+    }
+    eprintln!("partial-store execution/readback fixture passed");
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
