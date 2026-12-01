@@ -63,6 +63,33 @@ jobs:
         run: |
           rustup toolchain install 1.98.1 --profile minimal
           if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust installation failed.' }
+      - name: Preflight required sparse GPU readbacks
+        working-directory: engine
+        env:
+          RUST_BACKTRACE: '1'
+          VICTORY_D3D12_DEBUG: '1'
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_WARP: '1'
+          VICTORY_HELD_LEVELS: '1'
+          VICTORY_LEVELS_ON_DEMAND: '1'
+          VICTORY_TEXTURE_POOL: '1'
+          VICTORY_WIDE_REFRESH: '1'
+          VICTORY_WIDE_TEXTURES: '1'
+          VICTORY_REFRESH_AHEAD: '0'
+          VICTORY_PRELUDE_UPLOADS: '1'
+          COASTLINE_REQUIRE_GPU_FIXTURES: '1'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $failed = @()
+          # Uncaptured output preserves native GPU diagnostics if the process
+          # aborts. The full validation below reuses this compiled test target.
+          cargo +1.98.1 test --locked -p victory-gpu --lib --features diagnostics resource::tests::a_sparse_texture_keeps_native_mip_numbers -- --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { $failed += 'Sparse prelude upload' }
+          $env:VICTORY_PRELUDE_UPLOADS = '0'
+          cargo +1.98.1 test --locked -p victory-gpu --lib --features diagnostics texture::stream_tests::announced_sparse_texture_refresh_is_immediate -- --exact --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { $failed += 'Mapping/write notification' }
+          if ($failed.Count -ne 0) { throw ('Required sparse GPU preflight failed: ' + ($failed -join ', ')) }
+          Write-Output 'Required sparse GPU preflight checks passed.'
       - name: Validate and build this source revision
         run: ./scripts/validate-rendering.ps1
       - name: Package experimental binaries and corresponding source

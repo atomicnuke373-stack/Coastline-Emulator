@@ -5282,8 +5282,13 @@ float4 lit() : SV_Target { return 1.0; }
         // SAFETY: live resources, an open list, valid subresources and copy footprints.
         unsafe {
             let before = copy.state.swap(D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, std::sync::atomic::Ordering::Relaxed);
-            list.list.ResourceBarrier(&[crate::host::transition(&copy.texture,
-                D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            // A prelude-only upload restores the previous state, including
+            // COPY_SOURCE after an earlier readback. Equal-state transition
+            // barriers are invalid; that resource is already ready to read.
+            if before != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
+                list.list.ResourceBarrier(&[crate::host::transition(&copy.texture,
+                    D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
             for (sub, footprint) in footprints.iter().enumerate() {
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::ManuallyDrop::new(Some(copy.texture.clone())),
