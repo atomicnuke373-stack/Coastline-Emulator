@@ -913,16 +913,36 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn image_stores_and_atomics_invalidate_shared_memory_but_reads_do_not() {
+        use victory_shader::gfx10::{Encoding, decode};
+
         let image = |op: u32| -> Vec<u8> {
             let first = 0xf000_0000 | ((op & 0x7f) << 18) | (op >> 7);
-            [first, 0].into_iter().flat_map(u32::to_le_bytes).collect()
+            // The decoder follows execution until a terminating instruction.
+            // A lone MIMG falls off the end and exercises only the conservative
+            // decode-error path, even for a valid load opcode.
+            [first, 0, 0xbf81_0000].into_iter().flat_map(u32::to_le_bytes).collect()
         };
-        assert!(code_stores(&image(0x08)), "image_store");
-        assert!(code_stores(&image(0x09)), "image_store_mip");
-        assert!(code_stores(&image(0x11)), "image_atomic_add");
-        assert!(!code_stores(&image(0x00)), "image_load");
-        assert!(!code_stores(&image(0x20)), "image_sample");
+        for (op, name, writes) in [
+            (0x08, "image_store", true),
+            (0x09, "image_store_mip", true),
+            (0x11, "image_atomic_add", true),
+            (0x00, "image_load", false),
+            (0x20, "image_sample", false),
+        ] {
+            let bytes = image(op);
+            let decoded = decode(&bytes).expect("the classification fixture must decode");
+            assert_eq!(decoded.len(), 2, "{name}");
+            assert_eq!(decoded[0].encoding, Encoding::Mimg, "{name}");
+            assert_eq!(decoded[0].opcode, op as u16, "{name}");
+            assert_eq!(decoded[0].name(), Some(name));
+            assert_eq!(decoded[1].name(), Some("s_endpgm"));
+            assert_eq!(code_stores(&bytes), writes, "{name}");
+        }
         assert!(code_stores(&image(0x08)[..4]), "truncated code must stay conservative");
+        assert!(code_stores(&image(0x00)[..8]), "unterminated code must stay conservative");
+        let unknown = image(0x06);
+        assert_eq!(decode(&unknown).expect("unknown opcode still has a known encoding")[0].name(), None);
+        assert!(code_stores(&unknown), "unknown image operations must stay conservative");
     }
 
     #[cfg(windows)]

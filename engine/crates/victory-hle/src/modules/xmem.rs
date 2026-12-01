@@ -1354,6 +1354,14 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
                 })
             })
             .count();
+        if run > 1 {
+            // Earlier aliases may have split this range into page-sized
+            // views. Unmapping leaves separate placeholders; replacing
+            // them with one section view requires joining them first.
+            // A range inside an untouched larger placeholder is still
+            // split by `place` in the usual way.
+            one_placeholder(&mut physical, base + i * PAGE, run * PAGE);
+        }
         if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
@@ -3142,7 +3150,11 @@ mod tests {
         assert!(!base.is_null());
         for runs in [false, true] {
             for (to, from, count) in [(0usize, 0usize, 4usize), (1, 0, 3), (0, 1, 3)] {
-                assert_eq!(XMemMapPhysicalPages(base, 4, pages.as_ptr()), base);
+                assert_eq!(
+                    XMemMapPhysicalPages(base, 4, pages.as_ptr()),
+                    base,
+                    "reset original pages before runs={runs}, {from} -> {to}, count={count}"
+                );
                 for k in 0..4 {
                     assert!(write_physical(&pages[k..k + 1], 0, &[10 + k as u8]));
                 }

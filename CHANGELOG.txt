@@ -18,6 +18,8 @@ Texture and memory correctness
 - Compact committed texture fallbacks even when sparse residency is enabled;
   real sparse resources retain their original mip numbering.
 - Preserve physical source pages across overlapping alias operations.
+- Rejoin adjacent Windows memory placeholders before remapping a contiguous
+  physical run after overlapping aliases have split its previous mapping.
 
 Runtime and compilation
 - Replace one sleeping thread per delayed callback with a shared timer and an
