@@ -88,7 +88,9 @@
           <Slider x:Name="FpsLimit" Minimum="30" Maximum="240" Value="60" TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="10" Width="590" HorizontalAlignment="Left" AutomationProperties.Name="Frame rate limit in FPS"/>
           <Grid Width="590" HorizontalAlignment="Left" Margin="0,5,0,0"><TextBlock Text="30 FPS" FontSize="11" Foreground="{StaticResource Muted}"/><TextBlock Text="240 FPS" HorizontalAlignment="Right" FontSize="11" Foreground="{StaticResource Muted}"/></Grid>
           <TextBlock Text="60 FPS by default. Lower the limit for steadier pacing. Applies on your next launch; a cap cannot remove loading pauses." Foreground="{StaticResource Muted}" FontSize="12" Width="590" HorizontalAlignment="Left" TextWrapping="Wrap" Margin="0,8,0,20"/>
-          <CheckBox x:Name="LowMemory" Content="Use memory-saving defaults" Foreground="#FFF4E9" IsChecked="True" Margin="0,0,0,22"/>
+          <CheckBox x:Name="LowMemory" Content="Use memory-saving defaults" Foreground="#FFF4E9" IsChecked="True" Margin="0,0,0,12"/>
+          <CheckBox x:Name="MouseKeyboard" Content="Use mouse and keyboard controls" Foreground="#FFF4E9" Margin="0,0,0,8"/>
+          <TextBlock Text="These choices are also in F1 and apply at the next start. F1 marks the FPS line and stats panel as live. Mouse bindings can be edited in F1 after enabling controls and restarting." Foreground="{StaticResource Muted}" FontSize="12" Width="590" HorizontalAlignment="Left" TextWrapping="Wrap" Margin="0,0,0,22"/>
           <TextBlock Text="Shader preparation" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,14"/>
           <Grid Width="590" HorizontalAlignment="Left"><Grid.ColumnDefinitions><ColumnDefinition Width="350"/><ColumnDefinition Width="20"/><ColumnDefinition Width="220"/></Grid.ColumnDefinitions>
             <StackPanel><TextBlock Text="Before Play" FontWeight="SemiBold" Margin="0,0,0,8"/><ComboBox x:Name="ShaderCoverage" AutomationProperties.Name="Shader preparation before Play"><ComboBoxItem Content="All discovered pipelines · more coverage"/><ComboBoxItem Content="Previously used pipelines · shorter wait"/></ComboBox></StackPanel>

@@ -36,13 +36,17 @@ namespace Coastline
         public int FpsLimit = 60;
         public bool PrepareAllShaders = true;
         public int ShaderWorkers = 2;
+        public bool? MouseKeyboard;
+        public bool ShowFps = true;
+        public bool ShowStats;
+        public string Revision = Guid.NewGuid().ToString("N");
         public static int ValidFps(int value) { return value >= 30 && value <= 240 ? value : 60; }
         public static int ValidShaderWorkers(int value) { return value == 1 || value == 2 || value == 4 ? value : 2; }
         public Preferences Copy() { return (Preferences)MemberwiseClone(); }
         public static Preferences Load(string root)
         {
             string path = Path.Combine(root, "settings.xml");
-            if (!File.Exists(path)) return new Preferences();
+            if (!File.Exists(path)) return new Preferences { Revision = "" };
             using (var reader = XmlReader.Create(path, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }))
             {
                 var x = XDocument.Load(reader).Root;
@@ -58,6 +62,12 @@ namespace Coastline
                 p.PrepareAllShaders = (string)x.Element("PrepareAllShaders") != "false";
                 int workers;
                 p.ShaderWorkers = Int32.TryParse((string)x.Element("ShaderWorkers"), NumberStyles.Integer, CultureInfo.InvariantCulture, out workers) ? ValidShaderWorkers(workers) : 2;
+                string mouse = (string)x.Element("MouseKeyboard");
+                p.MouseKeyboard = mouse == "true" ? (bool?)true : mouse == "false" ? (bool?)false : null;
+                p.ShowFps = (string)x.Element("ShowFps") != "false";
+                p.ShowStats = (string)x.Element("ShowStats") == "true";
+                string revision = (string)x.Element("Revision");
+                p.Revision = MenuSettings.ValidToken(revision) ? revision : "";
                 return p;
             }
         }
@@ -66,17 +76,158 @@ namespace Coastline
             Directory.CreateDirectory(root);
             string path = Path.Combine(root, "settings.xml");
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string revision = Guid.NewGuid().ToString("N");
+            bool mouse = Engine.MouseKeyboardEnabled(this, root);
             var doc = new XDocument(new XElement("Coastline", new XAttribute("version", "1"),
                 new XElement("Game", Game), new XElement("Streamline", Streamline), new XElement("Resolution", Resolution),
                 new XElement("AutomaticDlss", AutomaticDlss ? "true" : "false"), new XElement("LowMemory", LowMemory ? "true" : "false"), new XElement("FpsLimit", ValidFps(FpsLimit)),
-                new XElement("PrepareAllShaders", PrepareAllShaders ? "true" : "false"), new XElement("ShaderWorkers", ValidShaderWorkers(ShaderWorkers))));
+                new XElement("PrepareAllShaders", PrepareAllShaders ? "true" : "false"), new XElement("ShaderWorkers", ValidShaderWorkers(ShaderWorkers)),
+                new XElement("MouseKeyboard", mouse ? "true" : "false"), new XElement("ShowFps", ShowFps ? "true" : "false"),
+                new XElement("ShowStats", ShowStats ? "true" : "false"), new XElement("Revision", revision)));
             try
             {
                 doc.Save(temp);
                 if (File.Exists(path)) File.Replace(temp, path, path + ".bak");
                 else File.Move(temp, path);
+                Revision = revision;
+                MouseKeyboard = mouse;
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+    }
+
+    // A small, versioned allowlist joins the native F1 menu to settings.xml. The
+    // revision and source profile bind a request to the settings used by that run.
+    // Paths, renderer switches, executables and command lines are never imported.
+    public static class MenuSettings
+    {
+        public static string FilePath(string root) { return Path.Combine(root, "menu-settings-v1.txt"); }
+        public static bool ValidToken(string value)
+        {
+            Guid parsed;
+            return value != null && value.Length == 32 && Guid.TryParseExact(value, "N", out parsed);
+        }
+        private static bool Flag(Dictionary<string,string> values, string name)
+        {
+            if (values[name] != "0" && values[name] != "1") throw new InvalidDataException("Invalid F1 setting: " + name);
+            return values[name] == "1";
+        }
+        public static Preferences ReadPending(string root, Preferences current)
+        {
+            string path = FilePath(root);
+            if (!File.Exists(path)) return null;
+            if (new FileInfo(path).Length > 4096) throw new InvalidDataException("The F1 settings request is too large.");
+            string[] lines = File.ReadAllLines(path);
+            string[] keys = { "Revision", "Profile", "Resolution", "AutomaticDlss", "LowMemory", "FpsLimit", "MouseKeyboard", "ShowFps", "ShowStats" };
+            if (lines.Length != keys.Length + 1 || lines[0] != "COASTLINE_MENU_V1") throw new InvalidDataException("Unrecognised F1 settings request.");
+            var values = new Dictionary<string,string>(StringComparer.Ordinal);
+            foreach (string line in lines.Skip(1))
+            {
+                int split = line.IndexOf('=');
+                string key = split < 0 ? "" : line.Substring(0, split);
+                if (!keys.Contains(key) || values.ContainsKey(key)) throw new InvalidDataException("Unsupported or repeated F1 setting.");
+                values.Add(key, line.Substring(split + 1));
+            }
+            if (!ValidToken(values["Revision"]) || values["Revision"] != current.Revision || values["Profile"] != current.Resolution)
+                throw new InvalidDataException("These F1 settings belong to an older session or a different profile. Your current settings have been kept.");
+            if (values["Resolution"] != "1080p" && values["Resolution"] != "1440p") throw new InvalidDataException("Invalid F1 resolution.");
+            int fps;
+            if (!Int32.TryParse(values["FpsLimit"], NumberStyles.None, CultureInfo.InvariantCulture, out fps) || fps < 30 || fps > 240)
+                throw new InvalidDataException("Invalid F1 frame rate limit.");
+            var next = current.Copy();
+            next.Resolution = values["Resolution"];
+            next.AutomaticDlss = Flag(values, "AutomaticDlss"); next.LowMemory = Flag(values, "LowMemory"); next.FpsLimit = fps;
+            next.MouseKeyboard = Flag(values, "MouseKeyboard"); next.ShowFps = Flag(values, "ShowFps"); next.ShowStats = Flag(values, "ShowStats");
+            return next;
+        }
+        public static Preferences ApplyPending(string root)
+        {
+            var current = Preferences.Load(root);
+            var next = ReadPending(root, current);
+            if (next == null) return current;
+            next.Save(root);
+            File.Delete(FilePath(root));
+            return next;
+        }
+        public static Preferences LoadForLauncher(string root, out string warning)
+        {
+            var current = Preferences.Load(root);
+            warning = null;
+            try { return ApplyPending(root); }
+            catch (InvalidDataException ex)
+            {
+                // Keep invalid/stale requests for inspection without making them
+                // a permanent barrier to opening or saving valid preferences.
+                string path = FilePath(root);
+                if (File.Exists(path)) File.Move(path, path + ".rejected-" + Guid.NewGuid().ToString("N"));
+                warning = ex.Message;
+                return current;
+            }
+        }
+    }
+
+    public sealed class RestartRequest
+    {
+        public string Root;
+        public int ProcessId;
+        public long Started;
+        public string Revision;
+        public string Token;
+        public bool PrepareAll;
+        public bool PreviousExited { get; internal set; }
+        public string EventName { get { return "Local\\Coastline-Restart-" + Token; } }
+        public static bool IsAbsolutePath(string value)
+        {
+            return !String.IsNullOrWhiteSpace(value) && Path.IsPathRooted(value)
+                && String.Equals(Path.GetPathRoot(value), Path.GetPathRoot(Path.GetFullPath(value)), StringComparison.OrdinalIgnoreCase);
+        }
+        public static RestartRequest Parse(string[] args)
+        {
+            int pid; long started;
+            if (args.Length != 8 || args[0] != "--profile-dir" || !IsAbsolutePath(args[1]) || args[2] != "--restart-engine"
+                || !Int32.TryParse(args[3], NumberStyles.None, CultureInfo.InvariantCulture, out pid) || pid <= 0
+                || !Int64.TryParse(args[4], NumberStyles.None, CultureInfo.InvariantCulture, out started) || started <= 0
+                || !MenuSettings.ValidToken(args[5]) || !MenuSettings.ValidToken(args[6]) || (args[7] != "play" && args[7] != "all"))
+                throw new ArgumentException("Invalid Coastline restart request.");
+            return new RestartRequest { Root = Path.GetFullPath(args[1]), ProcessId = pid, Started = started, Revision = args[5], Token = args[6], PrepareAll = args[7] == "all" };
+        }
+    }
+
+    public static class RestartHandoff
+    {
+        // The production caller supplies only its packaged engine path, never a
+        // path from the command line. Keep the process handle open across the wait
+        // so PID reuse cannot turn an exited engine into a different process.
+        public static void WaitForPreviousExit(RestartRequest request, string expectedEngine, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var preferences = Preferences.Load(request.Root);
+            if (preferences.Revision != request.Revision || MenuSettings.ReadPending(request.Root, preferences) == null)
+                throw new InvalidDataException("The restart request no longer matches the saved settings.");
+            using (var previous = Process.GetProcessById(request.ProcessId))
+            {
+                if (previous.Handle == IntPtr.Zero || previous.HasExited || previous.StartTime.ToUniversalTime().ToFileTimeUtc() != request.Started
+                    || !String.Equals(Path.GetFullPath(previous.MainModule.FileName), Path.GetFullPath(expectedEngine), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The restart request does not match this package's running engine.");
+                using (var ready = EventWaitHandle.OpenExisting(request.EventName))
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    ready.Set();
+                }
+                var timeout = Stopwatch.StartNew();
+                while (!previous.WaitForExit(100))
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (timeout.Elapsed > TimeSpan.FromSeconds(30)) throw new TimeoutException("The previous game is still running. Coastline has not started another session.");
+                }
+                request.PreviousExited = true;
+                cancellation.ThrowIfCancellationRequested();
+            }
+            // Recheck before any preference commit: another launcher may have
+            // saved a newer revision while the engine was closing.
+            preferences = Preferences.Load(request.Root);
+            if (preferences.Revision != request.Revision || MenuSettings.ReadPending(request.Root, preferences) == null)
+                throw new InvalidDataException("Settings changed during restart. Open Coastline again to review them.");
         }
     }
 
@@ -147,11 +298,13 @@ namespace Coastline
             info.EnvironmentVariables["VICTORY_HOME"] = root;
             return info;
         }
-        private static void ConfigureMouseKeyboard(ProcessStartInfo info, string profile, string root, bool createDirectories)
+        public static bool MouseKeyboardEnabled(Preferences preferences, string root)
         {
-            // The upstream play command reads this setting; Coastline launches run directly.
-            // Import only this opt-in input setting, preserving Coastline's tested render preset.
+            if (preferences.MouseKeyboard.HasValue) return preferences.MouseKeyboard.Value;
+            // Migrate the one legacy setting Coastline used to honour. Other old
+            // upstream settings never enter the supported preferences bridge.
             bool enabled = false;
+            string profile = Path.Combine(root, "profiles", preferences.Resolution == "1440p" ? "1440p" : "1080p");
             string menu = Path.Combine(profile, "settings.txt");
             if (File.Exists(menu))
                 foreach (string line in File.ReadLines(menu))
@@ -160,6 +313,11 @@ namespace Coastline
                     if (split >= 0 && line.Substring(0, split).Trim() == "VICTORY_MNK")
                         enabled = line.Substring(split + 1).Trim() == "1";
                 }
+            return enabled;
+        }
+        private static void ConfigureMouseKeyboard(ProcessStartInfo info, Preferences preferences, string root, bool createDirectories)
+        {
+            bool enabled = MouseKeyboardEnabled(preferences, root);
             info.EnvironmentVariables["VICTORY_MNK"] = enabled ? "1" : "0";
             if (!enabled) return;
             string bindings = Path.Combine(root, "bindings.ini");
@@ -179,8 +337,9 @@ namespace Coastline
             string profile = Path.Combine(root, "profiles", p.Resolution == "1440p" ? "1440p" : "1080p");
             string data = Path.Combine(root, "data");
             string cache = Path.Combine(profile, "cache");
+            string shaderCache = Path.Combine(root, "cache", "shaders");
             string logs = Path.Combine(root, "logs");
-            if (createDirectories) foreach (string dir in new [] { root, data, cache, logs }) Directory.CreateDirectory(dir);
+            if (createDirectories) foreach (string dir in new [] { root, data, cache, shaderCache, logs }) Directory.CreateDirectory(dir);
             var info = CleanStart(executable, root);
             info.Arguments = "run " + Quote(Path.GetFullPath(p.Game)) + " --console " + (p.Resolution == "1440p" ? "series-x" : "series-s") + " --execute";
             var env = info.EnvironmentVariables;
@@ -199,7 +358,18 @@ namespace Coastline
             env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(Path.GetFullPath(p.Game));
             env["VICTORY_DATA_DIR"] = data;
             env["VICTORY_CACHE_DIR"] = cache;
-            env["VICTORY_MENU_FILE"] = Path.Combine(profile, "settings.txt");
+            env["VICTORY_SHADER_CACHE_DIR"] = shaderCache;
+            env["VICTORY_MENU_FILE"] = MenuSettings.FilePath(root);
+            env["VICTORY_COASTLINE_MENU"] = "1";
+            env["VICTORY_COASTLINE_LAUNCHER"] = Assembly.GetExecutingAssembly().Location;
+            env["VICTORY_COASTLINE_REVISION"] = p.Revision;
+            env["VICTORY_COASTLINE_SESSION"] = Guid.NewGuid().ToString("N");
+            env["VICTORY_COASTLINE_PROFILE"] = p.Resolution == "1440p" ? "1440p" : "1080p";
+            env["VICTORY_COASTLINE_RESOLUTION"] = env["VICTORY_COASTLINE_PROFILE"];
+            env["VICTORY_COASTLINE_DLSS"] = p.AutomaticDlss ? "1" : "0";
+            env["VICTORY_COASTLINE_LOW_MEMORY"] = p.LowMemory ? "1" : "0";
+            env["VICTORY_FPS_LINE"] = p.ShowFps ? "1" : "0";
+            env["VICTORY_PANEL"] = p.ShowStats ? "1" : "0";
             env["VICTORY_LOG"] = "warn";
             string session = "engine-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
             env["VICTORY_LOG_FILE"] = Path.Combine(logs, session + ".log");
@@ -225,8 +395,20 @@ namespace Coastline
                 env["VICTORY_DLSS"] = "1"; env["VICTORY_DLSS_MODE"] = "quality";
                 env["VICTORY_STREAMLINE_DIR"] = dlss; env["VICTORY_STREAMLINE_PRESENT"] = "1";
             }
-            ConfigureMouseKeyboard(info, profile, root, createDirectories);
+            ConfigureMouseKeyboard(info, p, root, createDirectories);
             return info;
+        }
+        public static async Task PrepareForPlayAsync(ProcessStartInfo start, Preferences preferences, bool forceAll, string log, IProgress<string> progress, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            bool all = forceAll || preferences.PrepareAllShaders;
+            if (ShaderPreparation.HasCachedPipelines(start, all))
+            {
+                int exit = await ShaderPreparation.RunAsync(start, log, progress, cancellation, all, preferences.ShaderWorkers);
+                cancellation.ThrowIfCancellationRequested();
+                if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open Settings → Open logs for details.");
+            }
+            cancellation.ThrowIfCancellationRequested();
         }
     }
 
@@ -237,13 +419,17 @@ namespace Coastline
         private Preferences draft;
         private readonly string root;
         private readonly string engine;
+        private readonly bool restart;
+        private readonly bool forceAllShaders;
         private bool busy;
         private CancellationTokenSource setupCancellation;
         private CancellationTokenSource shaderCancellation;
-        public Launcher(string root)
+        public Launcher(string root, bool restart = false, bool forceAllShaders = false)
         {
             this.root = Path.GetFullPath(root);
             engine = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "victory.exe");
+            this.restart = restart;
+            this.forceAllShaders = forceAllShaders;
         }
         private T Control<T>(string name) where T : FrameworkElement { return (T)window.FindName(name); }
         private void Text(string name, string text)
@@ -254,7 +440,7 @@ namespace Coastline
         public Window Create()
         {
             string error = null;
-            try { preferences = Preferences.Load(root); }
+            try { preferences = Preferences.Load(root); if (!Engine.IsRunning(engine)) preferences = MenuSettings.LoadForLauncher(root, out error); }
             catch (Exception ex) { preferences = new Preferences(); error = "Settings could not be read; the existing file has been kept. " + ex.Message; }
             var assembly = Assembly.GetExecutingAssembly();
             using (var source = assembly.GetManifestResourceStream("Coastline.window")) window = (Window)XamlReader.Load(source);
@@ -295,6 +481,7 @@ namespace Coastline
             };
             RefreshHome();
             if (error != null) Text("HomeStatus", error);
+            if (restart && error == null) window.Loaded += async delegate { await Play(); };
             return window;
         }
         private void RefreshHome()
@@ -368,17 +555,23 @@ namespace Coastline
         }
         private void ShowSettings()
         {
+            if (busy) return;
+            if (Engine.IsRunning(engine)) { Text("HomeStatus", "Close the game before editing launcher settings. F1 settings are saved for the next start."); return; }
+            string warning;
+            try { preferences = MenuSettings.LoadForLauncher(root, out warning); }
+            catch (Exception ex) { Text("HomeStatus", ex.Message); return; }
             draft = preferences.Copy();
             Control<TextBox>("GamePath").Text = draft.Game;
             Control<ComboBox>("Resolution").SelectedIndex = draft.Resolution == "1440p" ? 1 : 0;
             Control<ComboBox>("Upscaling").SelectedIndex = draft.AutomaticDlss ? 0 : 1;
             Control<CheckBox>("LowMemory").IsChecked = draft.LowMemory;
+            Control<CheckBox>("MouseKeyboard").IsChecked = Engine.MouseKeyboardEnabled(draft, root);
             Control<ComboBox>("ShaderCoverage").SelectedIndex = draft.PrepareAllShaders ? 0 : 1;
             int workers = Preferences.ValidShaderWorkers(draft.ShaderWorkers);
             Control<ComboBox>("ShaderWorkers").SelectedIndex = workers == 1 ? 0 : workers == 4 ? 2 : 1;
             Control<Slider>("FpsLimit").Value = Preferences.ValidFps(draft.FpsLimit);
             Text("FpsLimitLabel", Preferences.ValidFps(draft.FpsLimit).ToString(CultureInfo.InvariantCulture) + " FPS");
-            Text("SettingsStatus", ""); RefreshDlss();
+            Text("SettingsStatus", warning ?? "Saved settings apply at the next start. F1 marks the FPS line and stats panel as live."); RefreshDlss();
             Control<Grid>("MainSurface").Visibility = Visibility.Hidden;
             Control<Border>("SettingsPanel").Visibility = Visibility.Visible;
             Control<Button>("BrowseGame").Focus();
@@ -418,14 +611,20 @@ namespace Coastline
             if (busy) return;
             try
             {
+                if (Engine.IsRunning(engine)) throw new InvalidOperationException("Close the game before saving launcher settings. Your F1 changes are kept for the next start.");
+                string warning;
+                preferences = MenuSettings.LoadForLauncher(root, out warning);
+                if (warning != null) { ShowSettings(); Text("SettingsStatus", warning); return; }
+                if (draft.Revision != preferences.Revision) { ShowSettings(); Text("SettingsStatus", "F1 saved newer settings. Review them before saving your launcher edits."); return; }
                 if (!String.IsNullOrEmpty(draft.Game)) Engine.ValidateGame(draft.Game);
                 draft.Resolution = Control<ComboBox>("Resolution").SelectedIndex == 1 ? "1440p" : "1080p";
                 draft.AutomaticDlss = Control<ComboBox>("Upscaling").SelectedIndex == 0;
                 draft.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
+                draft.MouseKeyboard = Control<CheckBox>("MouseKeyboard").IsChecked == true;
                 draft.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
                 draft.PrepareAllShaders = Control<ComboBox>("ShaderCoverage").SelectedIndex != 1;
                 draft.ShaderWorkers = SelectedShaderWorkers();
-                draft.Save(root); preferences = draft.Copy(); HideSettings(); Text("HomeStatus", "Settings saved.");
+                draft.Save(root); preferences = draft.Copy(); HideSettings(); Text("HomeStatus", "Settings saved for your next start.");
             }
             catch (Exception ex) { Text("SettingsStatus", ex.Message); }
         }
@@ -436,29 +635,33 @@ namespace Coastline
             if (Engine.IsRunning(engine)) { Text("HomeStatus", "The emulator is already running. Close the game before starting another session."); return; }
             try
             {
+                string warning;
+                preferences = MenuSettings.LoadForLauncher(root, out warning);
+                if (warning != null) { Text("HomeStatus", warning + " Review Settings, then press Play again."); return; }
                 if (!File.Exists(preferences.Game))
                 {
                     string chosen = PickGame(); if (chosen == null) return;
-                    preferences.Game = chosen; preferences.Save(root);
+                    preferences.Game = chosen;
                 }
+                preferences.Save(root);
                 var info = Engine.BuildStart(engine, preferences, root, true);
                 busy = true; Control<Button>("Settings").IsEnabled = false; Control<Button>("Setup").IsEnabled = false;
-                if (ShaderPreparation.HasCachedPipelines(info, preferences.PrepareAllShaders))
+                bool allShaders = forceAllShaders || preferences.PrepareAllShaders;
+                if (ShaderPreparation.HasCachedPipelines(info, allShaders))
                 {
                     shaderCancellation = new CancellationTokenSource();
                     Text("PlayLabel", "Cancel preparation");
-                    Text("HomeStatus", preferences.PrepareAllShaders
+                    Text("HomeStatus", allShaders
                         ? "Preparing all discovered shader pipelines before play. The first full pass can take a long time; completed compatible work is reused."
                         : "Preparing previously used shader pipelines before play. Completed compatible work is reused.");
                     string log = Path.Combine(root, "logs", "startup-preparation-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".log");
                     var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("HomeStatus", line); });
                     // RunAsync changes its arguments and output redirection. Keep the
                     // actual game's start information independent of the warm process.
-                    int exit = await ShaderPreparation.RunAsync(Engine.BuildStart(engine, preferences, root, true), log, progress, shaderCancellation.Token, preferences.PrepareAllShaders, preferences.ShaderWorkers);
+                    await Engine.PrepareForPlayAsync(Engine.BuildStart(engine, preferences, root, true), preferences, forceAllShaders, log, progress, shaderCancellation.Token);
                     // A Cancel click can be queued after the worker's final
                     // check but before this UI continuation resumes.
                     shaderCancellation.Token.ThrowIfCancellationRequested();
-                    if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open Settings → Open logs for details.");
                     shaderCancellation.Dispose(); shaderCancellation = null;
                 }
                 Control<Button>("Play").IsEnabled = false;
@@ -500,13 +703,14 @@ namespace Coastline
                 selected.Resolution = Control<ComboBox>("Resolution").SelectedIndex == 1 ? "1440p" : "1080p";
                 selected.AutomaticDlss = Control<ComboBox>("Upscaling").SelectedIndex == 0;
                 selected.LowMemory = Control<CheckBox>("LowMemory").IsChecked == true;
+                selected.MouseKeyboard = Control<CheckBox>("MouseKeyboard").IsChecked == true;
                 selected.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
                 selected.ShaderWorkers = SelectedShaderWorkers();
                 var start = Engine.BuildStart(engine, selected, root, true);
                 if (!scanGameFiles && !ShaderPreparation.HasCachedPipelines(start, true)) { Text("SettingsStatus", "No recorded pipelines for this profile yet. Use Scan game files and prepare shaders, or play once to discover pipelines."); return; }
                 busy = true; shaderCancellation = new CancellationTokenSource();
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = false;
-                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = false;
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "MouseKeyboard", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = false;
                 Control<Button>(scanGameFiles ? "PrepareShaders" : "ScanShaders").IsEnabled = false;
                 Control<Button>(scanGameFiles ? "ScanShaders" : "PrepareShaders").Content = "Cancel preparation";
                 Text("SettingsStatus", (scanGameFiles ? "Scanning game files, then preparing recorded pipelines" : "Preparing all discovered shader pipelines")
@@ -527,7 +731,7 @@ namespace Coastline
                 if (shaderCancellation != null) { shaderCancellation.Dispose(); shaderCancellation = null; }
                 busy = false;
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = true;
-                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = true;
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "MouseKeyboard", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = true;
                 Control<Button>("PrepareShaders").IsEnabled = true;
                 Control<Button>("ScanShaders").IsEnabled = true;
                 Control<Button>("PrepareShaders").Content = "Prepare all discovered shaders";
@@ -581,31 +785,40 @@ namespace Coastline
         [STAThread]
         public static int Main(string[] args)
         {
+            bool handoff = args.Contains("--restart-engine");
+            RestartRequest request = null;
             try
             {
                 string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Coastline");
-                if (args.Length != 0)
+                request = handoff ? RestartRequest.Parse(args) : null;
+                if (request != null) root = request.Root;
+                else if (args.Length != 0)
                 {
-                    if (args.Length != 2 || args[0] != "--profile-dir" || !Path.IsPathRooted(args[1])) throw new ArgumentException("Usage: Coastline.exe [--profile-dir ABSOLUTE_PATH]");
+                    if (args.Length != 2 || args[0] != "--profile-dir" || !RestartRequest.IsAbsolutePath(args[1])) throw new ArgumentException("Usage: Coastline.exe [--profile-dir ABSOLUTE_PATH]");
                     root = Path.GetFullPath(args[1]);
                 }
                 using (var instance = new Mutex(false, "Local\\Coastline-Launcher"))
                 {
                     bool acquired;
                     try { acquired = instance.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
-                    if (!acquired) { MessageBox.Show("Coastline is already open.", "Coastline"); return 1; }
+                    if (!acquired) { if (!handoff) MessageBox.Show("Coastline is already open.", "Coastline"); return 1; }
                     try
                     {
+                        if (request != null)
+                        {
+                            RestartHandoff.WaitForPreviousExit(request, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "victory.exe"), CancellationToken.None);
+                            MenuSettings.ApplyPending(root);
+                        }
                         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
                         app.DispatcherUnhandledException += delegate(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e) {
                             MessageBox.Show(e.Exception.Message, "Coastline", MessageBoxButton.OK, MessageBoxImage.Error); e.Handled = true;
                         };
-                        var launcher = new Launcher(root); return app.Run(launcher.Create());
+                        var launcher = new Launcher(root, request != null, request != null && request.PrepareAll); return app.Run(launcher.Create());
                     }
                     finally { instance.ReleaseMutex(); }
                 }
             }
-            catch (Exception ex) { MessageBox.Show(ex.Message, "Coastline could not start", MessageBoxButton.OK, MessageBoxImage.Error); return 1; }
+            catch (Exception ex) { if (handoff && (request == null || !request.PreviousExited)) Console.Error.WriteLine(ex.Message); else MessageBox.Show(ex.Message, "Coastline could not start", MessageBoxButton.OK, MessageBoxImage.Error); return 1; }
         }
     }
 }

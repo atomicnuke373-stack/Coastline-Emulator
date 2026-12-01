@@ -41,6 +41,9 @@ $report = [ordered]@{
     required_shader_fixture = 'not-run'
     required_loop_fixture = 'not-run'
     required_preload_regressions = 'not-run'
+    required_translation_cache_regressions = 'not-run'
+    required_cache_lock_regressions = 'not-run'
+    required_launcher_settings_regressions = 'not-run'
     hardware_gpu_validated = $false
     gameplay_validated = $false
     success = $false
@@ -119,21 +122,49 @@ try {
     # Separate Cargo invocations retain results from every crate when an
     # earlier test fails. Their failures still fail the aggregate validation.
     Invoke-Attempt {
+        $report.required_translation_cache_regressions = 'failed'
         Invoke-Checked 'rust-gpu-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-gpu','--features','diagnostics,victory-shader/diagnostics','--lib','--','--test-threads=1','--skip',$strictDepthTest) (Join-Path $root 'engine')
         $gpuLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
         if ($gpuLog -notmatch 'test result: ok\. [1-9][0-9]* passed; 0 failed; [0-9]+ ignored; 0 measured; 1 filtered out;') {
             throw 'The broad GPU suite must execute and exclude exactly the one explicitly recorded conformance test.'
         }
+        foreach ($test in @(
+            'shader_cache::tests::concurrent_processes_translate_each_key_once',
+            'shader_cache::tests::independent_keys_compile_while_another_key_is_locked',
+            'shader_cache::tests::killed_translation_owner_releases_key_for_another_process',
+            'shader_cache::tests::compatible_profiles_share_translations_and_preserve_legacy_entries',
+            'shader_cache::tests::incompatible_or_damaged_legacy_entries_are_not_reused',
+            'shader_cache::tests::required_cache_lock_failure_does_not_claim_a_translation',
+            'host::menu::tests::coastline_settings_handoff_is_strict_and_keeps_custom_fps',
+            'host::menu::tests::coastline_menu_shows_actual_fps_and_separates_live_from_restart',
+            'host::menu::tests::coastline_restart_arguments_keep_identity_and_force_full_preparation'
+        )) {
+            if ($gpuLog -notmatch ('test ' + [regex]::Escape($test) + ' \.\.\. ok')) {
+                throw "The required cache or native-menu regression did not pass: $test"
+            }
+        }
+        $report.required_translation_cache_regressions = 'passed'
     }
     Invoke-Attempt {
+        $report.required_cache_lock_regressions = 'failed'
         Invoke-Checked 'rust-pipeline-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-pipeline','--lib','--','--test-threads=1') (Join-Path $root 'engine')
+        $pipelineLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        foreach ($test in @(
+            'cache::tests::fill_lock_times_out_without_stealing_live_ownership',
+            'cache::tests::fill_locks_are_per_key_and_reusable_after_close'
+        )) {
+            if ($pipelineLog -notmatch ('test ' + [regex]::Escape($test) + ' \.\.\. ok')) {
+                throw "The required cache-lock regression did not pass: $test"
+            }
+        }
+        $report.required_cache_lock_regressions = 'passed'
     }
     Invoke-Attempt {
         Invoke-Checked 'rust-shader-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory-shader','--features','host,diagnostics','--lib','--','--test-threads=1') (Join-Path $root 'engine')
     }
     Invoke-Attempt {
         $report.required_preload_regressions = 'failed'
-        Invoke-Checked 'rust-preload-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory','--bin','victory','--','--test-threads=1') (Join-Path $root 'engine')
+        Invoke-Checked 'rust-preload-regressions' 'cargo' @('+1.98.1','test','--locked','-p','victory','--bin','victory','--','--test-threads=1','--show-output') (Join-Path $root 'engine')
         $preloadLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
         if ($preloadLog -notmatch 'test result: ok\. [1-9][0-9]* passed; 0 failed;') {
             throw 'The preload regression stage did not execute passing tests.'
@@ -147,6 +178,12 @@ try {
             'warm::tests::missing_worker_executable_is_not_successful_preparation',
             'warm::tests::real_worker_process_reports_only_observed_completions',
             'warm::tests::worker_without_output_pipe_is_not_successful_preparation',
+            'warm::tests::completed_worker_notifies_watchdog_without_waiting_for_poll',
+            'warm::tests::worker_stdout_closure_does_not_disable_hang_deadline',
+            'warm::tests::worker_hang_with_open_stdout_is_killed',
+            'warm::tests::worker_activity_refreshes_hang_deadline',
+            'warm::tests::worker_callback_panic_stops_child_and_watchdog',
+            'warm::tests::synthetic_short_worker_teardown_timing',
             'shader::tests::embedded_containers_keep_runtime_hashes',
             'translate::tests::shader_scan_counts_new_cached_and_failed_unique_containers',
             'translate::tests::shader_scan_cache_write_failure_is_not_counted_as_ready',
@@ -196,7 +233,13 @@ try {
     Remove-Item Env:VICTORY_D3D12_WARP,Env:VICTORY_WARP
 
     Invoke-Attempt {
+        $report.required_launcher_settings_regressions = 'failed'
         Invoke-Checked 'launcher-regressions' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'test.ps1'),'-EvidenceRoot',(Join-Path $Output 'launcher-tests'))
+        $launcherLog = Get-Content -LiteralPath (Join-Path $evidence ($stages[$stages.Count - 1].log)) -Raw
+        if ($launcherLog -notmatch 'Coastline settings and restart regression scenarios passed') {
+            throw 'The launcher did not complete the required settings and restart regression scenarios.'
+        }
+        $report.required_launcher_settings_regressions = 'passed'
     }
     Invoke-Attempt {
         Invoke-Checked 'build' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'build-all.ps1'),'-Output',$application)

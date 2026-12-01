@@ -147,6 +147,184 @@ internal static class LauncherTests
                 Check(observed && !File.Exists(cancelled + ".trace"), "pre-cancelled preparation started a process");
             }
     }
+    private static string MenuRequest(Preferences p)
+    {
+        return "COASTLINE_MENU_V1\nRevision=" + p.Revision + "\nProfile=" + p.Resolution
+            + "\nResolution=1440p\nAutomaticDlss=0\nLowMemory=0\nFpsLimit=137\nMouseKeyboard=1\nShowFps=0\nShowStats=1\n";
+    }
+    private static void CheckMenuSettings(string probe, Preferences source, string root)
+    {
+        string settingsRoot = Path.Combine(root,"menu-settings"); Directory.CreateDirectory(settingsRoot);
+        foreach (bool legacy in new [] { false, true })
+        {
+            string firstRoot = Path.Combine(settingsRoot,legacy ? "legacy" : "first-install"); Directory.CreateDirectory(firstRoot);
+            if (legacy) File.WriteAllText(Path.Combine(firstRoot,"settings.xml"),"<Coastline><FpsLimit>61</FpsLimit></Coastline>");
+            string warning;
+            var shown = MenuSettings.LoadForLauncher(firstRoot,out warning);
+            var saving = MenuSettings.LoadForLauncher(firstRoot,out warning);
+            Check(shown.Revision == saving.Revision && shown.Revision == "", "unsaved/legacy settings identity changed between opening Settings and saving");
+            shown.Save(firstRoot);
+            Check(MenuSettings.ValidToken(shown.Revision) && Preferences.Load(firstRoot).Revision == shown.Revision, "first settings save did not establish a persistent revision");
+        }
+        var p = source.Copy(); p.Resolution="1080p"; p.PrepareAllShaders=true; p.ShaderWorkers=4; p.Save(settingsRoot);
+        string before = File.ReadAllText(Path.Combine(settingsRoot,"settings.xml"));
+        string request = MenuRequest(p);
+        File.WriteAllText(MenuSettings.FilePath(settingsRoot),request);
+        var preview = MenuSettings.ReadPending(settingsRoot,p);
+        Check(File.ReadAllText(Path.Combine(settingsRoot,"settings.xml")) == before && preview.Revision == p.Revision, "validating a handoff committed settings before the old game exited");
+        var applied = MenuSettings.ApplyPending(settingsRoot);
+        Check(applied.Resolution == "1440p" && applied.FpsLimit == 137 && !applied.AutomaticDlss && !applied.LowMemory && applied.MouseKeyboard == true, "supported F1 choices were not persisted together");
+        Check(!applied.ShowFps && applied.ShowStats && applied.Game == p.Game && applied.Streamline == p.Streamline && applied.PrepareAllShaders && applied.ShaderWorkers == 4, "F1 preferences lost live overlays, paths or full preparation choices");
+        Check(applied.Revision != p.Revision && !File.Exists(MenuSettings.FilePath(settingsRoot)), "successful handoff was replayable");
+        var actual = ReadProbe(Engine.BuildStart(probe,Preferences.Load(settingsRoot),settingsRoot,true));
+        Check(actual["VICTORY_COASTLINE_RESOLUTION"] == "1440p" && actual["VICTORY_COASTLINE_PROFILE"] == "1440p" && actual["VICTORY_MENU_FPS"] == "137", "relaunch ignored the F1 profile/FPS");
+        Check(actual["VICTORY_COASTLINE_DLSS"] == "0" && actual["VICTORY_MENU_DLSS"] == "off" && actual["VICTORY_FPS_LINE"] == "0" && actual["VICTORY_PANEL"] == "1", "requested or live settings reverted on relaunch");
+        Check(!actual.ContainsKey("VICTORY_WINDOW_KB") && actual["VICTORY_MNK"] == "1" && actual["VICTORY_FRAMEGEN"] == "0", "supported choices changed the protected renderer preset");
+        string baseline = File.ReadAllText(Path.Combine(settingsRoot,"settings.xml"));
+        string valid = MenuRequest(applied);
+        foreach (string bad in new [] {
+            request, valid.Replace("COASTLINE_MENU_V1","COASTLINE_MENU_V2"), valid.Replace("Profile=1440p","Profile=1080p"),
+            valid.Replace("Resolution=1440p","Resolution=4k"), valid.Replace("FpsLimit=137","FpsLimit=1000"),
+            valid.Replace("FpsLimit=137","FpsLimit= 137"), valid.Replace("AutomaticDlss=0","AutomaticDlss=quality"),
+            valid.Replace("LowMemory=0","MouseKeyboard=0"), valid + "VICTORY_MENU_PLAY=powershell.exe\n",
+            valid.Replace("MouseKeyboard=1","VICTORY_MNK_BINDINGS=untrusted.ini"), new string('x',4097) })
+        {
+            File.WriteAllText(MenuSettings.FilePath(settingsRoot),bad);
+            Reject(()=>MenuSettings.ApplyPending(settingsRoot),"invalid, stale or foreign F1 settings accepted");
+            Check(File.ReadAllText(Path.Combine(settingsRoot,"settings.xml")) == baseline, "rejected handoff modified current settings");
+        }
+        File.WriteAllText(MenuSettings.FilePath(settingsRoot),request);
+        string rejectedWarning;
+        var kept = MenuSettings.LoadForLauncher(settingsRoot,out rejectedWarning);
+        Check(rejectedWarning != null && kept.Revision == applied.Revision && !File.Exists(MenuSettings.FilePath(settingsRoot)), "stale F1 request blocked valid launcher settings");
+        Check(Directory.GetFiles(settingsRoot,"menu-settings-v1.txt.rejected-*").Length == 1, "rejected F1 request was not preserved for inspection");
+        string migration = Path.Combine(settingsRoot,"input-migration");
+        Directory.CreateDirectory(Path.Combine(migration,"profiles","1080p"));
+        Directory.CreateDirectory(Path.Combine(migration,"profiles","1440p"));
+        File.WriteAllText(Path.Combine(migration,"profiles","1080p","settings.txt"),"VICTORY_MNK=1\nVICTORY_FRAMEGEN=6\n");
+        File.WriteAllText(Path.Combine(migration,"profiles","1440p","settings.txt"),"VICTORY_MNK=0\n");
+        var legacyInput = source.Copy(); legacyInput.Resolution="1080p"; legacyInput.MouseKeyboard=null;
+        Check(Engine.MouseKeyboardEnabled(legacyInput,migration), "active legacy profile input opt-in was not migrated");
+        legacyInput.Save(migration); legacyInput=Preferences.Load(migration); legacyInput.Resolution="1440p";
+        Check(Engine.MouseKeyboardEnabled(legacyInput,migration), "profile switch silently reverted the unified input preference");
+    }
+    private static RestartRequest RestartFor(Process process, Preferences p, string root, bool all)
+    {
+        return RestartRequest.Parse(new [] { "--profile-dir", root, "--restart-engine", process.Id.ToString(),
+            process.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(), p.Revision, Guid.NewGuid().ToString("N"), all ? "all" : "play" });
+    }
+    private static void CheckRestartHandoff(string probe, Preferences source, string root)
+    {
+        string restartRoot = Path.Combine(root,"restart & apostrophe's Ω"); Directory.CreateDirectory(restartRoot);
+        var p=source.Copy(); p.Resolution="1080p"; p.PrepareAllShaders=true; p.Save(restartRoot);
+        File.WriteAllText(MenuSettings.FilePath(restartRoot),MenuRequest(p));
+        using (var previous = Process.Start(new ProcessStartInfo(probe,"--wait") {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true}))
+        {
+            Task waiting = null;
+            try
+            {
+                Check(previous.StandardOutput.ReadLine() == "READY", "restart fixture did not start");
+                var request=RestartFor(previous,p,restartRoot,true);
+                Check(request.Root == restartRoot && request.PrepareAll, "restart lost its explicit full-preparation request or profile path");
+                using (var ready = new EventWaitHandle(false,EventResetMode.ManualReset,request.EventName))
+                {
+                    var wrong=RestartFor(previous,p,restartRoot,false); wrong.Token=request.Token; wrong.Started++;
+                    Reject(()=>RestartHandoff.WaitForPreviousExit(wrong,probe,CancellationToken.None),"restart accepted reused PID/wrong creation time");
+                    Check(!ready.WaitOne(0), "invalid process was acknowledged");
+                    Reject(()=>RestartHandoff.WaitForPreviousExit(request,Path.Combine(restartRoot,"other","EngineProbe.exe"),CancellationToken.None),"restart accepted another package's process");
+                    Check(!ready.WaitOne(0), "wrong package was acknowledged");
+                    wrong=RestartFor(previous,p,restartRoot,false); wrong.Token=request.Token; wrong.Revision=Guid.NewGuid().ToString("N");
+                    Reject(()=>RestartHandoff.WaitForPreviousExit(wrong,probe,CancellationToken.None),"restart accepted stale preferences");
+                    using (var cancel = new CancellationTokenSource())
+                    {
+                        cancel.Cancel();
+                        Reject(()=>RestartHandoff.WaitForPreviousExit(request,probe,cancel.Token),"pre-cancelled restart waited or acknowledged");
+                    }
+                    Check(!ready.WaitOne(0) && !previous.HasExited, "rejected handoff changed the live game");
+                    string before=File.ReadAllText(Path.Combine(restartRoot,"settings.xml"));
+                    waiting=Task.Run(()=>RestartHandoff.WaitForPreviousExit(request,probe,CancellationToken.None));
+                    Check(ready.WaitOne(5000), "valid restart did not acknowledge the held engine process");
+                    Check(!waiting.Wait(150) && !previous.HasExited && !request.PreviousExited, "restart continued while the old game was still running");
+                    Check(File.ReadAllText(Path.Combine(restartRoot,"settings.xml")) == before, "restart changed preferences before old-game exit");
+                    previous.Kill(); previous.WaitForExit(); waiting.GetAwaiter().GetResult();
+                    Check(request.PreviousExited, "restart lost its post-exit error visibility state");
+                    var changed=MenuSettings.ApplyPending(restartRoot);
+                    Check(changed.FpsLimit == 137 && changed.Resolution == "1440p", "restart did not commit supported settings after exit");
+                    Reject(()=>RestartHandoff.WaitForPreviousExit(request,probe,CancellationToken.None),"completed restart request was replayed");
+                }
+            }
+            finally
+            {
+                if (!previous.HasExited) { previous.Kill(); previous.WaitForExit(); }
+                if (waiting != null) try { waiting.Wait(5000); } catch (AggregateException) { }
+            }
+        }
+        p=Preferences.Load(restartRoot);
+        foreach (bool changeDuringWait in new [] { false, true })
+        using (var previous=Process.Start(new ProcessStartInfo(probe,"--wait") {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true}))
+        using (var cancel=new CancellationTokenSource())
+        {
+            Task waiting=null;
+            try
+            {
+                Check(previous.StandardOutput.ReadLine()=="READY","cancel/revision fixture did not start");
+                File.WriteAllText(MenuSettings.FilePath(restartRoot),MenuRequest(p));
+                var request=RestartFor(previous,p,restartRoot,false);
+                using (var ready=new EventWaitHandle(false,EventResetMode.ManualReset,request.EventName))
+                {
+                    waiting=Task.Run(()=>RestartHandoff.WaitForPreviousExit(request,probe,cancel.Token));
+                    Check(ready.WaitOne(5000),"cancel/revision handoff did not acknowledge");
+                    if (changeDuringWait) { p.Save(restartRoot); previous.Kill(); previous.WaitForExit(); }
+                    else cancel.Cancel();
+                    Reject(()=>waiting.GetAwaiter().GetResult(),"cancelled or superseded restart continued");
+                    Check(changeDuringWait ? request.PreviousExited : !previous.HasExited, "restart cancellation killed the live game or lost post-exit failure state");
+                    Check(Preferences.Load(restartRoot).Revision==p.Revision,"cancelled/superseded restart committed an old request");
+                }
+            }
+            finally
+            {
+                cancel.Cancel();
+                if (!previous.HasExited) { previous.Kill(); previous.WaitForExit(); }
+                if (waiting!=null) try { waiting.Wait(5000); } catch (AggregateException) { }
+            }
+        }
+        string[] validArgs={"--profile-dir",restartRoot,"--restart-engine","123","123456",p.Revision,Guid.NewGuid().ToString("N"),"all"};
+        foreach (int at in new [] { 0,1,2,3,4,5,6,7 })
+        {
+            var bad=(string[])validArgs.Clone(); bad[at]=at==1 ? "relative-folder" : "powershell -Command unexpected";
+            Reject(()=>RestartRequest.Parse(bad),"restart accepted malformed structured argument " + at);
+        }
+        Reject(()=>RestartRequest.Parse(validArgs.Concat(new [] { "--command", "unexpected" }).ToArray()),"restart accepted extra command arguments");
+        foreach (string relative in new [] { "C:folder", "\\folder" })
+        {
+            var bad=(string[])validArgs.Clone(); bad[1]=relative;
+            Reject(()=>RestartRequest.Parse(bad),"restart accepted a drive/root-relative profile directory");
+        }
+        File.Delete(MenuSettings.FilePath(restartRoot));
+        foreach (bool forceAll in new [] { false,true })
+        {
+            // Force-all must override even an explicitly saved used-only preference.
+            p.PrepareAllShaders=!forceAll;
+            var start=Engine.BuildStart(probe,p,restartRoot,true);
+            string pipelines=Path.Combine(start.EnvironmentVariables["VICTORY_CACHE_DIR"],"pipelines"); Directory.CreateDirectory(pipelines);
+            File.WriteAllText(Path.Combine(pipelines,"known-pipelines.bin"),"full catalogue; no used list");
+            string log=Path.Combine(restartRoot,forceAll ? "forced-all.log" : "saved-all.log");
+            Engine.PrepareForPlayAsync(start,p,forceAll,log,null,CancellationToken.None).GetAwaiter().GetResult();
+            var made=DecodeProbe(File.ReadAllText(log));
+            Check(made["ARGCOUNT"]=="3" && made["ARG0"]=="warm" && !made.ContainsKey("ARG3"),"Play/restart did not prepare the full recorded catalogue");
+        }
+        var failed=Engine.BuildStart(probe,p,restartRoot,true); failed.EnvironmentVariables["VICTORY_TEST_WARM"]="fail";
+        Reject(()=>Engine.PrepareForPlayAsync(failed,p,true,Path.Combine(restartRoot,"failed.log"),null,CancellationToken.None).GetAwaiter().GetResult(),"restart preparation failure was ignored");
+        using (var cancel=new CancellationTokenSource())
+        {
+            var cancelled=Engine.BuildStart(probe,p,restartRoot,true);
+            cancelled.EnvironmentVariables["VICTORY_TEST_WARM"]="cancel";
+            string ids=Path.Combine(restartRoot,"cancel.pids"); cancelled.EnvironmentVariables["VICTORY_TEST_CHILD_PID"]=ids;
+            var waiting=Engine.PrepareForPlayAsync(cancelled,p,true,Path.Combine(restartRoot,"cancel.log"),null,cancel.Token);
+            var adapted=waiting.ContinueWith(t=>{t.GetAwaiter().GetResult(); return 0;},TaskScheduler.Default);
+            CheckCancelledChildren(adapted,cancel,ids);
+        }
+    }
     public static int Main(string[] args)
     {
         try
@@ -248,16 +426,24 @@ internal static class LauncherTests
                 CheckCancelledChildren(task,cancel,pidFile);
             }
             CheckDeepPreparation(probe,p,root,gameDir);
+            CheckMenuSettings(probe,p,root);
+            CheckRestartHandoff(probe,p,root);
             string malicious = Path.Combine(root, "bad-xml"); Directory.CreateDirectory(malicious);
             File.WriteAllText(Path.Combine(malicious, "settings.xml"), "<!DOCTYPE x [<!ENTITY e SYSTEM 'file:///not-read'>]><Coastline><Game>&e;</Game></Coastline>");
             Reject(() => Preferences.Load(malicious), "DTD was accepted");
             string old = Environment.GetEnvironmentVariable("VICTORY_KEYS");
             string oldInterval = Environment.GetEnvironmentVariable("VICTORY_FRAME_INTERVAL_MS");
+            string oldCache = Environment.GetEnvironmentVariable("VICTORY_SHADER_CACHE_DIR");
+            string oldPlay = Environment.GetEnvironmentVariable("VICTORY_MENU_PLAY");
+            string oldRevision = Environment.GetEnvironmentVariable("VICTORY_COASTLINE_REVISION");
             try
             {
                 Environment.SetEnvironmentVariable("VICTORY_KEYS", "injected-key-sequence");
                 Environment.SetEnvironmentVariable("VICTORY_FRAME_INTERVAL_MS", "1");
-                foreach (int cap in new [] { 30, 60, 144, 240, 1000 })
+                Environment.SetEnvironmentVariable("VICTORY_SHADER_CACHE_DIR", "inherited-untrusted-cache");
+                Environment.SetEnvironmentVariable("VICTORY_MENU_PLAY", "inherited-command");
+                Environment.SetEnvironmentVariable("VICTORY_COASTLINE_REVISION", "old-revision");
+                foreach (int cap in new [] { 30, 60, 61, 137, 144, 240, 1000 })
                 {
                     p.FpsLimit = cap;
                     var capped = ReadProbe(Engine.BuildStart(probe,p,root,true));
@@ -275,14 +461,19 @@ internal static class LauncherTests
                 Check(!values.ContainsKey("VICTORY_KEYS"), "ambient automation leaked into game");
                 Check(values["VICTORY_DATA_DIR"] == Path.Combine(root,"data"), "save root changed");
                 Check(values["VICTORY_HOME"] == root, "runtime home not isolated");
+                Check(values["VICTORY_COASTLINE_MENU"] == "1" && values["VICTORY_COASTLINE_REVISION"] == p.Revision && !values.ContainsKey("VICTORY_MENU_PLAY"), "ambient menu commands or revisions leaked into the supported handoff");
+                Check(values["VICTORY_COASTLINE_DLSS"] == "1" && values["VICTORY_MENU_DLSS"] == "off", "automatic DLSS request was confused with effective availability");
                 Check(values["VICTORY_MENU_DLSS"] == "off" && !values.ContainsKey("VICTORY_DLSS"), "no-DLSS fallback");
                 Check(values["VICTORY_FRAMEGEN"] == "0" && values["VICTORY_FIRSTLANE_PAIR"] == "0", "untested features enabled");
                 Check(values["VICTORY_WINDOWS_BAR_MB"] == "4096", "low-memory profile differs");
                 string xCache = values["VICTORY_CACHE_DIR"];
+                string shaderCache = values["VICTORY_SHADER_CACHE_DIR"];
+                Check(shaderCache == Path.Combine(root,"cache","shaders") && !shaderCache.StartsWith(xCache + Path.DirectorySeparatorChar), "shared translation cache was inherited or placed under a profile cache");
                 p.Resolution = "1080p"; p.LowMemory = false;
                 values = ReadProbe(Engine.BuildStart(probe,p,root,true));
                 Check(values["ARG3"] == "series-s" && !values.ContainsKey("VICTORY_NATIVE_1440P"), "1080p profile");
                 Check(values["VICTORY_CACHE_DIR"] != xCache && values["VICTORY_DATA_DIR"] == Path.Combine(root,"data"), "resolution must isolate caches and retain saves");
+                Check(values["VICTORY_SHADER_CACHE_DIR"] == shaderCache && Path.Combine(values["VICTORY_CACHE_DIR"],"pipelines") != Path.Combine(xCache,"pipelines"), "translation sharing merged profile pipeline or sampler roots");
                 Check(!values.ContainsKey("VICTORY_WINDOW_KB") && !values.ContainsKey("VICTORY_TEXTURE_KEEP"), "memory option ignored");
                 string dlss = Path.Combine(root,"synthetic-dlss"); Directory.CreateDirectory(dlss);
                 foreach (string name in new [] { "sl.interposer.dll", "sl.dlss.dll", "nvngx_dlss.dll" }) File.WriteAllText(Path.Combine(dlss,name), "synthetic fixture; never loaded");
@@ -293,8 +484,9 @@ internal static class LauncherTests
                 values=ReadProbe(Engine.BuildStart(probe,p,root,true));
                 Check(!values.ContainsKey("VICTORY_DLSS"), "explicit game upscaling ignored");
                 Check(values["VICTORY_MNK"] == "0" && !values.ContainsKey("VICTORY_MNK_BINDINGS"), "new mouse controls must be opt-in");
-                string menuFile = values["VICTORY_MENU_FILE"];
+                string menuFile = Path.Combine(root,"profiles","1080p","settings.txt");
                 string bindingsFile = Path.Combine(root,"bindings.ini");
+                p.MouseKeyboard = null;
                 File.WriteAllText(menuFile,"VICTORY_MNK = 1\nVICTORY_FRAMEGEN=6\nVICTORY_MNK_BINDINGS=untrusted-path\n");
                 values=ReadProbe(Engine.BuildStart(probe,p,root,true));
                 Check(values["VICTORY_MNK"] == "1" && values["VICTORY_MNK_BINDINGS"] == bindingsFile,"saved F1 input toggle not applied to direct launch");
@@ -308,7 +500,12 @@ internal static class LauncherTests
                 Check(values["VICTORY_MNK"] == "0" && !values.ContainsKey("VICTORY_MNK_BINDINGS"), "disabled input profile remained enabled");
                 Check(File.Exists(bindingsFile), "disabling input removed the custom bindings");
             }
-            finally { Environment.SetEnvironmentVariable("VICTORY_KEYS",old); Environment.SetEnvironmentVariable("VICTORY_FRAME_INTERVAL_MS",oldInterval); }
+            finally
+            {
+                Environment.SetEnvironmentVariable("VICTORY_KEYS",old); Environment.SetEnvironmentVariable("VICTORY_FRAME_INTERVAL_MS",oldInterval);
+                Environment.SetEnvironmentVariable("VICTORY_SHADER_CACHE_DIR",oldCache); Environment.SetEnvironmentVariable("VICTORY_MENU_PLAY",oldPlay);
+                Environment.SetEnvironmentVariable("VICTORY_COASTLINE_REVISION",oldRevision);
+            }
             string[] complex = { "", "a b", "one\"two", "trailing\\", "slash\\\"quote", "& | % ; $`", "非ASCII Ω" };
             var quoteInfo = new ProcessStartInfo(probe) { UseShellExecute=false,CreateNoWindow=true,Arguments=String.Join(" ",complex.Select(Engine.Quote)) };
             var quoted = ReadProbe(quoteInfo);
@@ -318,6 +515,7 @@ internal static class LauncherTests
             File.WriteAllText(game,"not a PE"); Reject(()=>Engine.ValidateGame(game),"invalid title accepted");
             File.Copy(probe,game,true);
             Reject(()=>Engine.BuildStart(Path.Combine(root,"missing-engine.exe"),p,root,false),"missing engine accepted");
+            Console.WriteLine("Coastline settings and restart regression scenarios passed");
             Console.WriteLine("PASS: " + assertions + " assertions; real child-process argument/environment checks, profile isolation, preference persistence, XML protection and validation.");
             return 0;
         }
