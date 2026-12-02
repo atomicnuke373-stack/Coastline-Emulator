@@ -1,4 +1,19 @@
-COASTLINE V6 PORTWATCH PREVIEW - 2 DECEMBER 2026
+COASTLINE V6 PORTWATCH PREVIEW 2 - 2 DECEMBER 2026
+
+- Preserve all streamed texture writes for the next one-shot bake when
+  DirectStorage sends more ranges than the journal can keep separately.
+- Empty descriptor checks touch no shader heap. Large ranges cannot wrap
+  around the address space during an overlap check.
+- Under RAM pressure, keep at most 32 MiB of idle CPU snapshots and release
+  all of them when commit is critically low. Hosts with 32 GiB of RAM or less
+  keep at most 128 MiB between passes in normal conditions.
+- Retrying the shared sampler cache now waits only on file-sharing conflicts.
+  Empty cache path variables fall through to the next configured directory.
+- Resource retirement sees GPU submissions before the queue marks them removed.
+- The check-write-watch command measures and verifies the memory tracking
+  used by the engine. It runs without a title on Windows or in a Proton prefix.
+
+COASTLINE V6 PORTWATCH PREVIEW 1 - 2 DECEMBER 2026
 
 Ordinary Play can defer a stalled final pipeline in a worker batch once every
 batch has been assigned. Coastline keeps completed entries, stops and reaps

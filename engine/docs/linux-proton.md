@@ -45,6 +45,30 @@ env GAMEID=umu-default \
 Logs are in the prefix, under
 `drive_c/users/steamuser/AppData/Local/victory/logs`.
 
+### Checking memory write tracking on AMD
+
+Run this in the same prefix with the same Proton build you use for Coastline.
+The command uses a synthetic 64 MiB allocation and checks that changed pages
+are reported and reset. It measures the writes and the query separately.
+
+```sh
+env GAMEID=umu-default \
+    WINEPREFIX="$HOME/Games/victory-prefix" \
+    PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
+    umu-run /path/to/victory.exe check-write-watch
+```
+
+The timings let you compare two prefixes on the same machine. Older Wine and
+Linux versions can take a signal on each tracked page write. Recent Wine and
+Proton builds can use kernel write tracking when the host supports it. The
+probe measures what the chosen prefix does without inferring the backend from
+its version. Keep the Proton version, kernel and Radeon driver with the result.
+
+The [AMD Linux fork](https://github.com/ge9x0/gta6-linux) also reports gains
+from a Wine memory-view tree and a different way to pin GPU-visible memory.
+Those changes require their Wine and kernel setup. The Coastline command
+works with the existing prefix and leaves its configuration alone.
+
 ## Shader compiler crash with proton-cachyos
 
 | Proton | vkd3d-proton | What happened |

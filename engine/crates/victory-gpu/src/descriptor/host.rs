@@ -1094,6 +1094,29 @@ fn join(ranges: &mut Vec<(u64, u64)>) {
     });
 }
 
+const BAKE_WRITE_LIMIT: usize = 1 << 14;
+
+/// Keeps every write covered until the next bake, with a bounded range count.
+fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>) {
+    kept.extend(ranges);
+    if kept.len() <= 256 {
+        return;
+    }
+    join(kept);
+    if kept.len() <= BAKE_WRITE_LIMIT {
+        return;
+    }
+    // Over-invalidate neighbouring gaps when necessary. Every earlier write
+    // still overlaps a retained range, even when streaming spans many batches.
+    let len = kept.len();
+    let group_size = len.div_ceil(BAKE_WRITE_LIMIT);
+    for (index, first) in (0..len).step_by(group_size).enumerate() {
+        let last = (first + group_size).min(len) - 1;
+        kept[index] = (kept[first].0, kept[last].1);
+    }
+    kept.truncate(len.div_ceil(group_size));
+}
+
 /// Frames for which a slot a draw read through a table counts as a table's
 /// slot ([`HostHeap::tabled`]).
 const TABLED_FRAMES: u64 = 240;
@@ -2672,16 +2695,7 @@ impl HostHeap {
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
-            }
+            retain_bake_writes(&mut BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()), ranges);
         }
         made_due
     }
@@ -7189,6 +7203,28 @@ pub(crate) fn list_views() -> bool {
 #[cfg(test)]
 mod bake_flip_tests {
     use super::*;
+
+    #[test]
+    fn bake_retains_write_coverage_across_streaming_batches() {
+        let mut kept = Vec::new();
+        let mut written = Vec::new();
+        for batch in (0..3).rev() {
+            let changes: Vec<_> = (0..BAKE_WRITE_LIMIT as u64 + 41)
+                .map(|n| {
+                    let start = n * 64 + batch * 8;
+                    (start, start + 4)
+                })
+                .collect();
+            written.extend_from_slice(&changes);
+            retain_bake_writes(&mut kept, changes);
+            assert!(kept.len() <= BAKE_WRITE_LIMIT);
+            assert!(kept.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+            for &(start, end) in &written {
+                let i = kept.partition_point(|range| range.1 <= start);
+                assert!(kept.get(i).is_some_and(|&(lo, hi)| lo <= start && hi >= end));
+            }
+        }
+    }
 
     #[test]
     fn failed_one_shot_conversions_remain_due_after_staging_is_released() {

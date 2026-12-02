@@ -164,19 +164,17 @@ fn parse(line: &str) -> Option<Words> {
     given.next().is_none().then_some(words)
 }
 
-/// The list's file, open for this process alone (others wait in their own
-/// call of this), or `None` without a folder or after ten seconds.
-fn open_alone() -> Option<std::fs::File> {
+/// The list's file, open exclusively. Only contention merits a retry.
+fn open_alone(dir: &std::path::Path) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let dir = DIR.get()?;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
     let _ = std::fs::create_dir_all(dir);
     let began = Instant::now();
     loop {
         match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(FILE)) {
             Ok(file) => return Some(file),
-            Err(e) if began.elapsed() < Duration::from_secs(10) => {
-                // (32: another process has it open.)
-                let _ = e;
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
+                && began.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
@@ -193,7 +191,7 @@ fn open_alone() -> Option<std::fs::File> {
 fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
-    let mut file = open_alone();
+    let mut file = DIR.get().and_then(|dir| open_alone(dir));
     let mut listed = String::new();
     if let Some(file) = &mut file {
         let _ = file.read_to_string(&mut listed);
@@ -283,5 +281,14 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn invalid_sampler_path_does_not_wait_for_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        let started = Instant::now();
+        assert!(open_alone(dir.path()).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

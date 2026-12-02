@@ -369,6 +369,9 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Check and time Windows memory write tracking without loading a title.
+    #[cfg(windows)]
+    CheckWriteWatch,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -444,6 +447,12 @@ fn main() -> Result<()> {
     }
     victory_core::logging::init("info");
     match cli.command {
+        #[cfg(windows)]
+        Command::CheckWriteWatch => {
+            victory_hle::modules::xmem::write_watch_probe::run()
+                .map_err(anyhow::Error::from)
+                .map_err(|error| error.context("checking host write watch"))
+        }
         Command::Inspect {
             file,
             imports,

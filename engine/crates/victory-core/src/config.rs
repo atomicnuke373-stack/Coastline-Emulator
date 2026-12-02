@@ -152,13 +152,17 @@ pub fn home_override() -> Option<PathBuf> {
 /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
 /// `VICTORY_HOME/<name>`.
 fn default_dir(name: &str) -> Result<PathBuf> {
-    if let Some(home) = home_override() {
+    default_dir_from(name, |key| std::env::var_os(key))
+}
+
+fn default_dir_from(name: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<PathBuf> {
+    let env_path = |key: &str| env(key).filter(|path| !path.is_empty()).map(PathBuf::from);
+    if let Some(home) = env_path("VICTORY_HOME") {
         return Ok(home.join(name));
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    let base = env_path("LOCALAPPDATA")
+        .or_else(|| env_path("XDG_CACHE_HOME"))
+        .or_else(|| env_path("HOME").map(|h| h.join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }
@@ -190,6 +194,20 @@ mod tests {
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
+    }
+
+    #[test]
+    fn empty_cache_roots_fall_back_to_a_set_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let env = |key: &str| match key {
+            "VICTORY_HOME" | "LOCALAPPDATA" | "XDG_CACHE_HOME" => Some(OsString::new()),
+            "HOME" => Some(root.path().as_os_str().to_owned()),
+            _ => None,
+        };
+        let expected = root.path().join(".cache").join("victory");
+        assert_eq!(default_dir_from("cache", env).unwrap(), expected.join("cache"));
+        assert_eq!(default_dir_from("data", env).unwrap(), expected.join("data"));
+        assert!(default_dir_from("cache", |_| Some(OsString::new())).is_err());
     }
 
     #[test]

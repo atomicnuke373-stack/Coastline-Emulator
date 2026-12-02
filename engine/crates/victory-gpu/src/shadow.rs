@@ -1341,8 +1341,7 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
-/// before).
+/// The maximum number of idle snapshot buffers (`VICTORY_SNAPSHOT_POOL`).
 ///
 /// A frame gives some 330 ranges of copies in the PC's memory to shaders, and
 /// most are of copies of their own; with two or three frames in the air eight
@@ -1355,24 +1354,56 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+/// A cap for idle buffers during a sample of host memory pressure.
+fn snapshot_pressure_budget() -> Option<usize> {
+    if crate::residency::critical_commit() {
+        Some(0)
+    } else if crate::residency::pressured() {
+        Some(32 << 20)
+    } else {
+        None
+    }
+}
+
+fn trim_snapshot_pool(
+    pool: &mut Vec<Vec<u8>>,
+    limit: usize,
+    mut remaining: usize,
+    allow_oversize: bool,
+) -> Vec<Vec<u8>> {
+    if remaining == 0 || limit == 0 {
+        return std::mem::take(pool);
+    }
+    if pool.len() <= limit && pool.iter().map(Vec::capacity).sum::<usize>() <= remaining {
+        return Vec::new();
+    }
+    pool.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let mut kept = 0;
+    for i in 0..pool.len() {
+        if kept == limit {
             break;
         }
+        let size = pool[i].capacity();
+        if size > remaining && !(kept == 0 && allow_oversize) {
+            continue;
+        }
+        remaining = remaining.saturating_sub(size);
+        pool.swap(kept, i);
         kept += 1;
     }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
+    pool.split_off(kept)
+}
+
+/// Applies the pressure cap when work completes, so returns cannot refill
+/// the pool between the submission sweeps.
+fn give_back(v: Vec<u8>) {
+    let budget = snapshot_pressure_budget();
+    let limited = crate::residency::limited_host_ram();
+    let cap = budget.unwrap_or(if limited { 128 << 20 } else { 512 << 20 });
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.push(v);
+    let gone = trim_snapshot_pool(&mut pool, snapshots_kept(), cap, budget.is_none() && !limited);
+    // Releasing large allocations can take milliseconds.
     drop(pool);
     drop(gone);
 }
@@ -3251,6 +3282,12 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    if let Some(cap) = snapshot_pressure_budget() {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = trim_snapshot_pool(&mut pool, snapshots_kept(), cap, false);
+        drop(pool);
+        drop(gone);
+    }
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -6161,6 +6198,23 @@ mod window_tests {
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, wc_bar_eligible, window_of,
     };
+
+    #[test]
+    fn idle_snapshot_pool_keeps_only_buffers_that_fit_under_pressure() {
+        use super::trim_snapshot_pool;
+
+        let mut pool: Vec<_> = [8, 24, 40, 64].into_iter().map(Vec::with_capacity).collect();
+        let gone = trim_snapshot_pool(&mut pool, 4, 32, false);
+        assert_eq!(pool.iter().map(Vec::capacity).collect::<Vec<_>>(), [24, 8]);
+        assert_eq!(gone.len(), 2);
+        pool.push(Vec::with_capacity(64));
+        assert_eq!(trim_snapshot_pool(&mut pool, 4, 0, false).len(), 3);
+        assert!(pool.is_empty());
+
+        pool.extend([8, 64].into_iter().map(Vec::with_capacity));
+        assert_eq!(trim_snapshot_pool(&mut pool, 4, 32, true).len(), 1);
+        assert_eq!(pool[0].capacity(), 64);
+    }
 
     #[test]
     fn mapped_wc_buffers_preserve_the_existing_readback_policy() {

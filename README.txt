@@ -1,11 +1,18 @@
-COASTLINE EMULATOR — V6 PORTWATCH PREVIEW
+COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 2
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
 
-PORTWATCH PREVIEW - 2 DECEMBER 2026
+PORTWATCH PREVIEW 2 - 2 DECEMBER 2026
+Texture bakes keep every pending write covered. Idle CPU snapshots are bounded
+under memory pressure. Shader preparation can fall back immediately when its
+static-sampler cache path cannot be opened. Use engine\victory.exe
+check-write-watch to check the host's page tracking without loading a title.
+See CHANGELOG.txt for details.
+
+PORTWATCH PREVIEW 1 - 2 DECEMBER 2026
 Ordinary Play can defer a final stalled pipeline after 30 seconds once all
 worker batches have been assigned. It remains eligible for compilation in
 gameplay or on the next preparation pass. Explicit full preparation keeps

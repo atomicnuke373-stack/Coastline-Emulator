@@ -395,7 +395,10 @@ pub(crate) fn round_mark() -> u64 {
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
-    let (from, to) = (at as u64, at as u64 + len as u64);
+    if len == 0 {
+        return false;
+    }
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
@@ -2109,6 +2112,23 @@ mod tests {
             ),
             5..5
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_heap_checks_empty_and_overflowing_ranges() {
+        let mut memory = vec![0u8; 64 * 32];
+        let at = memory.as_mut_ptr() as usize;
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 64, flags: SHADER_VISIBLE, nodes: 1 };
+        let mut heap = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: at as u64, size: 64 * 32 }, &mut heap), S_OK);
+        let inside = at + 32;
+        assert!(in_shader_heap(inside, 1));
+        assert!(!in_shader_heap(inside, 0));
+        assert!(!in_shader_heap(at, 0));
+        assert!(in_shader_heap(inside, usize::MAX));
+        assert!(!in_shader_heap(usize::MAX, 1));
+        assert_eq!(release(heap), 0);
     }
 
     #[test]

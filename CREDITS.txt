@@ -54,6 +54,20 @@ https://github.com/Lumice/victory-linux/commit/d4f53f32
 https://github.com/DoubleGhosty/cool_fox/commit/2c7a83fd
 https://github.com/lobomfz/VIctory-xmem/commit/7df1fdd1
 
+PortWatch Preview 2 references
+Texture bake coverage and descriptor ranges via ProjectLeonida/mandy:
+https://github.com/ProjectLeonida/mandy/pull/3048
+https://github.com/ProjectLeonida/mandy/pull/3045
+Idle CPU snapshots from Vesper:
+https://github.com/monte-alt/vesper/commit/e5759a863
+Cache handling and submission ordering from MiniVI:
+https://github.com/Androtim/MiniVI/commit/baf967fc8
+https://github.com/Androtim/MiniVI/commit/1c72a90c5
+https://github.com/Androtim/MiniVI/commit/1c717e67b
+Write-watch diagnostics inspired by ProjectLeonida/mandy and ge9x0/gta6-linux:
+https://github.com/ProjectLeonida/mandy/pull/3100
+https://github.com/ge9x0/gta6-linux
+
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is
 not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.
