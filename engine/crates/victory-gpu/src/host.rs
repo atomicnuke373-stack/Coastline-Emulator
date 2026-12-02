@@ -7454,7 +7454,7 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
-            if crate::pool::on() && *first_upload {
+            if copy.pooled && *first_upload {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -7523,6 +7523,9 @@ impl HostList {
         };
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        for (upload, _) in uploads {
+            upload.note_recorded();
         }
         list.cast().ok()
     }

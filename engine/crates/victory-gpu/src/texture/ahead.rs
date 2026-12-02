@@ -333,7 +333,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        if job.staging.note_held() {
+            job.copy.note_first_upload(u64::MAX);
+        }
         job.copy.ahead.store(DONE, Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }

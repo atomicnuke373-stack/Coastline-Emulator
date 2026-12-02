@@ -345,10 +345,11 @@ fn check_readback(
     expected: &[u8],
 ) {
     let list = host.new_list().expect("upload command list");
+    let copy = crate::resource::made_copy(object).expect("the fixture's host copy");
     super::record_upload(
         &list,
         object,
-        texture,
+        &copy,
         staging,
         &staging.buffer,
         staging.base,

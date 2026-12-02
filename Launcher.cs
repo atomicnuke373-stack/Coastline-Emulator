@@ -474,7 +474,7 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — V6 PortWatch Preview 2\n\nSunset launcher with original generated artwork.\nTexture and shader correctness changes on the 0.1.4 base.\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — V6 PortWatch Preview 3\n\nSunset launcher with original generated artwork.\nTexture and shader correctness changes on the 0.1.4 base.\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }

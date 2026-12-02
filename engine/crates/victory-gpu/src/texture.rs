@@ -824,7 +824,6 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    let texture = &copy.texture;
     if !ahead::listed(&copy) {
         // A submitted background copy still owns this texture until its
         // GPU completion is proven. Keep the request retryable without
@@ -894,7 +893,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             return;
         };
         accepted();
-        record_upload(list, resource, texture, &staging, &source, 0);
+        record_upload(list, resource, &copy, &staging, &source, 0);
+        list.defer_host(move || copy.note_first_upload(crate::host::submissions().0));
         staging.uploaded.store(true, Relaxed);
         return;
     }
@@ -935,7 +935,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
-    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    record_upload(list, resource, &copy, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -945,12 +945,6 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
         });
-    }
-    // A host copy that took the place of one with fewer levels: the slots
-    // that show that one are made again once this upload has run.
-    if staging.first == staging.level0 && copy.grown.swap(false, Relaxed) {
-        let start = staging.memory as u64;
-        list.defer_host(move || crate::descriptor::host::levels_changed_after(start));
     }
     let noted = staging.clone();
     // Levels on demand (`crate::tiles`): after the check below, in the
@@ -964,11 +958,18 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
         // Then what the list's copy puts in the host copy is known.
-        list.defer_host_after_textures(move || noted.note_held());
+        list.defer_host_after_textures(move || {
+            if noted.note_held() {
+                noted.note_recorded_copy(&copy);
+            }
+        });
         return;
     };
     list.defer_texture(staging.clone());
     list.defer_host_after_textures(move || {
+        if copy.grown.load(Relaxed) && staging.accepted_hash().is_some() {
+            staging.note_recorded_copy(&copy);
+        }
         let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
@@ -1046,11 +1047,6 @@ impl PreludeUpload {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
-        // A host copy that took the place of one with fewer levels: the slots
-        // that show that one are made again once this upload has run.
-        if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
-            crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
-        }
         // Levels on demand (`crate::tiles`): the held levels the staging
         // buffer holds as the title's are given the card's memory before the
         // prelude copies into them; else what the host copy now holds is
@@ -1065,9 +1061,20 @@ impl PreludeUpload {
                     crate::descriptor::host::levels_waiting(self.staging.memory as u64);
                 }
             }
-            None => self.staging.note_held(),
+            None => {
+                self.staging.note_held();
+            }
         }
         Some(first_upload)
+    }
+
+    /// Called only after the prelude that contains this copy was recorded.
+    pub(crate) fn note_recorded(&self) {
+        if (self.copy.pooled || self.copy.grown.load(std::sync::atomic::Ordering::Relaxed))
+            && self.staging.accepted_hash().is_some()
+        {
+            self.staging.note_recorded_copy(&self.copy);
+        }
     }
 
     /// Records the copy of the staging buffer into the host texture on
@@ -1105,16 +1112,17 @@ impl PreludeUpload {
 fn record_upload(
     list: &HostList,
     resource: This,
-    texture: &ID3D12Resource,
+    copy: &crate::resource::HostTexture,
     staging: &Staging,
     source: &ID3D12Resource,
     base: u64,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
+    let texture = &copy.texture;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    if copy.pooled && !staging.uploaded.load(Relaxed) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1446,15 +1454,27 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
-    /// The host copy holds what the staging buffer was filled from
-    /// ([`unchanged`]).
-    fn note_held(&self) {
+    fn accepted_hash(&self) -> Option<Digest> {
         let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         // A pending retry can be about mip ownership rather than changed
         // source bytes. Do not let `unchanged` skip it merely on its old hash.
-        let hash = (!last.content.retry_pending()).then(|| last.content.hash()).flatten();
-        drop(last);
+        (!last.content.retry_pending()).then(|| last.content.hash()).flatten()
+    }
+
+    /// Record which pixels the staging buffer supplied to the host copy.
+    fn note_held(&self) -> bool {
+        let hash = self.accepted_hash();
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        hash.is_some()
+    }
+
+    /// An upload with accepted staging bytes has been recorded. Views of
+    /// a smaller copy wait for the larger copy's actual submission.
+    fn note_recorded_copy(&self, copy: &crate::resource::HostTexture) {
+        copy.note_first_upload(crate::host::submissions().0);
+        if self.first == self.level0 && copy.grown.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            crate::descriptor::host::levels_changed_after(self.memory as u64);
+        }
     }
 
     /// Detiles the texture memory into the staging buffer if it changed

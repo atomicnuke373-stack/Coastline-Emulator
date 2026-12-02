@@ -1260,6 +1260,11 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// This host allocation came from a reusable placed-texture heap.
+    pub(crate) pooled: bool,
+    /// First copy of valid pixels into a pooled allocation. Zero means no
+    /// such copy is queued. MAX means a separate copy queue finished it.
+    first_upload: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1749,7 +1754,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
-                .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+                .and_then(|((t, _), host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
@@ -1774,7 +1779,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
         };
-        let Some(texture) = texture else {
+        let Some((texture, pooled)) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1795,6 +1800,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.pooled = pooled;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2830,6 +2836,22 @@ impl HostTexture {
         self.flags
     }
 
+    pub(crate) fn note_first_upload(&self, submission: u64) {
+        if self.pooled {
+            use std::sync::atomic::Ordering::{Relaxed, Release};
+            debug_assert_ne!(submission, 0);
+            let _ = self.first_upload.compare_exchange(0, submission, Release, Relaxed);
+        }
+    }
+
+    pub(crate) fn upload_wait(&self, finished: u64) -> Option<u64> {
+        if !self.pooled {
+            return None;
+        }
+        let sent = self.first_upload.load(std::sync::atomic::Ordering::Acquire);
+        (sent != u64::MAX && (sent == 0 || sent > finished)).then_some(sent)
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -2848,6 +2870,8 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            pooled: false,
+            first_upload: Default::default(),
             flags,
         }
     }
@@ -2873,6 +2897,8 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            pooled: false,
+            first_upload: Default::default(),
             flags,
         }
     }
@@ -2962,7 +2988,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2974,7 +3000,7 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3049,7 +3075,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3101,7 +3127,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|texture| (texture, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made

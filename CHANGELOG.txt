@@ -1,3 +1,13 @@
+COASTLINE V6 PORTWATCH PREVIEW 3 - 2 DECEMBER 2026
+
+- Keep the previous compatible texture in a shared slot until the replacement
+  has a valid upload and the GPU finishes it. If the first conversion cannot
+  supply pixels, leave the slot eligible for another streaming attempt.
+- Keep views of smaller mip chains until the larger copy's upload can supply
+  valid pixels.
+- Emit texture aliasing barriers for pool allocations that can reuse heap
+  ranges. Ordinary committed texture uploads skip this barrier.
+
 COASTLINE V6 PORTWATCH PREVIEW 2 - 2 DECEMBER 2026
 
 - Preserve all streamed texture writes for the next one-shot bake when

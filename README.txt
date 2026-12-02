@@ -1,9 +1,15 @@
-COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 2
+COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 3
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
+
+PORTWATCH PREVIEW 3 - 2 DECEMBER 2026
+Shared descriptor slots keep the previous compatible texture until a pooled
+replacement has a valid completed upload. Sharper mip chains become visible
+after their upload. The engine skips a redundant barrier on ordinary committed
+texture uploads. BUILD-INFO.txt lists the hardware and software tests.
 
 PORTWATCH PREVIEW 2 - 2 DECEMBER 2026
 Texture bakes keep every pending write covered. Idle CPU snapshots are bounded

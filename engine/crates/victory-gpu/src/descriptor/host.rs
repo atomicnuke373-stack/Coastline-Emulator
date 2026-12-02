@@ -371,11 +371,8 @@ static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, 
 /// Slots held back by [`show_new_later`] since the start.
 pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The submissions begun when the host texture `view` shows was made, if
-/// one begun before that may still run (`crate::pool::begun_before`). The
-/// host texture is made here if it is not yet, as [`make`] would.
-fn begun_before(view: &View) -> Option<u64> {
-    // (Resolved first: the texture made here, a moment ago, is the case.)
+/// The allocation a shared shader-resource descriptor would expose.
+fn shader_copy(view: &View, create: bool) -> Option<(crate::object::This, std::sync::Arc<crate::resource::HostTexture>)> {
     let shader = match view {
         View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
         View::Shader(..) => view.clone(),
@@ -384,8 +381,32 @@ fn begun_before(view: &View) -> Option<u64> {
     let View::Shader(resource, _) = shader else {
         return None;
     };
-    let texture = crate::resource::host_resource(resource as crate::object::This)?;
-    crate::pool::begun_before(texture)
+    let resource = resource as crate::object::This;
+    let copy = if create { crate::resource::host_copy(resource) } else { crate::resource::made_copy(resource) }?;
+    Some((resource, copy))
+}
+
+fn first_upload_wait(resource: crate::object::This, copy: &crate::resource::HostTexture, finished: u64) -> Option<u64> {
+    let wait = copy.upload_wait(finished)?;
+    // Some textures are filled through a GPU copy or alias. They need no
+    // CPU staging upload to become readable.
+    (!crate::texture::host_wrote(resource as usize)
+        && !crate::resource::is_aliased(resource)
+        && crate::resource::texture_memory(resource).is_some())
+        .then_some(wait)
+}
+
+/// Wait for older readers and the new texture's first valid upload before
+/// a shared slot can show a newly allocated piece of the texture pool.
+fn texture_publication_after(view: &View) -> Option<u64> {
+    let (resource, copy) = shader_copy(view, true)?;
+    let finished = crate::host::submissions().1;
+    match (crate::pool::begun_before(&copy.texture), first_upload_wait(resource, &copy, finished)) {
+        (Some(older), Some(upload)) => Some(older.max(upload)),
+        (Some(older), None) => Some(older),
+        (None, Some(upload)) => Some(upload.max(finished)),
+        (None, None) => None,
+    }
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -3195,6 +3216,7 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        let mut still_waiting = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -3222,6 +3244,21 @@ impl HostHeap {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
+            }
+            if show_new_later()
+                && let Some(upload) = shader_copy(&view, false)
+                    .and_then(|(resource, copy)| first_upload_wait(resource, &copy, finished))
+            {
+                if upload > finished {
+                    still_waiting.push(Flip { after: upload, ..f });
+                } else {
+                    // The upload was refused, cancelled, or staged only a
+                    // fallback. Keep the old slot and ask the texture pass
+                    // to retry once more of the source can be read.
+                    let frame = crate::frame::current();
+                    self.queue(super::queue_site::MADE_DUE).changed(f.index, frame, frame.saturating_add(1));
+                }
+                continue;
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
@@ -3254,6 +3291,9 @@ impl HostHeap {
                     flipped += 1;
                 }
             }
+        }
+        if !still_waiting.is_empty() {
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(still_waiting);
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
@@ -4180,9 +4220,10 @@ impl HostHeap {
             // new view when they have all run.
             if !later
                 && !self.sampler
+                && !crate::texture::BAKING.get()
                 && show_new_later()
                 && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
+                && let Some(after) = texture_publication_after(&view)
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
@@ -7380,6 +7421,82 @@ mod bake_flip_tests {
         assert_eq!(heap.texture_slots_flip(), 0);
         assert_eq!(heap.made.get(index), Some(replacement));
         println!("Coastline stale descriptor upload-key fixture passed.");
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device, VICTORY_TEXTURE_POOL=1 and VICTORY_SHOW_NEW_LATER=1"]
+    fn pooled_texture_replacement_keeps_the_previous_slot_until_upload() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, release};
+        use crate::object::S_OK;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+        assert!(crate::pool::on() && show_new_later());
+        let device = host().expect("required D3D12 device");
+        let host_heap = HostHeap::new(false, 2).expect("host view heap");
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+        let extended = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 2, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let heap = crate::descriptor::heap(raw);
+        let handle = heap.handle(0).unwrap();
+        let retained_handle = heap.handle(1).unwrap();
+
+        const TEXTURE_BYTES: usize = 64 * 64 * 4;
+        // SAFETY: create a private region containing two synthetic textures.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), 2 * TEXTURE_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!memory.is_null());
+        // SAFETY: both halves of the private allocation are committed.
+        unsafe {
+            std::ptr::write_bytes(memory, 0x2d, TEXTURE_BYTES);
+            std::ptr::write_bytes(memory.add(TEXTURE_BYTES), 0xab, TEXTURE_BYTES);
+        }
+        let view = |address: u64| {
+            let mut desc = [0; 16];
+            (desc[0], desc[1], desc[2], desc[5]) = (28, 4, 5768, 1);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 1, 0, 0], desc)
+        };
+        let old = view(memory as u64);
+        let new = view(memory.wrapping_add(TEXTURE_BYTES) as u64);
+        let (old_resource, old_copy) = shader_copy(&old, true).expect("old host texture");
+        assert!(old_copy.pooled);
+        let upload = device.new_list().expect("first upload list");
+        crate::texture::upload_from(&upload, old_resource, 0);
+        upload.close();
+        device.execute_sync_internal(&upload);
+        assert_eq!(old_copy.upload_wait(crate::host::submissions().1), None);
+
+        crate::descriptor::record(retained_handle, old.clone());
+        crate::descriptor::record(handle, old);
+        host_heap.mirror(0, handle, true).expect("initial shared view");
+        let old_key = record_key(handle);
+        assert_eq!(host_heap.made.get(0), Some(old_key));
+
+        crate::descriptor::record(handle, new.clone());
+        let new_key = record_key(handle);
+        host_heap.mirror(0, handle, true).expect("replacement shared view");
+        let (new_resource, new_copy) = shader_copy(&new, false).expect("new host texture");
+        assert!(new_copy.pooled);
+        assert_eq!(new_copy.upload_wait(crate::host::submissions().1), Some(0));
+        assert_eq!(host_heap.texture_slots_flip(), 0);
+        assert_eq!(host_heap.made.get(0), Some(old_key), "an unfilled replacement must not evict the old view");
+
+        let upload = device.new_list().expect("replacement upload list");
+        crate::texture::upload_from(&upload, new_resource, 0);
+        host_heap.texture_slot_flip(&upload, 0, handle, new_key);
+        upload.close();
+        device.execute_sync_internal(&upload);
+        assert_eq!(new_copy.upload_wait(crate::host::submissions().1), None);
+        assert_eq!(host_heap.texture_slots_flip(), 1);
+        assert_eq!(host_heap.made.get(0), Some(new_key));
+        release(raw);
+        // SAFETY: both uploads are finished. This isolated fixture now ends.
+        assert_ne!(unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) }, 0);
+        println!("The shared descriptor held its previous texture until the replacement copy completed.");
     }
 
     #[test]

@@ -29,7 +29,7 @@ function Invoke-RequiredSuite {
 }
 
 $saved = @{}
-foreach ($name in @('VICTORY_D3D12_WARP','VICTORY_WARP','VICTORY_HELD_LEVELS','VICTORY_LEVELS_ON_DEMAND','VICTORY_TEXTURE_POOL','VICTORY_WIDE_REFRESH','VICTORY_WIDE_TEXTURES','VICTORY_PRELUDE_UPLOADS','VICTORY_REFRESH_AHEAD','COASTLINE_REQUIRE_GPU_FIXTURES')) {
+foreach ($name in @('VICTORY_D3D12_WARP','VICTORY_WARP','VICTORY_HELD_LEVELS','VICTORY_LEVELS_ON_DEMAND','VICTORY_TEXTURE_POOL','VICTORY_WIDE_REFRESH','VICTORY_WIDE_TEXTURES','VICTORY_PRELUDE_UPLOADS','VICTORY_REFRESH_AHEAD','VICTORY_SHOW_NEW_LATER','VICTORY_KEEP_SHOWN','VICTORY_TEXTURE_NO_WAIT','COASTLINE_REQUIRE_GPU_FIXTURES')) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 Push-Location (Join-Path $root 'engine')
@@ -94,6 +94,15 @@ try {
     $env:VICTORY_PRELUDE_UPLOADS = '0'
     $test = 'texture::stream_tests::announced_sparse_texture_refresh_is_immediate'
     Invoke-RequiredSuite 'victory-gpu' $test @($test) -Gpu -Ignored
+    $env:VICTORY_LEVELS_ON_DEMAND = '0'
+    $env:VICTORY_SHOW_NEW_LATER = '1'
+    $env:VICTORY_KEEP_SHOWN = '1'
+    $env:VICTORY_TEXTURE_NO_WAIT = '0'
+    $test = 'descriptor::host::bake_flip_tests::pooled_texture_replacement_keeps_the_previous_slot_until_upload'
+    foreach ($prelude in @('0','1')) {
+        $env:VICTORY_PRELUDE_UPLOADS = $prelude
+        Invoke-RequiredSuite 'victory-gpu' $test @($test) -Gpu -Ignored
+    }
     Write-Output 'Coastline recovered runtime and required-device rendering regressions passed.'
 } finally {
     Pop-Location

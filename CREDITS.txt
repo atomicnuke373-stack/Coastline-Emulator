@@ -68,6 +68,12 @@ Write-watch diagnostics inspired by ProjectLeonida/mandy and ge9x0/gta6-linux:
 https://github.com/ProjectLeonida/mandy/pull/3100
 https://github.com/ge9x0/gta6-linux
 
+PortWatch Preview 3 references
+Wait for real pooled texture upload completion from MiniVI:
+https://github.com/Androtim/MiniVI/commit/73f4cc870
+Use aliasing barriers only for pooled uploads, after ReVIctory:
+https://github.com/ReTerryDavis/ReVIctory/commit/da9a8083d
+
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is
 not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.
