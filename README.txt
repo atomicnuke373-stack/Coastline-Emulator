@@ -1,9 +1,14 @@
-COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 5
+COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 6
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
+
+PORTWATCH PREVIEW 6 - 2 DECEMBER 2026
+Shader workers seek directly to their assigned catalogue records.
+Large GPU copy batches use a byte-range index to preserve dependencies.
+Concurrent allocations can share a GPU mapping barrier.
 
 PORTWATCH PREVIEW 5 - 2 DECEMBER 2026
 Repeat shader scans reuse a local index of source ranges. New and changed

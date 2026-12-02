@@ -1,3 +1,14 @@
+COASTLINE V6 PORTWATCH PREVIEW 6 - 2 DECEMBER 2026
+
+- Shader preparation indexes the existing pipeline catalogue once per run.
+  Workers seek to their assigned records and load only the shaders those
+  pipelines reference. Each batch still runs in its own process.
+- Large batches of GPU copies track earlier readers and writers by byte
+  range. The resulting copy levels preserve the existing dependencies.
+- Concurrent resource allocations can share a GPU mapping barrier. Each
+  group contains only allocations already ready to be checked when the
+  barrier begins.
+
 COASTLINE V6 PORTWATCH PREVIEW 5 - 2 DECEMBER 2026
 
 - Repeat shader scans reuse the recorded byte ranges for unchanged files.

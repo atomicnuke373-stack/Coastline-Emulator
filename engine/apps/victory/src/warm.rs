@@ -83,11 +83,25 @@ fn pipeline_batches(pipelines: &[usize], workers: usize) -> Vec<&[usize]> {
     }).collect()
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, launch_preparation: bool) -> Result<()> {
+/// The OS removes the index when the last handle closes, even if the
+/// launcher cancels the preparation tree.
+fn worker_index(dir: &Path, catalogue: &known::PreparationCatalogue) -> Result<tempfile::NamedTempFile> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+    let mut file = tempfile::Builder::new().prefix(".warm-index-").make_in(dir, |path| {
+        std::fs::File::options()
+            .read(true).write(true).create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)
+    })?;
+    let shaders = catalogue.write_worker_index(dir, std::io::BufWriter::new(file.as_file_mut()))?;
+    println!("shader catalogue: worker index ready, {shaders} shader locations");
+    Ok(file)
+}
+
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, launch_preparation: bool) -> Result<()> {
     let dir = folder()?;
-    if let Some(these) = these {
-        return make(&dir, &these);
-    }
     // Every replacement compiler uses this run's original executable and
     // working directory. Do not depend on process-global cwd at each spawn.
     let launch = WorkerLaunch::capture()?;
@@ -103,7 +117,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let (fingerprint, card) = fingerprint();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
-    let keys = known::keys(&dir);
+    let catalogue = known::PreparationCatalogue::open(&dir)
+        .with_context(|| format!("opening pipeline catalogue {}", dir.display()))?;
+    let keys = catalogue.keys();
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let done = recorded(&listed, &fingerprint);
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
@@ -124,6 +140,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     println!("shader worker launch: executable={:?}; working_directory={:?}; pipeline_cache={:?}",
         launch.executable, launch.working_directory, dir);
+    let index_file = if chunks.is_empty() || std::env::var_os("VICTORY_WARM_CATALOGUE_INDEX").is_some_and(|v| v == "0") {
+        None
+    } else {
+        match worker_index(&dir, &catalogue) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                eprintln!("shader catalogue index unavailable; reading the original catalogue: {error}");
+                None
+            }
+        }
+    };
+    drop(catalogue);
+    let index_path = index_file.as_ref().map(|file| file.path());
     let next = AtomicUsize::new(0);
     let worker_slots = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -145,7 +174,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         let mut rest = chunk;
                         while !rest.is_empty() && !stopped.load(Ordering::Relaxed) {
                             let tail = || launch_preparation && next.load(Ordering::Relaxed) >= chunks.len();
-                            let outcome = child(&launch, worker, batch + 1, rest, tail, |n, ms, there| {
+                            let outcome = child(&launch, worker, batch + 1, rest, index_path, tail, |n, ms, there| {
                                 if ms >= SLOW_MS {
                                     writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]).context("recording a slow pipeline")?;
                                 }
@@ -382,12 +411,16 @@ impl WorkerLaunch {
 /// Has a process make `these`; a shader crash is contained, but process or
 /// protocol failures propagate so the launcher does not start after a false
 /// preparation success.
-fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], tail: impl Fn() -> bool + Sync, each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
+fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], index: Option<&Path>, tail: impl Fn() -> bool + Sync, each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let mut command = launch.command();
-    command.args(["warm", "--these", &list.join(",")])
+    command.args(["warm", "--these", &list.join(",")]);
+    if let Some(path) = index {
+        command.arg("--catalogue-index").arg(path);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -516,6 +549,9 @@ fn supervise_child(
         let reported = (|| -> Result<()> {
             for line in BufReader::new(out).lines() {
                 let line = line.context("reading shader compiler worker output")?;
+                if let Some(reason) = line.strip_prefix("shader catalogue error: ") {
+                    anyhow::bail!("shader compiler could not read its catalogue: {reason}");
+                }
                 if let Some(event) = progress.line(&line)? {
                     let making_last = event == ChildEvent::Started && progress.completed + 1 == these.len();
                     *lock(&activity) = (Instant::now(), making_last);
@@ -567,12 +603,13 @@ fn supervise_child(
 }
 
 /// What such a process does.
-fn make(dir: &Path, these: &str) -> Result<()> {
+pub fn worker(these: &str, index: Option<&Path>) -> Result<()> {
+    let dir = folder()?;
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let mut report = |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -581,7 +618,15 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             // Whoever asked is gone.
             std::process::exit(1);
         }
-    });
+    };
+    if let Some(index) = index {
+        if let Err(error) = known::make_indexed(&dir, index, &these, &mut report) {
+            let _ = writeln!(out, "shader catalogue error: {error}").and_then(|()| out.flush());
+            return Err(error.into());
+        }
+    } else {
+        known::make(&dir, &these, &mut report);
+    }
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)

@@ -298,6 +298,8 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        #[arg(long, hide = true, requires = "these")]
+        catalogue_index: Option<PathBuf>,
     },
     /// Preload: `shaders` and then `warm` over the title's folder, and the
     /// pipelines a run makes while it loads stored in the pipeline library
@@ -496,8 +498,12 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, full_scan } => translate::precompile(paths, jobs, full_scan),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, launch_preparation, these } =>
-            warm::run(jobs, limit, again, used, these, launch_preparation),
+        Command::Warm { jobs, limit, again, used, launch_preparation, these, catalogue_index } => {
+            if let Some(these) = these {
+                return warm::worker(&these, catalogue_index.as_deref());
+            }
+            warm::run(jobs, limit, again, used, launch_preparation)
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -509,7 +515,7 @@ fn main() -> Result<()> {
             }
             play::explain_preload();
             translate::precompile(paths, jobs, false)?;
-            warm::run(jobs, None, false, false, None, false)?;
+            warm::run(jobs, None, false, false, false)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]

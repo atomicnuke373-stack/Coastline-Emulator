@@ -7,6 +7,8 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+mod range_levels;
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -453,7 +455,10 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
-    Ok(order_levels(does, &order, cache_levels()))
+    if written.is_empty() {
+        return Ok(order.into_iter().map(|n| (n, 0)).collect());
+    }
+    Ok(scheduled_levels(does, &order, cache_levels()))
 }
 
 /// A fill only reads, so another fill cannot change its dependency level.
@@ -462,6 +467,18 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
 fn cache_levels() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PLAN_CACHE").is_none_or(|v| v != "0"))
+}
+
+fn scheduled_levels(does: &[Does], order: &[usize], cache: bool) -> Vec<(usize, u32)> {
+    static INDEX: OnceLock<bool> = OnceLock::new();
+    if cache && *INDEX.get_or_init(|| std::env::var_os("VICTORY_CARD_PLAN_INDEX").is_none_or(|v| v != "0"))
+        && let Some(levels) = range_levels::plan(does, order)
+    {
+        #[cfg(feature = "diagnostics")]
+        INDEXED_PLANS.fetch_add(1, Ordering::Relaxed);
+        return levels;
+    }
+    order_levels(does, order, cache)
 }
 
 fn order_levels(does: &[Does], order: &[usize], cache: bool) -> Vec<(usize, u32)> {
@@ -1032,6 +1049,8 @@ fn noted(ops: &[Op]) {
 
 /// Why submissions were refused since the last line, and how often (few a frame: a list is enough).
 static REFUSALS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+static INDEXED_PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn count_refusal(why: &'static str) {
     let mut all = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1064,6 +1083,10 @@ pub(super) fn log(frames: f64) {
     );
     #[cfg(feature = "diagnostics")]
     {
+        let indexed = INDEXED_PLANS.swap(0, Ordering::Relaxed);
+        if indexed != 0 {
+            tracing::info!(indexed, "GPU copy plans ordered by byte range");
+        }
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut noted: Vec<_> = noted.into_iter().collect();
         noted.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.0));
