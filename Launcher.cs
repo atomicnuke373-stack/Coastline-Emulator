@@ -41,7 +41,7 @@ namespace Coastline
         public bool ShowStats;
         public string Revision = Guid.NewGuid().ToString("N");
         public static int ValidFps(int value) { return value >= 30 && value <= 240 ? value : 60; }
-        public static int ValidShaderWorkers(int value) { return value == 1 || value == 2 || value == 4 ? value : 2; }
+        public static int ValidShaderWorkers(int value) { return value == 1 || value == 2 || value == 4 || value == 6 || value == 8 ? value : 2; }
         public Preferences Copy() { return (Preferences)MemberwiseClone(); }
         public static Preferences Load(string root)
         {
@@ -474,7 +474,7 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — V6 PortWatch Preview 4\n\nSunset launcher with original generated artwork.\nTexture and shader correctness changes on the 0.1.4 base.\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — V6 PortWatch Preview 5\n\nIndexed shader scans, additional compiler workers, and a refreshed F1 menu.\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }
@@ -567,8 +567,9 @@ namespace Coastline
             Control<CheckBox>("LowMemory").IsChecked = draft.LowMemory;
             Control<CheckBox>("MouseKeyboard").IsChecked = Engine.MouseKeyboardEnabled(draft, root);
             Control<ComboBox>("ShaderCoverage").SelectedIndex = draft.PrepareAllShaders ? 0 : 1;
-            int workers = Preferences.ValidShaderWorkers(draft.ShaderWorkers);
-            Control<ComboBox>("ShaderWorkers").SelectedIndex = workers == 1 ? 0 : workers == 4 ? 2 : 1;
+            string workers = Preferences.ValidShaderWorkers(draft.ShaderWorkers).ToString(CultureInfo.InvariantCulture);
+            var workerOptions = Control<ComboBox>("ShaderWorkers");
+            workerOptions.SelectedItem = workerOptions.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == workers);
             Control<Slider>("FpsLimit").Value = Preferences.ValidFps(draft.FpsLimit);
             Text("FpsLimitLabel", Preferences.ValidFps(draft.FpsLimit).ToString(CultureInfo.InvariantCulture) + " FPS");
             Text("SettingsStatus", warning ?? "Saved settings apply at the next start. F1 marks the FPS line and stats panel as live."); RefreshDlss();
@@ -689,8 +690,9 @@ namespace Coastline
         }
         private int SelectedShaderWorkers()
         {
-            int selected = Control<ComboBox>("ShaderWorkers").SelectedIndex;
-            return selected == 0 ? 1 : selected == 2 ? 4 : 2;
+            var selected = Control<ComboBox>("ShaderWorkers").SelectedItem as ComboBoxItem;
+            int workers;
+            return selected != null && Int32.TryParse((string)selected.Tag, out workers) ? Preferences.ValidShaderWorkers(workers) : 2;
         }
         private async Task PrepareShaders(bool scanGameFiles = false)
         {
@@ -706,11 +708,12 @@ namespace Coastline
                 selected.MouseKeyboard = Control<CheckBox>("MouseKeyboard").IsChecked == true;
                 selected.FpsLimit = Preferences.ValidFps((int)Control<Slider>("FpsLimit").Value);
                 selected.ShaderWorkers = SelectedShaderWorkers();
+                bool fullScan = Control<CheckBox>("FullShaderScan").IsChecked == true;
                 var start = Engine.BuildStart(engine, selected, root, true);
                 if (!scanGameFiles && !ShaderPreparation.HasCachedPipelines(start, true)) { Text("SettingsStatus", "No recorded pipelines for this profile yet. Use Scan game files and prepare shaders, or play once to discover pipelines."); return; }
                 busy = true; shaderCancellation = new CancellationTokenSource();
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = false;
-                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "MouseKeyboard", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = false;
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "MouseKeyboard", "FpsLimit", "ShaderCoverage", "ShaderWorkers", "FullShaderScan" }) Control<Control>(name).IsEnabled = false;
                 Control<Button>(scanGameFiles ? "PrepareShaders" : "ScanShaders").IsEnabled = false;
                 Control<Button>(scanGameFiles ? "ScanShaders" : "PrepareShaders").Content = "Cancel preparation";
                 Text("SettingsStatus", (scanGameFiles ? "Scanning game files, then preparing recorded pipelines" : "Preparing all discovered shader pipelines")
@@ -718,7 +721,7 @@ namespace Coastline
                 string log = Path.Combine(root, "logs", (scanGameFiles ? "deep-shader-preparation-" : "shader-preparation-") + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
                 var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("SettingsStatus", line); });
                 int exit = scanGameFiles
-                    ? await ShaderPreparation.RunDeepAsync(start, Engine.BuildStart(engine, selected, root, true), log, progress, shaderCancellation.Token, selected.ShaderWorkers)
+                    ? await ShaderPreparation.RunDeepAsync(start, Engine.BuildStart(engine, selected, root, true), log, progress, shaderCancellation.Token, selected.ShaderWorkers, fullScan)
                     : await ShaderPreparation.RunAsync(start, log + ".log", progress, shaderCancellation.Token, true, selected.ShaderWorkers);
                 shaderCancellation.Token.ThrowIfCancellationRequested();
                 if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open logs for details.");
@@ -731,7 +734,7 @@ namespace Coastline
                 if (shaderCancellation != null) { shaderCancellation.Dispose(); shaderCancellation = null; }
                 busy = false;
                 foreach (string name in new [] { "DownloadDlss", "BrowseDlss", "BrowseGame", "Save", "Back" }) Control<Button>(name).IsEnabled = true;
-                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "MouseKeyboard", "FpsLimit", "ShaderCoverage", "ShaderWorkers" }) Control<Control>(name).IsEnabled = true;
+                foreach (string name in new [] { "Resolution", "Upscaling", "LowMemory", "MouseKeyboard", "FpsLimit", "ShaderCoverage", "ShaderWorkers", "FullShaderScan" }) Control<Control>(name).IsEnabled = true;
                 Control<Button>("PrepareShaders").IsEnabled = true;
                 Control<Button>("ScanShaders").IsEnabled = true;
                 Control<Button>("PrepareShaders").Content = "Prepare all discovered shaders";

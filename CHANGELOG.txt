@@ -1,3 +1,13 @@
+COASTLINE V6 PORTWATCH PREVIEW 5 - 2 DECEMBER 2026
+
+- Repeat shader scans reuse the recorded byte ranges for unchanged files.
+  New and changed files are searched automatically. A full rescan is available
+  in Settings. Discovered shaders still go through the current cache checks.
+- Settings offers 6 and 8 compiler workers. Small pipeline catalogues are
+  divided into balanced batches so several workers can prepare them at once.
+- The F1 panel has a coastal dusk palette, a sunset header, aligned values,
+  clearer Live and Restart indicators, and keyboard shortcut labels.
+
 COASTLINE V6 PORTWATCH PREVIEW 4 - 2 DECEMBER 2026
 
 - When the diffuse lighting resolve points at stencil, prefer the matching

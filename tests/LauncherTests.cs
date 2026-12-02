@@ -126,6 +126,13 @@ internal static class LauncherTests
         var warmed = DecodeProbe(File.ReadAllText(log + ".pipelines.log"));
         Check(scanned["ARGCOUNT"] == "4" && scanned["ARG0"] == "shaders" && scanned["ARG1"] == gameDir && scanned["ARG2"] == "--jobs" && scanned["ARG3"] == "4", "deep scan did not pass the explicit game folder and selected workers as separate arguments");
         Check(warmed["ARGCOUNT"] == "3" && warmed["ARG0"] == "warm" && warmed["ARG1"] == "--jobs" && warmed["ARG2"] == "4", "deep preparation did not warm the full catalogue after scanning");
+        string fullLog = Path.Combine(deepRoot,"full.log");
+        string fullTrace = Path.Combine(deepRoot,"full.trace");
+        Check(ShaderPreparation.RunDeepAsync(DeepProbe(probe,p,deepRoot,fullTrace),DeepProbe(probe,p,deepRoot,fullTrace),fullLog,null,CancellationToken.None,8,true).GetAwaiter().GetResult() == 0, "forced full scan failed");
+        var full = DecodeProbe(File.ReadAllText(fullLog + ".scan.log"));
+        var fullWarm = DecodeProbe(File.ReadAllText(fullLog + ".pipelines.log"));
+        Check(full["ARGCOUNT"] == "5" && full["ARG3"] == "8" && full["ARG4"] == "--full-scan", "full scan ignored the force setting or eight workers");
+        Check(fullWarm["ARGCOUNT"] == "3" && fullWarm["ARG2"] == "8", "full scan options leaked into the pipeline arguments");
         var play = Engine.BuildStart(probe,p,deepRoot,true);
         foreach (string key in new [] { "VICTORY_HOME", "VICTORY_GAME_DIR", "VICTORY_CACHE_DIR", "VICTORY_NATIVE_1440P", "VICTORY_WINDOWS_BAR_MB", "VICTORY_MENU_DLSS", "VICTORY_FIRSTLANE_PAIR" })
             Check(scanned[key] == play.EnvironmentVariables[key] && warmed[key] == play.EnvironmentVariables[key], "deep preparation diverged from gameplay setting " + key);
@@ -401,14 +408,14 @@ internal static class LauncherTests
                 Check(Preferences.Load(migration).FpsLimit == 60, "legacy or invalid FPS must use safe default");
             }
             string shaderMigration = Path.Combine(root, "shader-migration"); Directory.CreateDirectory(shaderMigration);
-            foreach (string setting in new [] { "", "<ShaderWorkers>0</ShaderWorkers>", "<ShaderWorkers>-1</ShaderWorkers>", "<ShaderWorkers>3</ShaderWorkers>", "<ShaderWorkers>8</ShaderWorkers>", "<ShaderWorkers>bad</ShaderWorkers>", "<ShaderWorkers>999999999999</ShaderWorkers>", "<PrepareAllShaders>bad</PrepareAllShaders>" })
+            foreach (string setting in new [] { "", "<ShaderWorkers>0</ShaderWorkers>", "<ShaderWorkers>-1</ShaderWorkers>", "<ShaderWorkers>3</ShaderWorkers>", "<ShaderWorkers>10</ShaderWorkers>", "<ShaderWorkers>bad</ShaderWorkers>", "<ShaderWorkers>999999999999</ShaderWorkers>", "<PrepareAllShaders>bad</PrepareAllShaders>" })
             {
                 File.WriteAllText(Path.Combine(shaderMigration,"settings.xml"), "<Coastline>"+setting+"</Coastline>");
                 var migrated = Preferences.Load(shaderMigration);
                 Check(migrated.PrepareAllShaders && migrated.ShaderWorkers == 2, "legacy or invalid shader settings must use full preparation and safe workers");
             }
             p.PrepareAllShaders = false;
-            foreach (int workers in new [] { 1, 2, 4 })
+            foreach (int workers in new [] { 1, 2, 4, 6, 8 })
             {
                 p.ShaderWorkers = workers; p.Save(root);
                 var selected = Preferences.Load(root);
@@ -426,6 +433,7 @@ internal static class LauncherTests
             Check(ShaderPreparation.DescribeProgress("1000 of 2785, 32 s") == "Processed 1000 of 2785 recorded pipelines · 32 seconds", "preparation progress must not count every processed pipeline as successfully prepared");
             Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3") == "Scanning game files · 12 files · 9 shaders ready (4 new, 5 reused) · 2 failed · 1 unreadable, 3 oversized files", "scan progress hid failures or confused new translations with cached work");
             Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3 corrupt=2") == "Scanning game files · 12 files · 9 shaders ready (4 new, 5 reused) · 2 failed · 1 unreadable, 3 oversized files · 2 corrupt records", "scan progress hid corrupt shader records");
+            Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3 corrupt=0 indexed=8 bytes_read=4096").EndsWith(" · 8 files reused from index"), "scan progress hid index reuse");
             Check(ShaderPreparation.DescribeProgress("7 prepared, 2 refused, 1 crashed; 10 of 12 processed in 4 s") == "Pipeline pass · 7 prepared · 2 refused · 1 compiler crashes · 10 of 12 processed", "preparation summary hid refused, crashed or unprocessed pipelines");
             Check(ShaderPreparation.DescribeProgress("shader hash aabbcc failed") == null, "raw shader diagnostics shown in UI");
             Check(!ShaderPreparation.HasCachedPipelines(warm), "empty shader cache was prepared");
@@ -445,7 +453,7 @@ internal static class LauncherTests
             Check(ShaderPreparation.RunAsync(allWarm,allLog,null,CancellationToken.None,true).GetAwaiter().GetResult()==0,"full catalogue process failed");
             Check(File.ReadAllText(allLog).Contains("ARGCOUNT=3") && !File.ReadAllText(allLog).Contains("ARG3="),"full catalogue was restricted to previously used pipelines");
             foreach (bool all in new [] { false, true })
-                foreach (int workers in new [] { 1, 2, 4, 3 })
+                foreach (int workers in new [] { 1, 2, 4, 6, 8, 3 })
                 {
                     string log = Path.Combine(root, "warm-workers-" + all + "-" + workers + ".log");
                     Check(ShaderPreparation.RunAsync(Engine.BuildStart(probe,p,root,true),log,null,CancellationToken.None,all,workers).GetAwaiter().GetResult() == 0, "selected-worker preparation failed");

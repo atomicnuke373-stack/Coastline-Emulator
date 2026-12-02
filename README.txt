@@ -1,9 +1,15 @@
-COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 4
+COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 5
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
+
+PORTWATCH PREVIEW 5 - 2 DECEMBER 2026
+Repeat shader scans reuse a local index of source ranges. New and changed
+files are searched, and found shaders are checked against the current cache.
+Settings can force a full rescan and offers 6 and 8 compiler workers.
+The F1 menu has a coastal dusk design and clearer keyboard prompts.
 
 PORTWATCH PREVIEW 4 - 2 DECEMBER 2026
 The diffuse lighting resolve can use the depth plane of the same texture
@@ -104,15 +110,17 @@ then prepares the full recorded pipeline catalogue. The scan can run before firs
 play and find translations that have not been recorded by gameplay. It does not
 invent unknown pipeline combinations or dynamically generated shaders. The scan
 and pipeline steps run as separate processes to release memory between steps.
-The current scanner recognizes DXBC and supported SGD5 records; it skips known
-media/texture extensions and files larger than 2 GiB. Failed translations and
-unreadable/oversized files are counted in its log. No shaders are downloaded.
+The scanner recognizes DXBC and supported SGD5 records. It skips known
+media/texture extensions and files larger than 2 GiB. For unchanged files of
+at least 64 KiB, repeat scans can read just the indexed shader ranges. Use Rescan
+unchanged files too to rebuild the index. Failed translations and unreadable or
+oversized files are counted in its log.
 
 Prepare all discovered shaders still offers a catalogue-only pass. Both actions
 use the same executable, resolution profile, adapter, cache and shader options as
-gameplay. Compiler workers can be 1, 2 or 4; 2 remains the default. More workers
-may finish sooner but consume more CPU and memory, without increasing discovery
-coverage. The actions use the settings shown without saving unrelated changes.
+gameplay. Compiler workers can be 1, 2, 4, 6 or 8. The default is two. Larger
+worker counts use more CPU and memory. The actions use the settings shown
+without saving unrelated changes.
 
 Cancel preparation stops the process tree and keeps completed compatible work.
 Cancelling automatic preparation also leaves the game stopped. Old pipeline

@@ -222,13 +222,14 @@ try {
         foreach ($test in @(
             'warm::tests::failed_records_only_apply_to_the_current_fingerprint',
             'warm::tests::selection_preserves_used_priority_and_resumes_successes',
+            'warm::tests::pipeline_batches_balance_small_catalogues_and_bound_large_batches',
             'warm::tests::child_protocol_requires_every_requested_completion',
             'warm::tests::child_protocol_rejects_wrong_order_and_invalid_records',
             'warm::tests::child_failure_without_an_active_pipeline_is_infrastructure_error',
             'warm::tests::missing_worker_executable_is_not_successful_preparation',
             'warm::tests::missing_worker_directory_reports_paths_without_completing_work',
             'warm::tests::replacement_workers_keep_the_captured_working_directory',
-            'warm::tests::replacement_workers_complete_repeated_batches_with_one_two_and_four_slots',
+            'warm::tests::replacement_workers_complete_repeated_batches_at_supported_counts',
             'warm::tests::real_worker_process_reports_only_observed_completions',
             'warm::tests::worker_without_output_pipe_is_not_successful_preparation',
             'warm::tests::completed_worker_notifies_watchdog_without_waiting_for_poll',
@@ -242,7 +243,9 @@ try {
             'translate::tests::shader_scan_counts_new_cached_and_failed_unique_containers',
             'translate::tests::shader_scan_cache_write_failure_is_not_counted_as_ready',
             'translate::tests::shader_scan_rejects_missing_roots_and_zero_workers',
-            'translate::tests::shader_scan_reports_locked_descendant_without_claiming_a_shader'
+            'translate::tests::shader_scan_reports_locked_descendant_without_claiming_a_shader',
+            'translate::tests::shader_scan_indexes_sparse_sources_and_rechecks_changed_files',
+            'translate::tests::shader_scan_index_retains_packed_and_raw_sources_far_apart'
         )) {
             if ($preloadLog -notmatch ('test ' + [regex]::Escape($test) + ' \.\.\. ok')) {
                 throw "The required preload regression did not pass: $test"

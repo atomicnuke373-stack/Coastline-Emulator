@@ -27,6 +27,12 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// Bytes the record parser needs, from the prefix through its payload.
+    /// An optional name before the prefix is not needed to unpack a shader.
+    pub fn file_range(&self) -> std::ops::Range<usize> {
+        self.offset - 6..self.offset + 12 + self.packed.len()
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);

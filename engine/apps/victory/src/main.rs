@@ -11,6 +11,7 @@ mod play;
 mod replay;
 mod run;
 mod shader;
+mod shader_scan_index;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -269,6 +270,9 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Search every eligible file again and refresh the scan index.
+        #[arg(long)]
+        full_scan: bool,
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
@@ -490,7 +494,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        Command::Shaders { paths, jobs, full_scan } => translate::precompile(paths, jobs, full_scan),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, launch_preparation, these } =>
             warm::run(jobs, limit, again, used, these, launch_preparation),
@@ -504,7 +508,7 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
-            translate::precompile(paths, jobs)?;
+            translate::precompile(paths, jobs, false)?;
             warm::run(jobs, None, false, false, None, false)?;
             warm::into_library(jobs)
         }

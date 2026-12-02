@@ -19,6 +19,13 @@ pub(crate) enum Source<'a> {
 }
 
 impl Source<'_> {
+    pub(crate) fn file_range(&self) -> std::ops::Range<usize> {
+        match self {
+            Source::Raw { offset, data } => *offset..offset + data.len(),
+            Source::Packed(record) => record.file_range(),
+        }
+    }
+
     /// The container bytes; `None` if a packed record is corrupt.
     pub(crate) fn bytes(&self) -> Option<Cow<'_, [u8]>> {
         match self {
@@ -38,8 +45,13 @@ impl Source<'_> {
 /// The packed records of SGD5 data, and every container stored as is (the
 /// executable keeps some records uncompressed), found by its magic.
 pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
+    sources_in(data, sgd5::is_sgd5(data))
+}
+
+/// `packed` also permits records in an indexed range outside the SGD5 marker.
+pub(crate) fn sources_in(data: &[u8], packed: bool) -> Vec<Source<'_>> {
     let mut out: Vec<Source<'_>> = Vec::new();
-    if sgd5::is_sgd5(data) {
+    if packed {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")

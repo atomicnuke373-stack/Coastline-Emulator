@@ -13,11 +13,12 @@ namespace Coastline
     {
         public static string DescribeProgress(string line)
         {
-            var scan = Regex.Match(line, @"^shader scan: files=(\d+) ready=(\d+) translated=(\d+) cached=(\d+) failed=(\d+) unreadable=(\d+) oversized=(\d+)(?: corrupt=(\d+))?");
+            var scan = Regex.Match(line, @"^shader scan: files=(\d+) ready=(\d+) translated=(\d+) cached=(\d+) failed=(\d+) unreadable=(\d+) oversized=(\d+)(?: corrupt=(\d+))?(?: indexed=(\d+))?");
             if (scan.Success) return "Scanning game files · " + scan.Groups[1].Value + " files · " + scan.Groups[2].Value
                 + " shaders ready (" + scan.Groups[3].Value + " new, " + scan.Groups[4].Value + " reused) · " + scan.Groups[5].Value
                 + " failed · " + scan.Groups[6].Value + " unreadable, " + scan.Groups[7].Value + " oversized files"
-                + (scan.Groups[8].Success && scan.Groups[8].Value != "0" ? " · " + scan.Groups[8].Value + " corrupt records" : "");
+                + (scan.Groups[8].Success && scan.Groups[8].Value != "0" ? " · " + scan.Groups[8].Value + " corrupt records" : "")
+                + (scan.Groups[9].Success && scan.Groups[9].Value != "0" ? " · " + scan.Groups[9].Value + " files reused from index" : "");
             var start = Regex.Match(line, @"(\d+) to make, (\d+) processes");
             if (start.Success) return "Preparing " + start.Groups[1].Value + " recorded pipelines with " + start.Groups[2].Value + " workers…";
             var count = Regex.Match(line, @"^(\d+) of (\d+), (\d+) s");
@@ -47,14 +48,14 @@ namespace Coastline
         // Scanning can find translations before a pipeline catalogue exists.
         // Use a separate process for each step so scan/compiler memory is freed
         // before pipeline warming. Do not invoke preload's retaining library step.
-        public static async Task<int> RunDeepAsync(ProcessStartInfo scanStart, ProcessStartInfo warmStart, string log, IProgress<string> progress, CancellationToken cancel, int workers = 2)
+        public static async Task<int> RunDeepAsync(ProcessStartInfo scanStart, ProcessStartInfo warmStart, string log, IProgress<string> progress, CancellationToken cancel, int workers = 2, bool fullScan = false)
         {
             cancel.ThrowIfCancellationRequested();
             string gameDirectory = scanStart.EnvironmentVariables["VICTORY_GAME_DIR"];
             if (String.IsNullOrWhiteSpace(gameDirectory) || !Directory.Exists(gameDirectory))
                 throw new DirectoryNotFoundException("Select an existing local game folder before scanning shaders.");
             if (progress != null) progress.Report("Step 1 of 2 · Scanning local game files for supported shaders…");
-            int exit = await RunCommandAsync(scanStart, "shaders " + Engine.Quote(gameDirectory) + " --jobs " + Preferences.ValidShaderWorkers(workers),
+            int exit = await RunCommandAsync(scanStart, "shaders " + Engine.Quote(gameDirectory) + " --jobs " + Preferences.ValidShaderWorkers(workers) + (fullScan ? " --full-scan" : ""),
                 log + ".scan.log", progress, cancel).ConfigureAwait(false);
             if (exit != 0) return exit;
             cancel.ThrowIfCancellationRequested();

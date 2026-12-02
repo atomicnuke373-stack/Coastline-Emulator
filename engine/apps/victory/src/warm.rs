@@ -68,6 +68,21 @@ fn selected(
     all
 }
 
+fn pipeline_batches(pipelines: &[usize], workers: usize) -> Vec<&[usize]> {
+    let count = pipelines.len().div_ceil(AT_ONCE).max(workers.min(pipelines.len()));
+    if count == 0 {
+        return Vec::new();
+    }
+    let (width, extra) = (pipelines.len() / count, pipelines.len() % count);
+    let mut offset = 0;
+    (0..count).map(|index| {
+        let end = offset + width + usize::from(index < extra);
+        let batch = &pipelines[offset..end];
+        offset = end;
+        batch
+    }).collect()
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, launch_preparation: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -98,8 +113,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let all = selected(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let chunks = pipeline_batches(&all, jobs);
+    let workers = jobs.min(chunks.len());
     println!(
-        "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {workers} processes",
         keys.len(),
         done.len(),
         bad.len(),
@@ -107,7 +124,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     println!("shader worker launch: executable={:?}; working_directory={:?}; pipeline_cache={:?}",
         launch.executable, launch.working_directory, dir);
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let worker_slots = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -119,7 +135,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
+        for _ in 0..workers {
             s.spawn(|| {
                 let worker = worker_slots.fetch_add(1, Ordering::Relaxed) + 1;
                 let work = || -> Result<()> {
@@ -583,6 +599,20 @@ mod tests {
     const FOURTH: &str = "44444444444444444444444444444444";
 
     #[test]
+    fn pipeline_batches_balance_small_catalogues_and_bound_large_batches() {
+        let keys: Vec<_> = (0..1000).collect();
+        assert!(pipeline_batches(&[], 8).is_empty());
+        for (count, workers) in [(3, 8), (9, 8), (37, 6), (1000, 8)] {
+            let batches = pipeline_batches(&keys[..count], workers);
+            assert_eq!(batches.len(), count.div_ceil(AT_ONCE).max(count.min(workers)));
+            assert!(batches.iter().all(|batch| !batch.is_empty() && batch.len() <= AT_ONCE));
+            let sizes: Vec<_> = batches.iter().map(|batch| batch.len()).collect();
+            assert!(sizes.first().unwrap() - sizes.last().unwrap() <= 1);
+            assert_eq!(batches.into_iter().flatten().copied().collect::<Vec<_>>(), keys[..count]);
+        }
+    }
+
+    #[test]
     fn failed_records_only_apply_to_the_current_fingerprint() {
         let records = format!(
             "{FIRST} legacy crash\n{OLD} {SECOND} old driver crash\n{CURRENT} {THIRD} current crash\n{CURRENT} malformed truncated\n{CURRENT}\n"
@@ -791,12 +821,12 @@ mod tests {
     }
 
     #[test]
-    fn replacement_workers_complete_repeated_batches_with_one_two_and_four_slots() {
+    fn replacement_workers_complete_repeated_batches_at_supported_counts() {
         // Three whole 40-pipeline batches per slot require fresh processes;
         // verify every completion exactly once at each supported concurrency.
         let directory = TestDirectory::new("repeated batches");
         let launch = WorkerLaunch { working_directory: directory.0.clone(), ..WorkerLaunch::capture().unwrap() };
-        for jobs in [1, 2, 4] {
+        for jobs in [1, 2, 4, 6, 8] {
             let observed = Mutex::new(Vec::new());
             std::thread::scope(|s| {
                 for worker in 0..jobs {

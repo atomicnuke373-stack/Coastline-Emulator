@@ -31,7 +31,7 @@ fn settings(selected: usize) -> Screen {
         _ => ["THIS SETTING TAKES EFFECT THE NEXT TIME THE GAME STARTS.", "LEFT/RIGHT CHANGES THE VALUE. ENTER ALSO CYCLES IT.", "USE SAVE AND RESTART WHEN YOU ARE READY TO APPLY IT."],
     };
     Screen {
-        brand: "COASTLINE", title: "SETTINGS", subtitle: "MAKE IT YOURS. CHANGES SAVE AS YOU GO.".to_owned(), rows,
+        brand: "COASTLINE", title: "SETTINGS", subtitle: String::new(), rows,
         detail: detail.map(str::to_owned),
         note: "SAVED. RESTART CHOICES APPLY AT THE NEXT START".to_owned(),
         help: "UP/DOWN SELECT   LEFT/RIGHT CHANGE   ENTER SELECT   F1/ESC CLOSE",
@@ -84,14 +84,14 @@ fn selected_menu_rows_remain_visible_when_sections_scroll() {
     for mut screen in [settings(0), bindings(), import_confirmation()] {
         for selected in 0..screen.rows.len() {
             for (index, row) in screen.rows.iter_mut().enumerate() { row.selected = index == selected; }
-            for available in [10, 20, 30, 50, 100, 148, 200] {
+            for available in [11, 22, 33, 50, 100, 148, 200] {
                 let (first, end, groups) = paint::visible_rows(&screen.rows, available);
                 assert!(first <= selected && selected < end, "selected {selected} is not in {first}..{end}");
                 let mut used = 0;
                 let mut previous = None;
                 for row in &screen.rows[first..end] {
-                    if groups && previous != Some(row.group) { used += 10; previous = Some(row.group); }
-                    used += 10;
+                    if groups && previous != Some(row.group) { used += paint::ROW_HEIGHT; previous = Some(row.group); }
+                    used += paint::ROW_HEIGHT;
                 }
                 assert!(used <= available);
             }
@@ -142,12 +142,26 @@ fn menu_production_pixel_previews() {
         let layout = Layout::fit(width, height);
         let (panel_width, panel_height) = layout.pixels();
         let panel = paint::render(&screen, layout, PixelFormat::Rgba8, panel_width as usize * 4, font::glyph);
-        assert!(panel.chunks_exact(4).any(|p| p[..3] == [111, 226, 204]), "accent not rendered: {name}");
+        assert!(panel.chunks_exact(4).any(|p| p[..3] == [255, 157, 195]), "selection accent missing: {name}");
+        assert!(panel.chunks_exact(4).any(|p| p[..3] == [111, 225, 214]), "horizon left edge missing: {name}");
+        assert!(panel.chunks_exact(4).any(|p| p[..3] == [255, 170, 120]), "horizon right edge missing: {name}");
         if let Some(directory) = &output {
-            // A neutral surrounding viewport, not a fabricated game scene.
-            // The panel pixels below come directly from the production painter.
+            // A synthetic dusk backdrop with bright sky and dark water.
+            // The panel pixels come straight from the production painter.
             let mut rgb = vec![0; width as usize * height as usize * 3];
-            for pixel in rgb.chunks_exact_mut(3) { pixel.copy_from_slice(&[4, 8, 14]); }
+            let horizon = height * 2 / 3;
+            for (y, row) in rgb.chunks_exact_mut(width as usize * 3).enumerate() {
+                let y = y as u32;
+                let (low, high, position, distance) = if y < horizon {
+                    ([23, 29, 60], [194, 104, 144], y, horizon)
+                } else {
+                    ([49, 54, 103], [11, 16, 36], y - horizon, height - horizon)
+                };
+                let colour: [u8; 3] = std::array::from_fn(|channel| {
+                    ((low[channel] * (distance - position) + high[channel] * position) / distance) as u8
+                });
+                for pixel in row.chunks_exact_mut(3) { pixel.copy_from_slice(&colour); }
+            }
             let left = (width - panel_width) / 2;
             let top = (height - panel_height) / 2;
             for y in 0..panel_height {

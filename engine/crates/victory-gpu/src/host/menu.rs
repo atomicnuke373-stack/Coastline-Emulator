@@ -853,7 +853,7 @@ impl Menu {
                 };
                 detail = messages.map(str::to_owned);
             }
-            ("SETTINGS", "MAKE IT YOURS. CHANGES SAVE AS YOU GO.".to_owned(), rows,
+            ("SETTINGS", String::new(), rows,
                 "UP/DOWN SELECT   LEFT/RIGHT CHANGE   ENTER SELECT   F1/ESC CLOSE")
         };
         Screen { brand, title, subtitle, rows, detail, note, help }
