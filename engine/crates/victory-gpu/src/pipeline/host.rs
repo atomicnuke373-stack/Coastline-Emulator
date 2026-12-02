@@ -415,14 +415,22 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        let made = Self::create(shaders, g);
+        Self::new_with_unsupported(shaders, g, &mut None)
+    }
+
+    pub(super) fn new_with_unsupported(
+        shaders: &[Arc<Shader>], g: Option<&GraphicsState>, unsupported: &mut Option<&'static str>,
+    ) -> Option<HostPipeline> {
+        let made = Self::create(shaders, g, unsupported);
         // Every creation holds Arc bytecode references through the driver
         // call. Releasing the cache cannot invalidate a concurrent build.
         shaders.iter().for_each(|s| s.release_dxil());
         made
     }
 
-    fn create(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+    fn create(
+        shaders: &[Arc<Shader>], g: Option<&GraphicsState>, unsupported: &mut Option<&'static str>,
+    ) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -458,7 +466,12 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         for (s, _) in &stages {
-            s.translated()?;
+            if let Err(error) = s.translation() {
+                if let crate::shader_cache::LoadError::Translation(victory_shader::ShaderError::Unsupported { what, .. }) = error {
+                    *unsupported = Some(*what);
+                }
+                return None;
+            }
         }
         let host = host()?;
 

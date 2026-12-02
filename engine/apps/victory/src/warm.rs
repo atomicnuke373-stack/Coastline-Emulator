@@ -51,8 +51,47 @@ fn recorded<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
             return None;
         }
         let key = words.next()?;
-        (key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+        is_hex(key, 32).then_some(key)
     }).collect()
+}
+
+const REFUSALS_MAX_BYTES: u64 = 16 << 20;
+const REFUSAL_PROBE: &str = "COASTLINE_WARM_REFUSAL_PROBE";
+
+fn refusal_file(dir: &Path, program: &Path, context: &str) -> std::io::Result<PathBuf> {
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"Coastline translator refusals v1\0");
+    digest.update(context.as_bytes());
+    digest.update_reader(std::fs::File::open(program)?)?;
+    Ok(dir.join(format!("warm-refusals-v1-{}.txt", digest.finalize().to_hex())))
+}
+
+fn read_refusals(path: &Path) -> String {
+    let Ok(file) = std::fs::File::open(path) else { return String::new() };
+    let mut text = String::new();
+    if file.take(REFUSALS_MAX_BYTES + 1).read_to_string(&mut text).is_ok_and(|n| n as u64 <= REFUSALS_MAX_BYTES) {
+        text
+    } else {
+        String::new()
+    }
+}
+
+fn stable_refusals(text: &str) -> HashSet<&str> {
+    let mut keys = HashSet::new();
+    for line in text.split_inclusive('\n').filter_map(|line| line.strip_suffix('\n')) {
+        let Some((key, state)) = line.split_once(' ') else { continue };
+        if !is_hex(key, 32) { continue; }
+        match state {
+            "unsupported-v1" => { keys.insert(key); }
+            "retry-v1" => { keys.remove(key); }
+            _ => {}
+        }
+    }
+    keys
+}
+
+fn is_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 // The bounded hint written by the runtime. It never grants eligibility.
@@ -101,12 +140,12 @@ fn read_first_use(dir: &Path) -> String {
 }
 
 fn selected(
-    keys: &[String], done: &HashSet<&str>, bad: &HashSet<&str>, early: &EarlyPipelines<'_>,
+    keys: &[String], completed: &HashSet<&str>, bad: &HashSet<&str>, early: &EarlyPipelines<'_>,
     again: bool, used: bool, limit: Option<usize>,
 ) -> Vec<usize> {
     let mut all: Vec<usize> = (0..keys.len()).filter(|&n| {
         let key = keys[n].as_str();
-        (again || !done.contains(key)) && !bad.contains(key) && (!used || early.keys.contains(key))
+        (again || !completed.contains(key)) && !bad.contains(key) && (!used || early.keys.contains(key))
     }).collect();
     if let Some(limit) = limit.filter(|&limit| limit < all.len()) {
         // The hint changes scheduling only, even for a limited preparation.
@@ -173,24 +212,30 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         .with_context(|| format!("opening pipeline catalogue {}", dir.display()))?;
     let keys = catalogue.keys();
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let done = recorded(&listed, &fingerprint);
+    let mut completed = recorded(&listed, &fingerprint);
+    let made_before = completed.len();
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad = recorded(&bad, &fingerprint);
+    let context = known::refusal_context();
+    let refusal_path = context.as_deref().and_then(|stamp| refusal_file(&dir, &launch.executable, stamp).ok());
+    let refusals = refusal_path.as_deref().map(read_refusals).unwrap_or_default();
+    let unsupported = stable_refusals(&refusals);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let order = read_first_use(&dir);
     let early = EarlyPipelines::read(&early, &order, &compatibility);
-    let all = selected(&keys, &done, &bad, &early, again, used, limit);
+    completed.extend(unsupported.iter().copied());
+    let all = selected(&keys, &completed, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let chunks = pipeline_batches(&all, jobs);
     let workers = jobs.min(chunks.len());
     println!(
-        "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {workers} processes",
+        "{} pipelines known, {made_before} made before ({fingerprint}, on {card}), {} bad; {} to make, {workers} processes",
         keys.len(),
-        done.len(),
         bad.len(),
         all.len()
     );
+    println!("shader refusals: {} compatible unsupported entries{}", unsupported.len(), if again { " (retry requested)" } else { "" });
     println!("shader worker launch: executable={:?}; working_directory={:?}; pipeline_cache={:?}",
         launch.executable, launch.working_directory, dir);
     let index_file = if chunks.is_empty() || std::env::var_os("VICTORY_WARM_CATALOGUE_INDEX").is_some_and(|v| v == "0") {
@@ -216,6 +261,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    let refusal_out = Mutex::new(refusal_path.and_then(|path| {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .inspect_err(|error| eprintln!("could not open shader refusal records: {error}")).ok()
+    }));
+    let unsupported_count = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
@@ -227,13 +277,29 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
                         let mut rest = chunk;
                         while !rest.is_empty() && !stopped.load(Ordering::Relaxed) {
                             let tail = || launch_preparation && next.load(Ordering::Relaxed) >= chunks.len();
-                            let outcome = child(&launch, worker, batch + 1, rest, index_path, tail, |n, ms, there| {
+                            let observed = |n: usize, ms: f64, result: WorkerResult| {
+                                let there = result == WorkerResult::Prepared;
+                                let key = keys[n].as_str();
+                                let record = result.refusal_record(context.as_deref(), unsupported.contains(key));
+                                if let Some(record) = record.filter(|_| is_hex(key, 32)) {
+                                    let mut output = lock(&refusal_out);
+                                    let line = format!("\n{key} {record}\n");
+                                    if let Some(file) = output.as_mut()
+                                        && let Err(error) = file.write_all(line.as_bytes())
+                                    {
+                                        eprintln!("could not record a shader refusal: {error}");
+                                        *output = None;
+                                    }
+                                }
                                 if ms >= SLOW_MS {
                                     writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]).context("recording a slow pipeline")?;
                                 }
                                 let mut state = lock(&state);
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
+                                if matches!(result, WorkerResult::Unsupported(_)) {
+                                    unsupported_count.fetch_add(1, Ordering::Relaxed);
+                                }
                                 let count = state.0.len() + state.2;
                                 if count.is_multiple_of(100) || count == all.len() {
                                     println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
@@ -248,7 +314,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
                                     writeln!(lock(&done_out), "{fingerprint} {}", keys[n]).context("recording a prepared pipeline")?;
                                 }
                                 Ok(())
-                            })?;
+                            };
+                            let outcome = child(&launch, worker, batch + 1, rest, index_path, tail, context.is_some(), observed)?;
                             rest = &rest[outcome.completed..];
                             if outcome.deferred {
                                 let n = rest[0];
@@ -300,6 +367,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    let unsupported_count = unsupported_count.into_inner();
+    println!("shader refusals: {unsupported_count} typed unsupported, {} other refusals remain eligible for retry",
+        refused - unsupported_count);
     let deferred = deferred.into_inner();
     if deferred != 0 {
         println!("launch preparation: {deferred} stalled pipelines deferred");
@@ -326,13 +396,17 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
     let bad = recorded(&bad, &fingerprint);
+    let refusals = known::refusal_context()
+        .and_then(|stamp| refusal_file(&dir, &std::env::current_exe().ok()?, &stamp).ok())
+        .as_deref().map(read_refusals).unwrap_or_default();
+    let unsupported = stable_refusals(&refusals);
     let order = read_first_use(&dir);
     let early = EarlyPipelines::read(&early, &order, &compatibility);
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.keys.contains(key) || slow.contains(key))
+            !bad.contains(key) && !unsupported.contains(key) && (early.keys.contains(key) || slow.contains(key))
         })
         .collect();
     early.prioritize(&keys, &mut all);
@@ -346,8 +420,8 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             let (count, made, total, dir) = (&count, &made, all.len(), &dir);
             s.spawn(move || {
                 known::make(dir, &these, |_, came| {
-                    let Some((_, there)) = came else { return };
-                    made.fetch_add(usize::from(there), Ordering::Relaxed);
+                    let Some((_, result)) = came else { return };
+                    made.fetch_add(usize::from(result == known::Preparation::Prepared), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
@@ -371,9 +445,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[derive(Debug, PartialEq)]
+enum WorkerResult {
+    Prepared,
+    Retry,
+    Unsupported(Option<String>),
+}
+
+impl WorkerResult {
+    fn refusal_record(&self, context: Option<&str>, previous: bool) -> Option<&'static str> {
+        match self {
+            Self::Unsupported(Some(actual)) if context == Some(actual.as_str()) && !previous => Some("unsupported-v1"),
+            Self::Prepared | Self::Retry if previous => Some("retry-v1"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
 enum ChildEvent {
     Started,
-    Completed { n: usize, ms: f64, there: bool },
+    Completed { n: usize, ms: f64, result: WorkerResult },
 }
 
 #[derive(Debug, PartialEq)]
@@ -417,15 +508,20 @@ impl<'a> ChildProgress<'a> {
         let ms: f64 = words.next().context("compiler worker omitted the duration")?
             .parse().context("compiler worker reported an invalid duration")?;
         anyhow::ensure!(ms.is_finite() && ms >= 0.0, "compiler worker reported an invalid duration");
-        let there = match words.next() {
-            Some("0") => false,
-            Some("1") => true,
+        let result = match words.next() {
+            Some("0") => WorkerResult::Retry,
+            Some("1") => WorkerResult::Prepared,
+            Some("unsupported") => match words.next() {
+                Some("-") => WorkerResult::Unsupported(None),
+                Some(context) if is_hex(context, 64) => WorkerResult::Unsupported(Some(context.to_owned())),
+                _ => anyhow::bail!("compiler worker reported an invalid refusal context"),
+            },
             _ => anyhow::bail!("compiler worker reported an invalid pipeline result"),
         };
         anyhow::ensure!(words.next().is_none(), "compiler worker reported extra completion fields");
         self.completed += 1;
         self.active = None;
-        Ok(Some(ChildEvent::Completed { n, ms, there }))
+        Ok(Some(ChildEvent::Completed { n, ms, result }))
     }
 
     fn finish(self, success: bool, why: String) -> Result<ChildOutcome> {
@@ -465,12 +561,14 @@ impl WorkerLaunch {
 /// Has a process make `these`; a shader crash is contained, but process or
 /// protocol failures propagate so the launcher does not start after a false
 /// preparation success.
-fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], index: Option<&Path>, tail: impl Fn() -> bool + Sync, each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
+#[allow(clippy::too_many_arguments)]
+fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], index: Option<&Path>, tail: impl Fn() -> bool + Sync, probe_refusal: bool, each: impl FnMut(usize, f64, WorkerResult) -> Result<()>) -> Result<ChildOutcome> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let mut command = launch.command();
     command.args(["warm", "--these", &list.join(",")]);
+    command.env(REFUSAL_PROBE, if probe_refusal { "1" } else { "0" });
     if let Some(path) = index {
         command.arg("--catalogue-index").arg(path);
     }
@@ -506,7 +604,7 @@ fn worker_start_error(command: &Command) -> String {
 }
 
 #[cfg(test)]
-fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
+fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, WorkerResult) -> Result<()>) -> Result<ChildOutcome> {
     child_command_with_deadline(command, these, &mut each, LONGEST)
 }
 
@@ -551,7 +649,7 @@ impl Drop for ChildScope<'_> {
 }
 
 #[cfg(test)]
-fn child_command_with_deadline(command: &mut Command, these: &[usize], each: impl FnMut(usize, f64, bool) -> Result<()>, longest: Duration) -> Result<ChildOutcome> {
+fn child_command_with_deadline(command: &mut Command, these: &[usize], each: impl FnMut(usize, f64, WorkerResult) -> Result<()>, longest: Duration) -> Result<ChildOutcome> {
     supervise_child(command, these, each, longest, LAUNCH_STALL, || false)
 }
 
@@ -564,7 +662,7 @@ enum WorkerDeadline {
 fn supervise_child(
     command: &mut Command,
     these: &[usize],
-    mut each: impl FnMut(usize, f64, bool) -> Result<()>,
+    mut each: impl FnMut(usize, f64, WorkerResult) -> Result<()>,
     longest: Duration,
     launch_stall: Duration,
     tail: impl Fn() -> bool + Sync,
@@ -609,8 +707,8 @@ fn supervise_child(
                 if let Some(event) = progress.line(&line)? {
                     let making_last = event == ChildEvent::Started && progress.completed + 1 == these.len();
                     *lock(&activity) = (Instant::now(), making_last);
-                    if let ChildEvent::Completed { n, ms, there } = event {
-                        each(n, ms, there)?;
+                    if let ChildEvent::Completed { n, ms, result } = event {
+                        each(n, ms, result)?;
                     }
                 }
             }
@@ -662,11 +760,17 @@ pub fn worker(these: &str, index: Option<&Path>) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    let probe = std::env::var_os(REFUSAL_PROBE).is_some_and(|value| value == "1");
     let mut out = std::io::stdout();
     let mut report = |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, known::Preparation::Prepared)) => writeln!(out, "made {n} {ms:.2} 1"),
+            Some((ms, known::Preparation::Retry)) => writeln!(out, "made {n} {ms:.2} 0"),
+            Some((ms, known::Preparation::UnsupportedShader)) => {
+                let context = probe.then(known::refusal_context).flatten();
+                writeln!(out, "made {n} {ms:.2} unsupported {}", context.as_deref().unwrap_or("-"))
+            }
         };
         if told.and_then(|()| out.flush()).is_err() {
             // Whoever asked is gone.
@@ -721,6 +825,42 @@ mod tests {
         assert!(recorded(&records, "1111222233334444").is_empty());
         let keys = [FIRST, SECOND, THIRD].map(str::to_owned);
         assert_eq!(selected(&keys, &HashSet::new(), &recorded(&records, CURRENT), &EarlyPipelines::default(), false, false, None), vec![0, 1]);
+    }
+
+    #[test]
+    fn refusal_records_require_the_exact_executable_and_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("engine.exe");
+        std::fs::write(&program, b"engine one").unwrap();
+        let record = refusal_file(dir.path(), &program, CURRENT).unwrap();
+        std::fs::write(&record, format!("{FIRST} unsupported-v1\n")).unwrap();
+        let changed_context = refusal_file(dir.path(), &program, OLD).unwrap();
+        assert!(stable_refusals(&read_refusals(&changed_context)).is_empty());
+        std::fs::write(&program, b"engine two").unwrap();
+        let changed_program = refusal_file(dir.path(), &program, CURRENT).unwrap();
+        assert!(stable_refusals(&read_refusals(&changed_program)).is_empty());
+        assert_eq!(stable_refusals(&read_refusals(&record)), HashSet::from([FIRST]));
+    }
+
+    #[test]
+    fn only_typed_refusals_are_saved_and_again_retries_them() {
+        let refusal = WorkerResult::Unsupported(Some(CURRENT.to_owned()));
+        assert_eq!(refusal.refusal_record(Some(CURRENT), false), Some("unsupported-v1"));
+        assert_eq!(refusal.refusal_record(Some(OLD), false), None);
+        assert_eq!(refusal.refusal_record(None, false), None);
+        assert_eq!(WorkerResult::Unsupported(None).refusal_record(Some(CURRENT), false), None);
+        assert_eq!(WorkerResult::Retry.refusal_record(Some(CURRENT), false), None);
+        assert_eq!(WorkerResult::Retry.refusal_record(Some(CURRENT), true), Some("retry-v1"));
+        assert_eq!(WorkerResult::Prepared.refusal_record(Some(CURRENT), true), Some("retry-v1"));
+
+        let text = format!("{CURRENT} {THIRD} old-crash\n{FIRST} unsupported-v1\n{FOURTH} unsupported-v1\n{FOURTH} retry-v1\n{SECOND} unsupported-v1");
+        let unsupported = stable_refusals(&text);
+        assert_eq!(unsupported, HashSet::from([FIRST]));
+        let keys = [FIRST, SECOND, THIRD, FOURTH].map(str::to_owned);
+        let bad = HashSet::from([THIRD]);
+        let early = EarlyPipelines::default();
+        assert_eq!(selected(&keys, &unsupported, &bad, &early, false, false, None), [1, 3]);
+        assert_eq!(selected(&keys, &unsupported, &bad, &early, true, false, None), [0, 1, 3]);
     }
 
     #[test]
@@ -789,7 +929,7 @@ mod tests {
         assert!(ChildProgress::new(&[7, 11]).finish(true, String::new()).is_err());
         let mut partial = ChildProgress::new(&[7, 11]);
         assert_eq!(partial.line("at 7").unwrap(), Some(ChildEvent::Started));
-        assert_eq!(partial.line("made 7 10.25 1").unwrap(), Some(ChildEvent::Completed { n: 7, ms: 10.25, there: true }));
+        assert_eq!(partial.line("made 7 10.25 1").unwrap(), Some(ChildEvent::Completed { n: 7, ms: 10.25, result: WorkerResult::Prepared }));
         assert!(partial.finish(true, String::new()).is_err());
         let mut complete = ChildProgress::new(&[7, 11]);
         assert_eq!(complete.line("runtime selection diagnostic").unwrap(), None);
@@ -797,6 +937,26 @@ mod tests {
             complete.line(line).unwrap();
         }
         assert_eq!(complete.finish(true, String::new()).unwrap(), ChildOutcome { completed: 2, crashed: None, deferred: false });
+    }
+
+    #[test]
+    fn child_protocol_preserves_legacy_results_and_checks_a_typed_refusal_stamp() {
+        let stamp = "0123456789abcdef".repeat(4);
+        let mut progress = ChildProgress::new(&[7, 11, 12]);
+        progress.line("at 7").unwrap();
+        assert_eq!(progress.line("made 7 1 0").unwrap(), Some(ChildEvent::Completed { n: 7, ms: 1.0, result: WorkerResult::Retry }));
+        progress.line("at 11").unwrap();
+        for line in ["made 11 0 unsupported", "made 11 0 unsupported bad", "made 11 0 unsupported - extra"] {
+            assert!(progress.line(line).is_err());
+        }
+        assert_eq!(progress.line(&format!("made 11 0 unsupported {stamp}")).unwrap(), Some(ChildEvent::Completed {
+            n: 11, ms: 0.0, result: WorkerResult::Unsupported(Some(stamp)),
+        }));
+        progress.line("at 12").unwrap();
+        assert_eq!(progress.line("made 12 0 unsupported -").unwrap(), Some(ChildEvent::Completed {
+            n: 12, ms: 0.0, result: WorkerResult::Unsupported(None),
+        }));
+        assert_eq!(progress.finish(true, String::new()).unwrap().completed, 3);
     }
 
     #[test]
@@ -986,7 +1146,7 @@ mod tests {
                                 .env("COASTLINE_WARM_TEST_INDICES", indices);
                             let mut completed = Vec::new();
                             let outcome = child_command(&mut command, &expected, |n, _, there| {
-                                assert!(there);
+                                assert_eq!(there, WorkerResult::Prepared);
                                 completed.push(n);
                                 Ok(())
                             }).unwrap();
@@ -1010,7 +1170,7 @@ mod tests {
             observed.push((n, ms, there));
             Ok(())
         }).unwrap();
-        assert_eq!(observed, vec![(7, 1.25, true), (11, 2.5, false)]);
+        assert_eq!(observed, vec![(7, 1.25, WorkerResult::Prepared), (11, 2.5, WorkerResult::Retry)]);
         assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None, deferred: false });
         let silent = child_command(&mut fixture_command("silent"), &[7, 11], |_, _, _| panic!("silent worker completed work"));
         assert!(silent.unwrap_err().to_string().contains("reporting 0 of 2"));
@@ -1106,7 +1266,7 @@ mod tests {
             observed.push((n, there));
             Ok(())
         }, Duration::from_secs(3)).unwrap();
-        assert_eq!(observed, vec![(7, true), (11, false)]);
+        assert_eq!(observed, vec![(7, WorkerResult::Prepared), (11, WorkerResult::Retry)]);
         assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None, deferred: false });
     }
 

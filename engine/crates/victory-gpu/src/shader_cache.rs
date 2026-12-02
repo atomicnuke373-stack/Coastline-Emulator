@@ -17,7 +17,7 @@ use std::time::Duration;
 use victory_pipeline::{Cache, CacheKey};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
-use victory_shader::{HwStage, RootType};
+use victory_shader::{HwStage, RootType, ShaderError};
 
 struct ShaderCaches {
     primary: Cache,
@@ -149,7 +149,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// was translated now. Needs [`use_shader_cache`] and the same host facts
 /// the run will have (`victory_shader::emit::translation_fingerprint`).
 pub fn warm(container: &[u8]) -> Result<bool, String> {
-    load(container, Persistence::Required).map(|(_, fresh)| fresh)
+    load(container, Persistence::Required).map(|(_, fresh)| fresh).map_err(|error| error.to_string())
 }
 
 /// The game can use a successful translation even if cache storage fails.
@@ -160,16 +160,31 @@ pub(crate) enum Persistence {
     Required,
 }
 
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoadError {
+    Translation(ShaderError),
+    Cache(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Translation(error) => std::fmt::Display::fmt(error, fmt),
+            Self::Cache(error) => std::fmt::Display::fmt(error, fmt),
+        }
+    }
+}
+
+pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, LoadError> {
     load(container, Persistence::BestEffort).map(|(shader, _)| shader)
 }
 
-pub(crate) fn load(container: &[u8], persistence: Persistence) -> Result<(HostShader, bool), String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+fn load(container: &[u8], persistence: Persistence) -> Result<(HostShader, bool), LoadError> {
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(LoadError::Translation);
     let (shader, fresh) = match (CACHE.get(), persistence) {
         (Some(cache), _) => cached_with_legacy(&cache.primary, cache.legacy.as_ref(), &build(), container, persistence, translate),
         (None, Persistence::BestEffort) => translate(container).map(|shader| (shader, true)),
-        (None, Persistence::Required) => Err("no shader cache".to_owned()),
+        (None, Persistence::Required) => Err(LoadError::Cache("no shader cache".to_owned())),
     }?;
     // Preserve upstream's sampler book on cache hits and new translations.
     #[cfg(windows)]
@@ -187,8 +202,8 @@ fn cached(
     build: &[u8; 32],
     container: &[u8],
     persistence: Persistence,
-    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
-) -> Result<(HostShader, bool), String> {
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, LoadError>,
+) -> Result<(HostShader, bool), LoadError> {
     cached_with_legacy(cache, None, build, container, persistence, translate)
 }
 
@@ -198,8 +213,8 @@ fn cached_with_legacy(
     build: &[u8; 32],
     container: &[u8],
     persistence: Persistence,
-    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
-) -> Result<(HostShader, bool), String> {
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, LoadError>,
+) -> Result<(HostShader, bool), LoadError> {
     let key = entry_key(build, container);
     let path = cache.path_for(&key);
     let read = || {
@@ -229,7 +244,7 @@ fn cached_with_legacy(
             }
             // Required precompilation must not claim a stored/shared result.
             if matches!(persistence, Persistence::Required) || error.kind() == std::io::ErrorKind::TimedOut {
-                return Err(format!("locking shader cache entry {}: {error}", path.display()));
+                return Err(LoadError::Cache(format!("locking shader cache entry {}: {error}", path.display())));
             }
             // Preserve gameplay on filesystems that cannot coordinate fills.
             // Do not publish uncoordinated output over another owner's work.
@@ -255,7 +270,7 @@ fn cached_with_legacy(
     MISSES.fetch_add(1, Ordering::Relaxed);
     if let Err(error) = cache.publish(&key, &encode(&key, &shader)) {
         if matches!(persistence, Persistence::Required) {
-            return Err(format!("writing shader cache entry {}: {error}", path.display()));
+            return Err(LoadError::Cache(format!("writing shader cache entry {}: {error}", path.display())));
         }
         tracing::debug!(path = %path.display(), %error, "using translated shader without disk cache");
     }
@@ -520,7 +535,7 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.
-        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
+        let fail = |_: &[u8]| Err(LoadError::Translation(ShaderError::Unsupported { offset: 0, what: "fixture opcode" }));
         assert!(cached(&cache, &build, b"other", Persistence::Required, fail).is_err());
     }
 
@@ -577,7 +592,7 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         let load = |persistence| cached(&cache, &[3; 32], b"shader", persistence, |_| Ok(shader()));
         assert_eq!(load(Persistence::BestEffort), Ok((shader(), true)));
-        assert!(load(Persistence::Required).unwrap_err().contains("writing shader cache entry"));
+        assert!(matches!(load(Persistence::Required), Err(LoadError::Cache(error)) if error.contains("writing shader cache entry")));
         std::fs::remove_dir(path).unwrap();
         assert_eq!(load(Persistence::Required), Ok((shader(), true)));
         assert_eq!(load(Persistence::Required), Ok((shader(), false)));
@@ -844,7 +859,7 @@ mod tests {
         std::fs::write(dir.path().join(".locks"), b"cannot create lock directory").unwrap();
         let error = cached(&cache, &PROCESS_BUILD, b"unwritten", Persistence::Required,
             |_| panic!("uncoordinated required translation must not start")).unwrap_err();
-        assert!(error.contains("locking shader cache entry"), "{error}");
+        assert!(matches!(error, LoadError::Cache(ref message) if message.contains("locking shader cache entry")), "{error}");
         assert!(!cache.path_for(&entry_key(&PROCESS_BUILD, b"unwritten")).exists());
     }
 

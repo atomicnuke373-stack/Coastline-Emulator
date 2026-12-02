@@ -487,8 +487,10 @@ fn sweep() {
     crate::pipeline::trim_library();
     stage.next("cleanup: buffer windows");
     crate::shadow::let_go_idle();
-    stage.next("cleanup: texture staging");
-    crate::texture::let_go_idle();
+    if !asynchronous {
+        stage.next("cleanup: texture staging");
+        crate::texture::let_go_idle();
+    }
     stage.next("cleanup: texture resources");
     crate::resource::let_go_idle();
 }

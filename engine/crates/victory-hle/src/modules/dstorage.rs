@@ -2215,9 +2215,9 @@ mod tests {
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
     }
 
-    /// What ways of reading a file give, at `VICTORY_BENCH_FILE` (a file of
-    /// the title's, only read): 24 threads, requests of 48 KiB at random,
-    /// first from places nobody read lately, then the same once more.
+    /// Compare 24 threads reading the same 48 KiB ranges in every I/O mode.
+    /// Rotate the order so each mode starts a round and repeat each pass.
+    /// Windows may have cached the first pass as well.
     /// `VICTORY_BENCH_FILE=... cargo test --release -p victory-hle --lib
     /// read_bench -- --ignored --nocapture`
     #[test]
@@ -2226,43 +2226,59 @@ mod tests {
         const THREADS: usize = 24;
         const SIZE: usize = 48 << 10;
         const READS: usize = 12_000;
+        const MODES: [Io; 4] = [Io::One, Io::Handles, Io::Overlapped, Io::Direct];
         let path = std::env::var("VICTORY_BENCH_FILE").expect("VICTORY_BENCH_FILE");
         let len = std::fs::metadata(&path).unwrap().len();
-        let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1;
+        assert!(len >= SIZE as u64, "benchmark file must hold at least one request");
+        let mut seed = 0xd29a_483d_7724_3d91u64;
         let mut random = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed
         };
-        for round in 0..2 {
-            for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+        for round in 0..MODES.len() {
+            let offsets: Vec<u64> = (0..READS)
+                .map(|_| (random() % (len - SIZE as u64 + 1)) & !15)
+                .collect();
+            for step in 0..MODES.len() {
+                let mode = MODES[(round + step) % MODES.len()];
                 let file = Files::open_for_test(&path, mode);
-                let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
-                for pass in ["cold", "again"] {
+                for pass in ["first", "repeat"] {
                     let next = std::sync::atomic::AtomicUsize::new(0);
-                    let busy = AtomicU64::new(0);
                     let start = Instant::now();
-                    std::thread::scope(|s| {
-                        for _ in 0..THREADS {
-                            s.spawn(|| {
-                                let mut out = vec![0u8; SIZE];
-                                while let Some(&at) = at.get(next.fetch_add(1, Ordering::Relaxed)) {
-                                    let began = Instant::now();
-                                    let mut done = 0;
-                                    while done < SIZE {
-                                        done += file.read_at(&mut out[done..], at + done as u64).unwrap();
+                    let mut times = std::thread::scope(|scope| {
+                        let workers: Vec<_> = (0..THREADS)
+                            .map(|_| {
+                                scope.spawn(|| {
+                                    let mut times = Vec::with_capacity(READS / THREADS);
+                                    let mut out = vec![0u8; SIZE];
+                                    while let Some(&offset) = offsets.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                        let began = Instant::now();
+                                        let mut done = 0;
+                                        while done < SIZE {
+                                            let count = file.read_at(&mut out[done..], offset + done as u64).unwrap();
+                                            assert_ne!(count, 0, "unexpected end of benchmark file at {offset}");
+                                            done += count;
+                                        }
+                                        times.push(began.elapsed().as_secs_f64() * 1e3);
                                     }
-                                    busy.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-                                }
-                            });
-                        }
+                                    times
+                                })
+                            })
+                            .collect();
+                        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
                     });
                     let took = start.elapsed().as_secs_f64();
+                    assert_eq!(times.len(), READS);
+                    times.sort_unstable_by(f64::total_cmp);
+                    let latency = |percent: usize| times[(READS * percent).div_ceil(100) - 1];
                     println!(
-                        "{round} {mode:?} {pass}: {:.0} MB/s, {:.2} ms a read",
+                        "{round} {mode:?} {pass}: {:.0} MB/s, median {:.3} ms, p95 {:.3} ms, p99 {:.3} ms",
                         (READS * SIZE) as f64 / took / 1e6,
-                        busy.load(Ordering::Relaxed) as f64 / READS as f64 / 1e3
+                        latency(50),
+                        latency(95),
+                        latency(99)
                     );
                 }
             }

@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::{HostPipeline, PIPELINES, SHADERS, parse, walk_shaders};
+use super::{PIPELINES, Preparation, SHADERS, parse, prepare, walk_shaders};
 
 const MAGIC: &[u8; 8] = b"CSTIDX01";
 const HEADER: u64 = 24;
@@ -214,7 +214,7 @@ pub fn make_indexed(
     dir: &Path,
     index: &Path,
     which: &[usize],
-    mut each: impl FnMut(usize, Option<(f64, bool)>),
+    mut each: impl FnMut(usize, Option<(f64, Preparation)>),
 ) -> io::Result<()> {
     let mut catalogue = WorkerCatalogue::open(dir, index)?;
     for &number in which {
@@ -232,9 +232,7 @@ pub fn make_indexed(
             return Err(error);
         }
         each(number, None);
-        let made = pipeline
-            .and_then(|(shaders, graphics)| HostPipeline::new(&shaders, graphics.as_deref()))
-            .is_some();
+        let made = prepare(pipeline);
         each(number, Some((began.elapsed().as_secs_f64() * 1000.0, made)));
     }
     Ok(())

@@ -318,8 +318,8 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 /// scratch bytes. Optional expiry leaves a small burst reserve and releases
 /// at most 64 per sweep, so a loading peak need not stay for the whole game.
 /// Only lists already recycled after GPU completion enter this pool.
-/// VICTORY_ASYNC_LIST_RELEASE=1 runs cold-list cleanup on one worker rather
-/// than doing driver destruction on the thread that submits GPU work.
+/// VICTORY_ASYNC_LIST_RELEASE=1 also reclaims spare scratch and texture
+/// staging on the same worker, away from the thread that submits GPU work.
 #[cfg(windows)]
 pub(crate) fn trim_idle() -> bool {
     static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -328,11 +328,13 @@ pub(crate) fn trim_idle() -> bool {
         if let Some(worker) = WORKER.get_or_init(|| {
             spawn_idle_reclaimer(|| {
                 trim_cold_lists();
-                let _stage = crate::timeline::span("cleanup: spare scratch chunks");
+                let mut stage = crate::timeline::span("cleanup: spare scratch chunks");
                 crate::host::trim_cold_scratch_chunks();
                 if crate::residency::pressured() {
                     crate::host::trim_spare_chunks();
                 }
+                stage.next("cleanup: texture staging");
+                crate::texture::let_go_idle();
             }).map_err(|error| {
                 tracing::warn!(%error, "cold list release worker unavailable; using synchronous cleanup");
             }).ok()

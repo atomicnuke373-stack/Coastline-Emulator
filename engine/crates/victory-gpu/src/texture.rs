@@ -544,6 +544,7 @@ pub(crate) fn memory() -> [u64; 3] {
 
 /// Staging buffers let go as idle since the start, and their bytes.
 static LET_GO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+const IDLE_STAGING_BATCH: usize = 32;
 
 /// For the memory line: staging buffers let go as idle, and their bytes.
 #[cfg(feature = "diagnostics")]
@@ -552,41 +553,95 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
-/// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
-/// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
+/// Lets go of a batch of staging buffers past the current RAM idle age
+/// in milliseconds and frames and held by no list: a staging buffer is system memory the size of its
 /// texture, kept so that an unchanged texture is not uploaded again, and
 /// those of textures no longer sampled were kept for the run (2,246 of
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
-/// Called before a submission starts, by the thread that submits.
+/// Called by the cold-object worker, or before submission if it is disabled.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
     let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
-    // A list that recorded an upload or a check holds the staging until it
-    // is reset: one only the table holds is named by no list, recorded or
-    // running.
-    let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
-        }
-        keep
+    let removed = take_idle_staging(&STAGING, |staging| {
+        crate::host::long_ago(staging.used.load(Relaxed), idle_ms, IDLE_FRAMES)
     });
+    let went = removed.len() as u64;
     if went > 0 {
+        let bytes = removed.iter().map(|staging| staging.bytes).sum::<u64>();
+        // COM releases and upload-pool returns can take their own locks.
+        drop(removed);
+        LET_GO[0].fetch_add(went, Relaxed);
+        LET_GO[1].fetch_add(bytes, Relaxed);
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+    }
+}
+
+fn take_idle_staging<T>(
+    cache: &Mutex<Option<HashMap<usize, Arc<T>>>>,
+    expired: impl Fn(&T) -> bool,
+) -> Vec<Arc<T>> {
+    let mut removed = Vec::with_capacity(IDLE_STAGING_BATCH);
+    let mut cache = match cache.try_lock() {
+        Ok(cache) => cache,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return removed,
+    };
+    if let Some(map) = cache.as_mut() {
+        // Lists and background uploads hold their own Arc through their
+        // fences. Acquiring a new reference to a cached entry takes this lock.
+        removed.extend(
+            map.extract_if(|_, staging| Arc::strong_count(staging) == 1 && expired(staging))
+                .take(IDLE_STAGING_BATCH)
+                .map(|(_, staging)| staging),
+        );
+    }
+    removed
+}
+
+#[cfg(test)]
+mod idle_staging_tests {
+    use super::{Arc, HashMap, IDLE_STAGING_BATCH, Mutex, take_idle_staging};
+
+    #[test]
+    fn staging_cleanup_releases_a_bounded_batch_and_keeps_live_uploads() {
+        let held = Arc::new(true);
+        let mut map = HashMap::from([(0, held.clone()), (1, Arc::new(false))]);
+        for key in 2..IDLE_STAGING_BATCH + 3 {
+            map.insert(key, Arc::new(true));
+        }
+        let cache = Mutex::new(Some(map));
+
+        let first = take_idle_staging(&cache, |expired| *expired);
+        assert_eq!(first.len(), IDLE_STAGING_BATCH);
+        let weak = Arc::downgrade(&first[0]);
+        {
+            let cache = cache.try_lock().unwrap();
+            let map = cache.as_ref().unwrap();
+            assert_eq!(map.len(), 3);
+            assert!(map.contains_key(&0));
+            assert!(map.contains_key(&1));
+            assert!(weak.upgrade().is_some());
+        }
+        drop(first);
+        assert!(weak.upgrade().is_none());
+
+        assert_eq!(take_idle_staging(&cache, |expired| *expired).len(), 1);
+        assert!(take_idle_staging(&cache, |expired| *expired).is_empty());
+        drop(held);
+        assert_eq!(take_idle_staging(&cache, |expired| *expired).len(), 1);
+        assert_eq!(cache.into_inner().unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn staging_cleanup_defers_a_busy_cache() {
+        let cache = Mutex::new(Some(HashMap::from([(0, Arc::new(true))])));
+        let locked = cache.lock().unwrap();
+        assert!(take_idle_staging(&cache, |expired| *expired).is_empty());
+        assert_eq!(locked.as_ref().unwrap().len(), 1);
+        drop(locked);
+        assert_eq!(take_idle_staging(&cache, |expired| *expired).len(), 1);
     }
 }
 

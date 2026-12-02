@@ -239,7 +239,7 @@ pub(crate) fn missing_detail(p: &Pending) -> Option<(crate::render_health::Event
             let failed: Vec<String> = p
                 .shaders
                 .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
+                .filter(|s| matches!(s.translated.get(), Some(Err(_))))
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
@@ -476,6 +476,13 @@ fn slow_worker_limit(workers: usize) -> usize {
     (workers / 4).max(1)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerKind {
+    General,
+    Requested,
+    Screen,
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -523,14 +530,17 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+    fn pop(&mut self, kind: WorkerKind, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
-        if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+        if p.is_none() && kind != WorkerKind::Screen {
+            p = self.requested.pop_front();
+        }
+        if p.is_none() && kind == WorkerKind::General {
+            p = unclaimed(&mut self.early);
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -574,10 +584,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(kind: WorkerKind) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop(kind, slow_limit()) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -618,17 +628,29 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = configured_workers();
-        tracing::info!(workers, slow_prewarm_limit = slow_limit(), "pipeline workers");
+        // Keep one existing worker available for a draw whose pipeline is
+        // still queued, even when the others have entered driver compiles.
+        // This costs speculative throughput, so test it on matched scenes.
+        let reserve_requested = workers >= 2
+            && std::env::var_os("VICTORY_PIPELINE_REQUEST_WORKER").is_some_and(|v| v == "1");
+        tracing::info!(workers, reserve_requested, slow_prewarm_limit = slow_limit(), "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
+            let kind = if i >= workers {
+                WorkerKind::Screen
+            } else if reserve_requested && i + 1 == workers && running {
+                WorkerKind::Requested
+            } else {
+                WorkerKind::General
+            };
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    let lowest = kind == WorkerKind::General
+                        && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
@@ -636,7 +658,7 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                     loop {
-                        let p = next(screens_only);
+                        let p = next(kind);
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,7 +674,7 @@ fn workers() -> bool {
                 });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "no pipeline worker");
-            } else {
+            } else if kind == WorkerKind::General {
                 running = true;
             }
         }
@@ -993,11 +1015,26 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &earlier));
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
+    }
+
+    #[test]
+    fn requested_worker_ignores_speculative_work_until_a_draw_promotes_it() {
+        let normal = Arc::new(Pending::new(Vec::new(), None));
+        let slow = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        queue.push_as(&normal, EARLY, false);
+        queue.push_as(&slow, EARLY, true);
+        assert!(queue.pop(WorkerKind::Requested, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &normal));
+        assert_eq!(queue.push_as(&slow, REQUESTED, true), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::Requested, 1).unwrap(), &slow));
+        assert!(!slow.was_slow.load(Ordering::Relaxed));
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
     }
 
     #[test]
@@ -1011,16 +1048,16 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &long));
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &longer));
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
     }
 
     #[test]
@@ -1035,12 +1072,12 @@ mod tests {
         let mut queue = Queue::new();
         queue.push_as(&long, EARLY, true);
         queue.push_as(&another_long, EARLY, true);
-        assert!(Arc::ptr_eq(&queue.pop(false, limit).unwrap(), &long));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, limit).unwrap(), &long));
         // The second worker must remain available rather than entering another
         // slow speculative compile before the draw has even been recorded.
-        assert!(queue.pop(false, limit).is_none());
+        assert!(queue.pop(WorkerKind::General, limit).is_none());
         queue.push_as(&draw, REQUESTED, true);
-        assert!(Arc::ptr_eq(&queue.pop(false, limit).unwrap(), &draw));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, limit).unwrap(), &draw));
         assert!(!draw.was_slow.load(Ordering::Relaxed));
     }
 
@@ -1057,8 +1094,8 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
-        assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::Screen, 1).unwrap(), &screen));
+        assert!(queue.pop(WorkerKind::Screen, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &world));
     }
 }

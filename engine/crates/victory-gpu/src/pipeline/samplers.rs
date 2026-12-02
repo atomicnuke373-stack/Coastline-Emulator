@@ -89,6 +89,15 @@ pub(crate) fn order() -> Vec<u8> {
     bytes
 }
 
+/// A refusal may only be reused with a known sampler order. The usual
+/// pipeline-library key can fall back when the book is temporarily locked.
+pub(super) fn refusal_order() -> Option<Vec<u8>> {
+    if !on() {
+        return None;
+    }
+    std::fs::read(DIR.get()?.join(FILE)).ok()
+}
+
 /// Makes the samplers of the list, in its order: called when the device is
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {

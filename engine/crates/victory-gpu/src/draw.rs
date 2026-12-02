@@ -24,6 +24,9 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+#[cfg(feature = "diagnostics")]
+mod fixed_srv;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2118,7 +2121,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables(list, &t.tables, compute, &stage.shader);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -4654,7 +4657,13 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        #[cfg(feature = "diagnostics")] trace: Option<fixed_srv::Trace<'_>>,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -4665,14 +4674,21 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+        #[cfg(feature = "diagnostics")]
+        let trace = trace.map(|trace| trace.entry(list, host, index, index, handle, false));
+        let view = host.mirror(index, handle, true);
+        if let Some(view) = &view {
+            readable(list, u.kind, view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
+            if crate::descriptor::host::is_texture_view(view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(trace) = trace {
+            trace.observe(view.as_ref());
         }
     }
 
@@ -4692,7 +4708,11 @@ impl State {
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+        shader: &crate::pipeline::Shader,
     ) -> Few<(u8, u32), 16> {
+        #[cfg(feature = "diagnostics")]
+        let trace_shader = fixed_srv::enabled().then_some(shader);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4712,7 +4732,14 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                let used = &group.entries[e];
+                self.table_entry(
+                    list,
+                    used,
+                    compute,
+                    #[cfg(feature = "diagnostics")]
+                    fixed_srv::Trace::for_entry(trace_shader, group, used),
+                );
             }
         }
         let mut made = Few::default();
@@ -4854,10 +4881,11 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let handle = table + u64::from(k) * 32;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && let Some(words) = crate::descriptor::record_at(handle)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
                     let kind = group
@@ -4901,26 +4929,45 @@ impl State {
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    if listed.kind != Some(ResourceType::Srv)
+                        && let Some(used) = group.entry(k)
+                        && let Some(trace) = fixed_srv::Trace::for_entry(trace_shader, group, used)
+                        && let Some(title_index) = heap.index(handle)
+                        && let Some(view) = crate::descriptor::host::listed_view(recording, words)
+                    {
+                        trace.entry_for_record(list, host, index, title_index, handle, true, Some(words))
+                            .observe(Some(&view));
+                    }
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                #[cfg(feature = "diagnostics")]
+                let trace = used
+                    .and_then(|u| fixed_srv::Trace::for_entry(trace_shader, group, u))
+                    .and_then(|t| Some(t.entry(list, host, index, heap.index(handle)?, handle, true)));
+                let view = crate::descriptor::view(handle);
+                match &view {
                     Some(View::Constant(address, size)) => {
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(*size)) else {
                             host.make_null(index);
+                            #[cfg(feature = "diagnostics")]
+                            if let Some(trace) = trace {
+                                trace.observe(view.as_ref());
+                            }
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        list.defer_constants(to, *address as *const u8, *size as usize, slot);
+                        host.constant_at(index, &buffer, gpu, *size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        host.make_at(index, view);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                            selected.binary_search(&k).ok().and_then(|_| view_kind(view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            readable(list, kind, view);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4928,11 +4975,11 @@ impl State {
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
+                            && crate::descriptor::host::is_texture_view(view)
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                host.mirror_after(list, title + k, handle);
                             }
                         }
                     }
@@ -4942,6 +4989,10 @@ impl State {
                             once!(slot, "a table entry without a view");
                         }
                     }
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(trace) = trace {
+                    trace.observe(view.as_ref());
                 }
             }
             made.push((slot, first * 32));

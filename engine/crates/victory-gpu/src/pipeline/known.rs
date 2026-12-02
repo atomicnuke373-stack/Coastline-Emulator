@@ -394,6 +394,27 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// Exact runtime inputs required before a worker can report a reusable
+/// translator refusal. Failure to probe the device or sampler book is a miss.
+pub fn refusal_context() -> Option<String> {
+    let host = crate::host::host()?;
+    let driver = host.driver();
+    if driver == 0 {
+        return None;
+    }
+    let sampler_order = super::samplers::refusal_order()?;
+    // SAFETY: querying a live device's adapter identity does not mutate it.
+    let adapter = unsafe { host.device.GetAdapterLuid() };
+    let mut h = blake3::Hasher::new();
+    h.update(b"Coastline translator refusal context v1\0");
+    h.update(&crate::shader_cache::translation());
+    h.update(&adapter.LowPart.to_le_bytes());
+    h.update(&adapter.HighPart.to_le_bytes());
+    h.update(&driver.to_le_bytes());
+    h.update(&sampler_order);
+    Some(h.finalize().to_hex().to_string())
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
@@ -413,11 +434,17 @@ pub fn keep_library() {
     super::library::save(true);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preparation {
+    Prepared,
+    UnsupportedShader,
+    Retry,
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// the number before, and what came of it after: milliseconds and result.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, Preparation)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -441,18 +468,29 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let made = prepare(parse(entry, &mut read));
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }
 
-#[allow(clippy::type_complexity)]
+type PipelineEntry = (Vec<Arc<Shader>>, Option<Box<GraphicsState>>);
+
+fn prepare(entry: Option<PipelineEntry>) -> Preparation {
+    let Some((shaders, graphics)) = entry else { return Preparation::Retry };
+    let mut unsupported = None;
+    if HostPipeline::new_with_unsupported(&shaders, graphics.as_deref(), &mut unsupported).is_some() {
+        Preparation::Prepared
+    } else if unsupported.is_some() {
+        Preparation::UnsupportedShader
+    } else {
+        Preparation::Retry
+    }
+}
+
 fn parse(
     entry: &[u8],
     read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
-) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+) -> Option<PipelineEntry> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
     rest = after;
@@ -462,7 +500,13 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        let stage = STAGES.get(usize::from(head[0]))?;
+        let bytes = read(&hash)?;
+        let digest = blake3::hash(&bytes);
+        if digest.as_bytes() != &hash {
+            return None;
+        }
+        shaders.push(super::shader_hashed(stage, &bytes, digest));
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -619,6 +663,35 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_distinguishes_typed_unsupported_from_other_failures() {
+        use crate::shader_cache::LoadError;
+        use victory_shader::ShaderError;
+
+        let fixtures = [
+            (LoadError::Translation(ShaderError::Unsupported { offset: 0, what: "fixture opcode" }), Preparation::UnsupportedShader),
+            (LoadError::Translation(ShaderError::Malformed("fixture")), Preparation::Retry),
+            (LoadError::Cache("fixture unsupported cache lock".to_owned()), Preparation::Retry),
+        ];
+        for (index, (failure, expected)) in fixtures.into_iter().enumerate() {
+            let shader = super::super::shader("compute", format!("typed preparation refusal {index}").as_bytes());
+            assert!(shader.translated.set(Err(failure)).is_ok());
+            assert_eq!(prepare(Some((vec![shader], None))), expected);
+        }
+        assert_eq!(prepare(None), Preparation::Retry);
+    }
+
+    #[test]
+    fn preparation_rejects_mismatching_catalogue_shader_bytes() {
+        let bytes = b"shader bytes in preparation catalogue";
+        let mut entry = vec![0; 16];
+        entry.extend([1, 5]); // One compute shader.
+        entry.extend(blake3::hash(bytes).as_bytes());
+        entry.push(0); // No graphics state.
+        assert!(parse(&entry, &mut |_| Some(bytes.to_vec())).is_some());
+        assert!(parse(&entry, &mut |_| Some(b"stale fixture shader".to_vec())).is_none());
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

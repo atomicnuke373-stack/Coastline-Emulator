@@ -65,7 +65,7 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
+    translated: OnceLock<Result<Translated, crate::shader_cache::LoadError>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -103,7 +103,10 @@ pub(crate) fn kept() -> [u64; 7] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_hashed(stage, bytes, blake3::hash(bytes))
+}
+
+fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -213,7 +216,7 @@ impl Shader {
     }
 
     pub(crate) fn release_dxil(&self) {
-        if drop_dxil() && let Some(Some(t)) = self.translated.get() {
+        if drop_dxil() && let Some(Ok(t)) = self.translated.get() {
             t.code.release();
         }
     }
@@ -221,6 +224,10 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        self.translation().ok()
+    }
+
+    fn translation(&self) -> Result<&Translated, &crate::shader_cache::LoadError> {
         self.translated
             .get_or_init(|| {
                 let done = translate(&self.container);
@@ -255,7 +262,7 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
-                done.ok()
+                done
             })
             .as_ref()
     }
@@ -273,13 +280,14 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8]) -> Result<Translated, crate::shader_cache::LoadError> {
+    use crate::shader_cache::LoadError;
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let c = Container::parse(container).map_err(LoadError::Translation)?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        Some(part) => victory_shader::native_programs(part.data).map_err(LoadError::Translation)?,
         None => Vec::new(),
     };
     let mut host = crate::shader_cache::host_shader(container)?;

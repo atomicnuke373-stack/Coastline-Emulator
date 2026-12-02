@@ -429,9 +429,10 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 }
 
 /// A 1x1 gray texture, in the place of one that is not there yet.
+static NEUTRAL_TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+
 fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
+    NEUTRAL_TEXTURE
         .get_or_init(|| {
             let host = host()?;
             let device = &host.device;
@@ -3845,6 +3846,37 @@ impl HostHeap {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Observe a fixed table entry after its bind. Direct slots are read
+    /// under the publication lock. Fresh table slots are private to the
+    /// recording, and their copy does not set `made`.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn fixed_srv_slot(
+        &self,
+        index: u32,
+        handle: u64,
+        requested: Option<[u32; 3]>,
+        copied: bool,
+    ) -> Option<FixedSrvSlot> {
+        use windows::core::Interface;
+
+        let _made = (!copied).then(|| self.made.lock(index));
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        if super::record_at(handle) != requested {
+            return None;
+        }
+        let key = requested.map_or(0, |[_, i, generation]| u64::from(generation) << 32 | u64::from(i));
+        let shown = if copied { key } else { self.made.get(index).unwrap_or(0) };
+        let neutral = NEUTRAL_TEXTURE.get().and_then(Option::as_ref);
+        let backing = match slot.as_ref() {
+            Some(resource) if neutral.is_some_and(|n| n.as_raw() == resource.as_raw()) => FixedSrvBacking::Neutral,
+            Some(_) if shown == key => FixedSrvBacking::Current,
+            Some(_) => FixedSrvBacking::Previous,
+            None if shown == key => FixedSrvBacking::Null,
+            None => FixedSrvBacking::Unpublished,
+        };
+        Some(FixedSrvSlot { shown, backing })
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
@@ -4611,6 +4643,22 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
+
+#[cfg(feature = "diagnostics")]
+pub(crate) struct FixedSrvSlot {
+    pub(crate) shown: u64,
+    pub(crate) backing: FixedSrvBacking,
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedSrvBacking {
+    Current,
+    Neutral,
+    Previous,
+    Null,
+    Unpublished,
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
