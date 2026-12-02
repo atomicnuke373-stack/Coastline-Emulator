@@ -15,6 +15,6 @@ try {
     if (!(Test-Path -LiteralPath $engineBinary)) { throw 'The build did not produce victory.exe.' }
     $engineOutput = Join-Path $Output 'engine'
     New-Item -ItemType Directory -Path $engineOutput -Force | Out-Null
-    Copy-Item -LiteralPath $engineBinary -Destination (Join-Path $engineOutput 'victory.exe') -Force
+    Copy-Item -LiteralPath $engineBinary -Destination (Join-Path $engineOutput 'CoastlineEngine.exe') -Force
 } finally { Pop-Location }
 Write-Host ('Ready: ' + (Join-Path $Output 'Coastline.exe'))

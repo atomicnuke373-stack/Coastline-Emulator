@@ -86,7 +86,7 @@ From a PowerShell terminal in this repository:
 .\build\Coastline.exe
 ```
 
-`build-all.ps1` compiles the launcher and emulator and places the engine in `build\engine\victory.exe`. Build output is ignored by Git. `build.ps1` compiles only the launcher for UI work.
+`build-all.ps1` compiles the launcher and emulator and places the engine in `build\engine\CoastlineEngine.exe`. Build output is ignored by Git. `build.ps1` compiles only the launcher for UI work.
 
 At first launch, select `game_scarlett_master.exe` from your local game folder. Settings can select existing NVIDIA Streamline files or download optional DLSS support directly through the engine's NVIDIA fetcher. No game is downloaded by Coastline.
 

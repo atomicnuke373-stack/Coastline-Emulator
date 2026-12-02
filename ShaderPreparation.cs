@@ -126,9 +126,8 @@ namespace Coastline
             string commit = "not recorded";
             try
             {
-                // The working directory holds the user's persistent data. The
-                // package identity lives beside the binaries, one level above
-                // engine/victory.exe, and must follow that exact executable.
+                // The working directory holds the user's data. The package
+                // identity lives one level above the packaged engine.
                 string binaryDirectory = Path.GetDirectoryName(Path.GetFullPath(start.FileName));
                 string packageDirectory = String.Equals(Path.GetFileName(binaryDirectory), "engine", StringComparison.OrdinalIgnoreCase)
                     ? Path.GetDirectoryName(binaryDirectory) : binaryDirectory;

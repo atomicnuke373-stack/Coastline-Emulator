@@ -350,7 +350,7 @@ try {
     Invoke-Attempt {
         Invoke-Checked 'build' 'pwsh' @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $root 'build-all.ps1'),'-Output',$application)
         $report['binaries'] = @(
-            foreach ($relative in @('Coastline.exe','Coastline.exe.config','engine/victory.exe')) {
+            foreach ($relative in @('Coastline.exe','Coastline.exe.config','engine/CoastlineEngine.exe')) {
                 $file = Join-Path $application $relative
                 if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing build output: $relative" }
                 [ordered]@{path=$relative;bytes=(Get-Item -LiteralPath $file).Length;sha256=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash}

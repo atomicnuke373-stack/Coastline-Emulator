@@ -132,7 +132,7 @@ const ABOUT_S_RES: [&str; 3] = [
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const REPO: &str = "GITHUB.COM/ATOMICNUKE373-STACK/COASTLINE-EMULATOR";
 const RIM: u32 = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
@@ -208,8 +208,6 @@ const COASTLINE_ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
 ];
-const COASTLINE_REPO: &str = "GITHUB.COM/ATOMICNUKE373-STACK/COASTLINE-EMULATOR";
-
 fn coastline_token(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -677,10 +675,6 @@ impl Menu {
         if self.coastline { COASTLINE_ITEMS } else { ITEMS }
     }
 
-    fn repo(&self) -> &'static str {
-        if self.coastline { COASTLINE_REPO } else { REPO }
-    }
-
     fn open() -> bool {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
@@ -775,7 +769,7 @@ impl Menu {
         };
         out.extend(about.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
-        out.push(self.repo().to_owned());
+        out.push(REPO.to_owned());
         out
     }
 
@@ -785,7 +779,7 @@ impl Menu {
         use paint::{Badge, Row, Screen};
         let old_lines = self.lines();
         let mut detail: [String; 3] = std::array::from_fn(|i| old_lines.get(4 + ROWS + i).cloned().unwrap_or_default());
-        let brand = if self.coastline { "COASTLINE" } else { "VICTORY" };
+        let brand = "COASTLINE";
         let note = if self.note.is_empty() { "AMBER MARKS CHANGES. RESTART AND LIVE LABELS SHOW WHEN THEY APPLY.".to_owned() } else { self.note.clone() };
         let (title, subtitle, rows, help) = if self.picking {
             let mut rows: Vec<Row> = self.imports.iter().enumerate().map(|(index, name)| Row {
@@ -881,7 +875,7 @@ impl Menu {
         out.push(String::new());
         out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
-        out.push(self.repo().to_owned());
+        out.push(REPO.to_owned());
         out
     }
 
@@ -916,7 +910,7 @@ impl Menu {
         out.push(String::new());
         out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
-        out.push(self.repo().to_owned());
+        out.push(REPO.to_owned());
         out
     }
 
@@ -1038,7 +1032,7 @@ impl Menu {
                 } else {
                     // Started some other way (a script, another launcher): the file `victory play`
                     // reads at every start, which this start did not.
-                    "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME"
+                    "SAVED. APPLIES WHEN COASTLINE STARTS THE GAME"
                 }
                 .to_owned();
                 true
@@ -1121,7 +1115,7 @@ impl Menu {
         let mark = std::path::PathBuf::from(get("VICTORY_WARMUP_MARK"));
         let marked = mark.as_os_str().is_empty() || mark_written(&mark);
         if marked {
-            tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
+            tracing::info!(seconds, mark = %mark.display(), "first start of this engine build: warmed up; the game starts again");
             self.restart(false);
         } else {
             // The launcher arms a warm-up whenever no mark exists: one the
@@ -1804,7 +1798,7 @@ mod tests {
         menu.change_and_save(dlss, 1);
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
-        assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
+        assert_eq!(menu.note, "SAVED. APPLIES WHEN COASTLINE STARTS THE GAME");
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");

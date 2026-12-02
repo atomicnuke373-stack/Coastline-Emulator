@@ -1,4 +1,4 @@
-COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 6
+COASTLINE EMULATOR — PREVIEW 6
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
@@ -29,7 +29,7 @@ texture uploads. BUILD-INFO.txt lists the hardware and software tests.
 PORTWATCH PREVIEW 2 - 2 DECEMBER 2026
 Texture bakes keep every pending write covered. Idle CPU snapshots are bounded
 under memory pressure. Shader preparation can fall back immediately when its
-static-sampler cache path cannot be opened. Use engine\victory.exe
+static-sampler cache path cannot be opened. Use engine\CoastlineEngine.exe
 check-write-watch to check the host's page tracking without loading a title.
 See CHANGELOG.txt for details.
 
@@ -182,8 +182,7 @@ that a game will finish loading: if startup fails later, see Settings > Open log
 Saves, preferences, cache and logs live under %LOCALAPPDATA%\Coastline, outside
 the program folder. Saves are shared between the two resolution profiles; their
 pipeline caches are separate; compatible shader translations can be shared.
-Existing VIctory/Neptune saves are left untouched and
-are not automatically imported. No saves or shader caches are included here.
+The package contains no saves or shader caches.
 The Coastline F1 menu supports the same resolution, automatic DLSS request, FPS
 cap and low-memory choices as the launcher, plus mouse/keyboard input. They apply
 at the next start; FPS and statistics overlays are live controls. Automatic DLSS
@@ -234,8 +233,7 @@ both launcher and engine. To build only the launcher, run build.ps1. It uses the
 Windows .NET Framework C# compiler and WPF libraries, with no downloaded launcher
 packages. The original generated sunset art is embedded into Coastline.exe.
 Build output is under build\. Engine-specific instructions are in engine/README.md.
-The engine binary remains engine\victory.exe; Coastline is the launcher name and
-retains the engine's original attribution.
+The packaged engine is engine\CoastlineEngine.exe. See CREDITS.txt for attribution.
 
 Experimental packages are produced by the repository's rendering-validation
 workflow. The package contains no game executable or game assets.

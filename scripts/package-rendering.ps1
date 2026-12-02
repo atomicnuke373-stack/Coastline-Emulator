@@ -59,7 +59,7 @@ $application = Join-Path $Validation 'app'
 
 # Verify and copy only named build outputs: no game, runtime cache, save, SDK,
 # arbitrary build directory contents, or unrelated workspace files enter the ZIP.
-$allowed = @('Coastline.exe','Coastline.exe.config','engine/victory.exe')
+$allowed = @('Coastline.exe','Coastline.exe.config','engine/CoastlineEngine.exe')
 foreach ($relative in $allowed) {
     $file = Join-Path $application $relative
     $record = @($report.binaries | Where-Object path -EQ $relative)

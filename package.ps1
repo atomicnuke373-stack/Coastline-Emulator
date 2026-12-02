@@ -22,7 +22,7 @@ if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $expectedEngi
 New-Item -ItemType Directory -Path (Join-Path $package 'engine'),(Join-Path $package 'source') -Force | Out-Null
 # An explicit allowlist, never a recursive copy of the workspace or runtime.
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'build\Coastline.exe'),(Join-Path $PSScriptRoot 'build\Coastline.exe.config'),(Join-Path $PSScriptRoot 'README.txt'),(Join-Path $PSScriptRoot 'CHANGELOG.txt'),(Join-Path $PSScriptRoot 'CREDITS.txt'),(Join-Path $PSScriptRoot 'LICENSE') -Destination $package
-Copy-Item -LiteralPath $engine -Destination (Join-Path $package 'engine\victory.exe')
+Copy-Item -LiteralPath $engine -Destination (Join-Path $package 'engine\CoastlineEngine.exe')
 & git -C $EngineRepository archive --format=zip ('--output=' + (Join-Path $package 'source\engine-source.zip')) $sourceRevision
 if ($LASTEXITCODE -ne 0) { throw 'Engine source export failed.' }
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
