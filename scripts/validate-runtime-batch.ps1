@@ -53,6 +53,11 @@ try {
     Invoke-RequiredSuite 'victory-hle' 'modules::xuser::tests::' @(
         'modules::xuser::tests::input_devices_resolve_to_the_offline_user_through_the_device_interface'
     )
+    Invoke-RequiredSuite 'victory-hle' 'modules::dstorage::tests::' @(
+        'modules::dstorage::tests::a_staging_bypass_reserves_the_next_space_for_the_blocked_request',
+        'modules::dstorage::tests::removing_a_lane_releases_its_staging_reservation',
+        'modules::dstorage::tests::a_status_waits_for_every_earlier_read'
+    )
     # Missing endpoint pages do not imply that the interior of a texture's
     # reservation is absent. Keep this restored consolidation fix mandatory.
     Invoke-RequiredSuite 'victory-gpu' 'texture::title_memory_tests::' @(

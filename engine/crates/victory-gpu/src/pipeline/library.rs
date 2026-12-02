@@ -490,6 +490,11 @@ const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+// The bounded ordering hint consumed by the preparation commands. The
+// historical early list is still the authority for membership.
+const FIRST_USE_FILE: &str = "early-pipeline-order.txt";
+const FIRST_USE_FORMAT: &str = "COASTLINE_PIPELINE_ORDER_V1";
+const FIRST_USE_MAX: usize = 8192;
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -665,10 +670,9 @@ pub(crate) fn save(now: bool) {
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
-        }
-        if added == 0 {
-            0
+            None
+        } else if added == 0 {
+            Some(0)
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
@@ -680,12 +684,17 @@ pub(crate) fn save(now: bool) {
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
-            size
+            Some(size)
         }
+    };
+    let Some(bytes) = bytes else {
+        // A run served by the library can still learn new priorities.
+        save_first_use(dir);
+        return;
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let used: Vec<String> = used().iter().flat_map(|state| &state.keys).cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -706,14 +715,17 @@ pub(crate) fn save(now: bool) {
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
+        Ok(()) => {
+            save_first_use(dir);
+            tracing::info!(
+                bytes,
+                early = used.len(),
+                made = MADE.load(Ordering::Relaxed),
+                loaded = LOADED.load(Ordering::Relaxed),
+                started_early = EARLY.load(Ordering::Relaxed),
+                "host pipeline library saved"
+            );
+        }
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
 }
@@ -808,20 +820,52 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     }
 }
 
-/// Title pipeline keys requested by draws or dispatches (this run and the last).
-static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+struct UsedPipelines {
+    /// Title pipelines requested by draws or dispatches in this or a prior run.
+    keys: HashSet<String>,
+    /// The order in which this run first requested its pipelines.
+    first_use: std::collections::HashMap<String, usize>,
+}
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
+impl UsedPipelines {
+    fn note(&mut self, key: &str) -> (bool, bool) {
+        let known = self.keys.contains(key);
+        let added = !known && self.keys.len() < EARLY_MAX;
+        if added {
+            self.keys.insert(key.to_owned());
+        }
+        let rank = self.first_use.len();
+        let ranked = (known || added) && rank < FIRST_USE_MAX && !self.first_use.contains_key(key);
+        if ranked {
+            self.first_use.insert(key.to_owned(), rank);
+        }
+        (added, ranked)
+    }
+
+    fn ordered_keys(&self) -> Vec<String> {
+        let mut keys = vec![String::new(); self.first_use.len()];
+        for (key, &rank) in &self.first_use {
+            keys[rank] = key.clone();
+        }
+        keys
+    }
+}
+
+static USED: Mutex<Option<UsedPipelines>> = Mutex::new(None);
+static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+static FIRST_USE_CHANGED: AtomicBool = AtomicBool::new(false);
+
+fn used() -> std::sync::MutexGuard<'static, Option<UsedPipelines>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
         let listed = DIR
             .get()
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        tracing::info!(pipelines = set.len(), "title pipelines to start early");
-        *used = Some(set);
+        let keys: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        tracing::info!(pipelines = keys.len(), "title pipelines to start early");
+        *used = Some(UsedPipelines { keys, ..UsedPipelines::default() });
     }
     used
 }
@@ -836,21 +880,62 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    used().as_ref().is_some_and(|state| state.keys.contains(key))
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    let (added, ranked) = used.get_or_insert_default().note(key);
+    if added {
         USED_CHANGED.store(true, Ordering::Relaxed);
+    }
+    if ranked {
+        FIRST_USE_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn save_first_use(dir: &std::path::Path) {
+    // A preload process with no actual draws leaves the previous trace alone.
+    if !FIRST_USE_CHANGED.load(Ordering::Relaxed) {
+        return;
+    }
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if !FIRST_USE_CHANGED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let order = used().as_ref().map_or_else(Vec::new, UsedPipelines::ordered_keys);
+    let fingerprint = super::known::fingerprint();
+    let mut text = format!("{FIRST_USE_FORMAT} {fingerprint}\n");
+    for key in order {
+        text.push_str(&key);
+        text.push('\n');
+    }
+    if let Err(error) = write_atomically(&dir.join(FIRST_USE_FILE), text.as_bytes()) {
+        FIRST_USE_CHANGED.store(true, Ordering::Relaxed);
+        tracing::warn!(%error, "pipeline first-use order not saved");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_use_order_includes_existing_keys_and_stays_bounded() {
+        let mut tracked = UsedPipelines { keys: HashSet::from(["previous".to_owned()]), ..UsedPipelines::default() };
+        assert_eq!(tracked.note("new"), (true, true));
+        assert_eq!(tracked.note("previous"), (false, true));
+        assert_eq!(tracked.note("new"), (false, false));
+        assert_eq!(tracked.ordered_keys(), ["new", "previous"]);
+        for n in 0..FIRST_USE_MAX - 2 {
+            assert_eq!(tracked.note(&format!("{n}")), (true, true));
+        }
+        assert_eq!(tracked.note("over the ranking limit"), (true, false));
+        assert!(tracked.keys.contains("over the ranking limit"));
+        assert_eq!(tracked.ordered_keys().len(), FIRST_USE_MAX);
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {

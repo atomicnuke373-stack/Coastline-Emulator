@@ -369,17 +369,36 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
-    let mut taken = vec![false; does.len()];
-    let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut has_copy = false;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                has_copy = true;
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Placed { .. } => has_copy = true,
+            Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
     }
+    // With no copies, only requested fills can be moved. Their read ranges
+    // cannot create dependencies or conflict with a copy inside a list.
+    if !has_copy {
+        for &i in &more {
+            takes(&does[i])?;
+        }
+        if more.len() > MOST {
+            return Err("too many steps depend on it");
+        }
+        return Ok(more.into_iter().map(|i| (i, 0)).collect());
+    }
+    let mut taken = vec![false; does.len()];
+    let (mut read, mut written) = (Vec::new(), Vec::new());
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
@@ -1237,6 +1256,26 @@ mod tests {
             copy(4900, 9000, 100, false),
         ];
         assert_eq!(planned(&does), [(0, 0)]);
+    }
+
+    #[test]
+    fn fills_without_copies_keep_their_order_and_validation() {
+        let no_destination = Does::Fill { src: 32, len: 64, asked: true, to: false };
+        let blocked_read = Does::Read { from: 10, to: 24, asked: true };
+        let unavailable = Err("a fill of memory the card cannot be given the bytes of");
+        assert_eq!(
+            planned(&[fill(8, 32, true), stuck(8, 32), fill(16, 32, true)]),
+            [(0, 0), (2, 0)]
+        );
+        assert_eq!(plan(&[no_destination], 2, true, &mut None), unavailable);
+        assert_eq!(plan(&[no_destination, blocked_read], 2, true, &mut None), Err("a texture reads it"));
+        assert_eq!(plan(&[no_destination, Does::Run], 2, true, &mut None), Err("a step of ours runs"));
+        let mut fills = vec![fill(0, 32, true); MOST];
+        assert_eq!(planned(&fills).len(), MOST);
+        fills.push(fill(0, 32, true));
+        assert_eq!(plan(&fills, 2, true, &mut None), Err("too many steps depend on it"));
+        fills[MOST] = no_destination;
+        assert_eq!(plan(&fills, 2, true, &mut None), unavailable);
     }
 
     /// What depends on a taken step, or it on it, is taken too, on the level

@@ -1,6 +1,7 @@
 // Coastline launcher — GPL-3.0-or-later.
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -13,12 +14,22 @@ namespace Coastline
     {
         public static string DescribeProgress(string line)
         {
-            var scan = Regex.Match(line, @"^shader scan: files=(\d+) ready=(\d+) translated=(\d+) cached=(\d+) failed=(\d+) unreadable=(\d+) oversized=(\d+)(?: corrupt=(\d+))?(?: indexed=(\d+))?");
-            if (scan.Success) return "Scanning game files · " + scan.Groups[1].Value + " files · " + scan.Groups[2].Value
-                + " shaders ready (" + scan.Groups[3].Value + " new, " + scan.Groups[4].Value + " reused) · " + scan.Groups[5].Value
-                + " failed · " + scan.Groups[6].Value + " unreadable, " + scan.Groups[7].Value + " oversized files"
-                + (scan.Groups[8].Success && scan.Groups[8].Value != "0" ? " · " + scan.Groups[8].Value + " corrupt records" : "")
-                + (scan.Groups[9].Success && scan.Groups[9].Value != "0" ? " · " + scan.Groups[9].Value + " files reused from index" : "");
+            var scan = Regex.Match(line, @"^shader scan: files=(\d+) ready=(\d+) translated=(\d+) cached=(\d+) failed=(\d+) unreadable=(\d+) oversized=(\d+)(?: corrupt=(\d+))?(?: indexed=(\d+))?(?: bytes_read=(\d+))?(?: large_records=(\d+))?");
+            if (scan.Success)
+            {
+                long bytes;
+                string read = "";
+                if (Int64.TryParse(scan.Groups[10].Value, NumberStyles.None, CultureInfo.InvariantCulture, out bytes) && bytes >= (1L << 20))
+                    read = bytes >= (1L << 30)
+                        ? " · " + (bytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + " GiB read"
+                        : " · " + (bytes >> 20).ToString(CultureInfo.InvariantCulture) + " MiB read";
+                return "Scanning game files · " + scan.Groups[1].Value + " files · " + scan.Groups[2].Value
+                    + " shaders ready (" + scan.Groups[3].Value + " new, " + scan.Groups[4].Value + " reused) · " + scan.Groups[5].Value
+                    + " failed · " + scan.Groups[6].Value + " unreadable, " + scan.Groups[7].Value + " oversized files"
+                    + (scan.Groups[8].Success && scan.Groups[8].Value != "0" ? " · " + scan.Groups[8].Value + " corrupt records" : "")
+                    + (scan.Groups[9].Success && scan.Groups[9].Value != "0" ? " · " + scan.Groups[9].Value + " files reused from index" : "")
+                    + (scan.Groups[11].Success && scan.Groups[11].Value != "0" ? " · " + scan.Groups[11].Value + " oversized records" : "") + read;
+            }
             var start = Regex.Match(line, @"(\d+) to make, (\d+) processes");
             if (start.Success) return "Preparing " + start.Groups[1].Value + " recorded pipelines with " + start.Groups[2].Value + " workers…";
             var count = Regex.Match(line, @"^(\d+) of (\d+), (\d+) s");

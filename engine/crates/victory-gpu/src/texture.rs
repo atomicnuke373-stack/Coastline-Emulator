@@ -1910,12 +1910,41 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+const FINGERPRINT_WINDOW: usize = 16 << 10;
+
+fn fingerprint_windows(len: usize) -> impl Iterator<Item = (usize, usize)> {
+    let window = FINGERPRINT_WINDOW;
+    let (windows, count) = if len <= 3 * window {
+        ([(0, len), (0, 0), (0, 0)], 1)
+    } else {
+        ([(0, window), ((len / 2) & !0xfff, window), (len - window, window)], 3)
+    };
+    windows.into_iter().take(count)
+}
+
+/// Whether a block actually sampled by the fingerprint is currently
+/// mapped at another address. This is only a hint for when to poll.
+pub(crate) fn fingerprint_has_alias(at: u64, len: u64) -> bool {
+    const BLOCK: usize = 64 << 10;
+    const MASK: usize = BLOCK - 1;
+    let (Ok(at), Ok(len)) = (usize::try_from(at), usize::try_from(len)) else { return false };
+    if len == 0 || at.checked_add(len).is_none() {
+        return false;
+    }
+    fingerprint_windows(len).any(|(offset, bytes)| {
+        let first = at + offset;
+        let last = first + bytes - 1;
+        ((first & !MASK)..=(last & !MASK)).step_by(BLOCK).any(|page| {
+            (2..=crate::watch::MANY_VIEWS).contains(&crate::inplace::pages_of(page).len())
+        })
+    })
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1923,18 +1952,11 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
+        read.resize(3 * FINGERPRINT_WINDOW, 0);
+        for (from, bytes) in fingerprint_windows(len) {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
-        };
-        if len <= 3 * WINDOW {
-            take(0, len);
-        } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
-use crate::descriptor::View;
+use crate::descriptor::{View, host::RecheckLook};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -881,6 +881,46 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// At most 32 alias lookups and early checks from one frame's uploads.
+/// Keep the original first check when the earlier sample is unchanged.
+const ALIAS_RECHECK_LIMIT: u64 = 32;
+
+fn reserve_alias_recheck(state: &AtomicU64, frame: u64) -> bool {
+    const BITS: u32 = 6;
+    const MASK: u64 = (1 << BITS) - 1;
+    let Some(base) = frame.checked_mul(1 << BITS) else { return false };
+    state.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        let used_frame = used & !MASK;
+        if used_frame < base {
+            Some(base + 1)
+        } else if used_frame == base && used & MASK < ALIAS_RECHECK_LIMIT {
+            Some(used + 1)
+        } else {
+            None
+        }
+    }).is_ok()
+}
+
+fn next_texture_recheck(frame: u64, uploaded: u64, look: RecheckLook) -> Option<(u64, RecheckLook)> {
+    let first = uploaded.saturating_add(RECHECK_FRAMES[0]);
+    if look == RecheckLook::EarlyAlias && frame < first {
+        return Some((first, RecheckLook::First));
+    }
+    let next = match look {
+        RecheckLook::EarlyAlias | RecheckLook::First => 1,
+        RecheckLook::Later(looks) => usize::from(looks) + 1,
+    };
+    RECHECK_FRAMES.get(next).map(|&wait| (frame.saturating_add(wait), RecheckLook::Later(next as u8)))
+}
+
+fn early_alias_recheck(frame: u64, at: u64, len: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_RECHECK").is_none_or(|v| v != "0"))
+        && reserve_alias_recheck(&STATE, frame)
+        && crate::texture::fingerprint_has_alias(at, len)
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -1155,6 +1195,52 @@ pub(crate) fn dispatched() -> u64 {
 /// What a render target or depth view of the host is made from: the host
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
+
+struct TargetViews {
+    colours: Vec<(Option<&'static ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>, TargetKey)>,
+    depth: Option<(&'static ID3D12Resource, crate::descriptor::RtvRecord)>,
+}
+
+impl TargetViews {
+    fn read(handles: &[u64], depth: u64) -> Self {
+        let mut colours = Vec::with_capacity(handles.len());
+        for &handle in handles {
+            let Some(record) = crate::descriptor::rtv_record(handle) else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(handle = format_args!("{handle:#x}"), "render target without a recorded view"));
+                continue;
+            };
+            if let Some(texture) = crate::resource::host_resource(record.resource) {
+                colours.push((Some(texture), record.desc(), (texture.as_raw() as usize, record.key())));
+            } else if let Some(desc) = record.desc().filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0) {
+                // A typed null view still takes its slot. Otherwise the
+                // next live view would get the pixel shader's wrong output.
+                colours.push((None, Some(desc), (0, record.key())));
+            }
+        }
+        let depth = crate::descriptor::dsv_record(depth)
+            .and_then(|record| Some((crate::resource::host_resource(record.resource)?, record)));
+        Self { colours, depth }
+    }
+
+    fn depth_key(&self) -> Option<TargetKey> {
+        self.depth.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()))
+    }
+
+    fn bind(&self, host: &crate::host::Host, list: &HostList) {
+        let rtvs: Vec<_> = self.colours.iter().map(|(texture, desc, _)| host.rtv(*texture, desc.as_ref())).collect();
+        let dsv = self.depth.as_ref().map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        // SAFETY: an open list; the views were just made.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        };
+    }
+}
 
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
@@ -1503,42 +1589,17 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
-        for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
-                once!(
-                    handle = format_args!("{h:#x}"),
-                    "render target without a recorded view"
-                );
-                continue;
-            };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
-                // A typed null view (or a target without a host copy) still
-                // takes its slot: left out, the next live target would move
-                // into it and the pixel shader's outputs reach the wrong
-                // targets.
-                // shortcut: a view without a description or a format has no
-                // null view to stand for it and is left out, as before.
-                let null = record
-                    .desc()
-                    .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    views.push((None, Some(desc)));
-                    keys.push((0, record.key()));
-                }
-                continue;
-            };
-            self.targets.push(record.resource as usize);
-            #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
-            views.push((Some(texture), record.desc()));
-            keys.push((texture.as_raw() as usize, record.key()));
+        let views = TargetViews::read(handles, depth);
+        for (texture, _, (_, (resource, _))) in &views.colours {
+            if texture.is_some() {
+                self.targets.push(*resource);
+                #[cfg(feature = "diagnostics")]
+                crate::capture::note_target(*resource as This);
+            }
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+        if let Some((texture, record)) = &views.depth {
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
@@ -1546,9 +1607,8 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record))
-        });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        }
+        let now = (views.colours.iter().map(|v| v.2).collect(), views.depth_key());
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
@@ -1556,17 +1616,7 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        views.bind(host, list);
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -1908,6 +1958,59 @@ impl State {
         true
     }
 
+    fn uses_fixed_depth_view(&self, p: &HostPipeline, compute: bool, resource: usize) -> bool {
+        p.stages.iter().any(|stage| stage.translated().tables.groups.iter().any(|group| {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                return false;
+            };
+            group.entries.iter().filter(|entry| entry.kind == ResourceType::Srv).any(|entry| {
+                let Some(handle) = table.checked_add(u64::from(entry.table_offset_dwords) * 4) else {
+                    return false;
+                };
+                self.heap_of(handle).is_some_and(|heap| heap.index(handle).is_some())
+                    && matches!(crate::descriptor::view(handle), Some(View::Shader(object, _)) if object == resource)
+                    && crate::resource::alias_of(resource as This).is_none()
+            })
+        }))
+    }
+
+    /// Repairs the preceding depth write at a known draw/dispatch boundary.
+    /// The pass changes the heaps, PSO and graphics root. Invalidate both
+    /// root caches so the ordinary bind re-emits the appropriate root
+    /// arguments. Restore targets and raster state already set by the title.
+    pub(crate) fn sync_depth_planes_before_binding(&mut self, list: &HostList, consumers: &[usize]) -> bool {
+        if consumers.is_empty() || !self.topology_set || self.topology == 0
+            || self.viewports.is_empty() || self.scissors.is_empty()
+        {
+            return false;
+        }
+        let (Some(host), Some((keys, depth))) = (crate::host::host(), self.host_targets.as_ref()) else {
+            return false;
+        };
+        let views = TargetViews::read(&self.target_handles, self.depth_handle);
+        if !views.colours.iter().map(|v| v.2).eq(keys.iter().copied()) || views.depth_key() != *depth {
+            // A descriptor was rewritten after the original binding. The
+            // original bound view cannot be reconstructed from its handle.
+            return false;
+        }
+        unsettle_indirect(list);
+        let mut ran = false;
+        for &resource in consumers {
+            ran |= list.early_depth_plane(resource as This);
+        }
+        if ran {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps_set = false;
+            views.bind(host, list);
+            self.set_topology(list, self.topology);
+            crate::draw::viewports(list, &self.viewports);
+            let scissors = std::mem::take(&mut self.scissors);
+            self.set_scissors(list, &scissors);
+        }
+        ran
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -1917,6 +2020,14 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        static EARLY_DEPTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *EARLY_DEPTH.get_or_init(|| std::env::var_os("VICTORY_DEPTH_PLANE_EARLY").is_none_or(|v| v != "0")) {
+            let mut planes = list.pending_depth_planes();
+            planes.retain(|&resource| {
+                (!compute && resource == self.depth) || self.uses_fixed_depth_view(p, compute, resource)
+            });
+            self.sync_depth_planes_before_binding(list, &planes);
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -3326,13 +3437,13 @@ impl State {
                 knew if queue_batch() && host.texture_slot_write(index) == Some(write) => knew,
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
-            if let Some((at, len, print, looks, uploaded)) = checked {
+            if let Some((at, len, print, look, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                    tells.tell(index, write, match next_texture_recheck(frame, uploaded, look) {
+                        Some((due, next)) => Told::Recheck(due, (at, len), print, next, uploaded),
                         None => Told::Done(None),
                     });
                     continue;
@@ -3356,7 +3467,8 @@ impl State {
                         address = format_args!("{at:#x}"),
                         bytes = len,
                         frames_after_upload = frame.saturating_sub(uploaded),
-                        looks,
+                        looks = match look { RecheckLook::Later(n) => n, _ => 0 },
+                        early_alias_probe = look == RecheckLook::EarlyAlias,
                         changed = n + 1,
                         "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
                     );
@@ -3369,6 +3481,7 @@ impl State {
                 heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle))
                     .map_or((None, None), |(view, key)| (Some(view), Some(key)))
             });
+            let placed_view = matches!(&held, Some(View::Placed(false, _, _)));
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
@@ -3565,7 +3678,7 @@ impl State {
                     memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
                 });
                 tells.tell(index, write, match memory {
-                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, RecheckLook::First, frame),
                     None => Told::Done(again),
                 });
                 continue;
@@ -3698,7 +3811,16 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             tells.tell(index, write, match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                Some((at, len, print)) => {
+                    let (wait, look) = if frame_pass && placed_view && again_in == RECHECK_FRAMES[0]
+                        && early_alias_recheck(frame, at, len)
+                    {
+                        (1, RecheckLook::EarlyAlias)
+                    } else {
+                        (again_in, RecheckLook::First)
+                    };
+                    Told::Recheck(frame.saturating_add(wait), (at, len), print, look, frame)
+                }
                 None => Told::Done(again),
             });
         }
@@ -6067,6 +6189,27 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alias_texture_rechecks_are_bounded_and_keep_the_normal_check_due() {
+        use super::{ALIAS_RECHECK_LIMIT, AtomicU64, RecheckLook, next_texture_recheck, reserve_alias_recheck};
+        let state = AtomicU64::new(0);
+        for frame in [0, 1, 100] {
+            for _ in 0..ALIAS_RECHECK_LIMIT {
+                assert!(reserve_alias_recheck(&state, frame));
+            }
+            assert!(!reserve_alias_recheck(&state, frame));
+        }
+        assert!(!reserve_alias_recheck(&state, 99));
+        assert!(reserve_alias_recheck(&state, 101));
+        assert_eq!(next_texture_recheck(101, 100, RecheckLook::EarlyAlias), Some((104, RecheckLook::First)));
+        assert_eq!(next_texture_recheck(104, 100, RecheckLook::First), Some((116, RecheckLook::Later(1))));
+        // When the earlier check itself was delayed, it replaces the
+        // regular first sample without adding redundant work.
+        assert_eq!(next_texture_recheck(104, 100, RecheckLook::EarlyAlias), Some((116, RecheckLook::Later(1))));
+        assert_eq!(next_texture_recheck(116, 100, RecheckLook::Later(1)), Some((156, RecheckLook::Later(2))));
+        assert_eq!(next_texture_recheck(676, 100, RecheckLook::Later(4)), None);
+    }
+
     use super::staging_budget_per_frame;
 
     #[test]

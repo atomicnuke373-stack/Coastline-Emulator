@@ -652,18 +652,26 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+/// Whether an already-asked range has a shadow page that was never copied
+/// or has a newer write. `None` means the journal cannot answer. This checks
+/// the current snapshot without copying out its write records.
+pub(crate) fn asked_stale(start: usize, end: usize, base: usize, copied: &[u64]) -> Option<bool> {
+    journal().asked_stale(start / PAGE, end.div_ceil(PAGE), base, copied)
+}
+
+impl Journal {
+    fn asked_stale(&self, first: usize, last: usize, base: usize, copied: &[u64]) -> Option<bool> {
+        if !self.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return None;
+        }
+        let first = first.max(base);
+        let last = last.min(base.saturating_add(copied.len()));
+        if first >= last {
+            return Some(false);
+        }
+        let stale_write = self.written.range(first..last).any(|(&page, &write)| write > copied[page - base]);
+        Some(stale_write || copied[first - base..last - base].contains(&0))
+    }
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -3357,6 +3365,23 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn stale_check_requires_one_asked_range_and_clips_to_the_shadow() {
+        let journal = Journal {
+            written: BTreeMap::from([(9, 8), (11, 6), (12, 5), (14, 8)]),
+            parts: Default::default(),
+            ahead: vec![(9, 12), (12, 15)],
+            ahead_asked: 8,
+            kept: true,
+        };
+        assert_eq!(journal.asked_stale(11, 13, 10, &[7, 5, 0, 7]), None);
+        assert_eq!(journal.asked_stale(9, 12, 10, &[7, 5, 0, 7]), Some(true));
+        assert_eq!(journal.asked_stale(9, 12, 10, &[7, 6, 0, 7]), Some(false));
+        assert_eq!(journal.asked_stale(12, 15, 10, &[7, 6, 0, 7]), Some(true));
+        assert_eq!(journal.asked_stale(12, 15, 10, &[7, 6, 5, 7]), Some(false));
+        assert_eq!(journal.asked_stale(12, 15, 10, &[7, 6]), Some(false));
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {

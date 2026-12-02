@@ -1,3 +1,20 @@
+COASTLINE PREVIEW 7 - 2 DECEMBER 2026
+
+- Eligible same-list depth reads see the updated plane before the draw or
+  dispatch. The inserted work restores the guest bindings and retains its
+  temporary descriptors through GPU completion.
+- Unbound texture views leave room in the streaming queue for real uploads.
+  A bounded early check refreshes sampled bindless textures with aliased memory.
+- Fill-only GPU batches avoid copy-dependency planning. Requests waiting to
+  allocate a buffer release their table read guard until they can proceed.
+  Write-watch checks reuse the existing journal without copying its ranges.
+- DirectStorage can start one smaller request while a large request waits for
+  staging, then reserves the next space for the blocked request.
+- Shader preparation offers 12 and 16 workers and ranks compatible known
+  pipelines by first use. Manual scans read large archives in bounded windows.
+  Start game now can finish the current launch without more preparation.
+- The rendering-health report can correlate slow presents with the timing CSV.
+
 COASTLINE PREVIEW 6 BRANDING UPDATE - 2 DECEMBER 2026
 
 - The game window, launcher, F1 menu and packaged engine use the Coastline name.

@@ -3,16 +3,15 @@
 //! what is still usable under the current translator and GPU settings.
 
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-
-use crate::shader::Source;
 
 // Change the version when the set of recognized source records changes.
 const INDEX_VERSION: &str = "coastline shader source ranges v1";
 const MAX_INDEX_BYTES: usize = 8 << 20;
-const MAX_GAP: usize = 16 << 10;
+const MAX_GAP: u64 = 16 << 10;
+pub(crate) const MAX_SPANS: usize = (MAX_INDEX_BYTES - 65) / 16;
 
 pub(crate) struct FileIndex {
     path: PathBuf,
@@ -22,7 +21,7 @@ pub(crate) struct FileIndex {
 
 pub(crate) struct Ranges {
     pub packed: bool,
-    spans: Vec<Range<u32>>,
+    pub spans: Vec<Range<u64>>,
 }
 
 impl FileIndex {
@@ -58,31 +57,37 @@ impl FileIndex {
         if self.stamp.as_bytes() != stamp {
             return None;
         }
-        let (&packed, spans) = ranges.split_first()?;
-        if packed > 1 || !spans.len().is_multiple_of(8) {
+        let (&flags, spans) = ranges.split_first()?;
+        // The low bit marks SGD5 carriers. Older indexes leave the width bit
+        // clear and store two u32 offsets per range.
+        let width = if flags & 2 == 0 { 4 } else { 8 };
+        if flags > 3 || !spans.len().is_multiple_of(2 * width) {
             return None;
         }
         let mut end_of_previous = 0;
-        let mut found = Vec::with_capacity(spans.len() / 8);
-        for span in spans.chunks_exact(8) {
-            let start = u32::from_le_bytes(span[..4].try_into().ok()?);
-            let end = u32::from_le_bytes(span[4..].try_into().ok()?);
-            if start < end_of_previous || start >= end || u64::from(end) > self.size {
+        let mut found = Vec::with_capacity(spans.len() / (2 * width));
+        let offset = |bytes: &[u8]| match width {
+            4 => Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?))),
+            _ => Some(u64::from_le_bytes(bytes.try_into().ok()?)),
+        };
+        for span in spans.chunks_exact(2 * width) {
+            let start = offset(&span[..width])?;
+            let end = offset(&span[width..])?;
+            if start < end_of_previous || start >= end || end > self.size {
                 return None;
             }
             found.push(start..end);
             end_of_previous = end;
         }
         Some(Ranges {
-            packed: packed == 1,
+            packed: flags & 1 != 0,
             spans: found,
         })
     }
 
-    pub fn save(&self, sources: &[Source<'_>], packed: bool) -> io::Result<()> {
-        let mut spans: Vec<_> = sources.iter().map(Source::file_range).collect();
+    pub fn save(&self, mut spans: Vec<Range<u64>>, packed: bool) -> io::Result<()> {
         spans.sort_unstable_by_key(|span| span.start);
-        let mut merged: Vec<Range<usize>> = Vec::new();
+        let mut merged: Vec<Range<u64>> = Vec::new();
         for span in spans {
             if let Some(last) = merged.last_mut()
                 && span.start <= last.end.saturating_add(MAX_GAP)
@@ -92,15 +97,17 @@ impl FileIndex {
                 merged.push(span);
             }
         }
-        if merged.len() > (MAX_INDEX_BYTES - 65) / 8 || self.size > u64::from(u32::MAX) {
+        let wide = merged.last().is_some_and(|span| span.end > u64::from(u32::MAX));
+        let width = if wide { 8 } else { 4 };
+        if merged.len() > (MAX_INDEX_BYTES - 65) / (2 * width) {
             return Ok(());
         }
-        let mut body = Vec::with_capacity(33 + 8 * merged.len());
+        let mut body = Vec::with_capacity(33 + 2 * width * merged.len());
         body.extend_from_slice(self.stamp.as_bytes());
-        body.push(u8::from(packed));
+        body.push(u8::from(packed) | (u8::from(wide) << 1));
         for span in merged {
-            body.extend_from_slice(&(span.start as u32).to_le_bytes());
-            body.extend_from_slice(&(span.end as u32).to_le_bytes());
+            body.extend_from_slice(&span.start.to_le_bytes()[..width]);
+            body.extend_from_slice(&span.end.to_le_bytes()[..width]);
         }
         let directory = self.path.parent().expect("an index always has a directory");
         let mut temp = tempfile::NamedTempFile::new_in(directory)?;
@@ -108,19 +115,6 @@ impl FileIndex {
         temp.write_all(&body)?;
         temp.persist(&self.path)?;
         Ok(())
-    }
-}
-
-impl Ranges {
-    pub fn read(&self, file: &mut File) -> io::Result<Vec<Vec<u8>>> {
-        let mut blocks = Vec::with_capacity(self.spans.len());
-        for span in &self.spans {
-            file.seek(SeekFrom::Start(u64::from(span.start)))?;
-            let mut block = vec![0u8; (span.end - span.start) as usize];
-            file.read_exact(&mut block)?;
-            blocks.push(block);
-        }
-        Ok(blocks)
     }
 }
 

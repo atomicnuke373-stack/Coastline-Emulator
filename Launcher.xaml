@@ -37,7 +37,7 @@
           <TextBlock Text="C" FontFamily="Arial Black" FontWeight="Black" FontSize="40" Foreground="{StaticResource Accent}" Margin="0,-5,15,0"/>
           <StackPanel><TextBlock Text="COASTLINE" FontSize="23" FontWeight="Bold"/><TextBlock Text="EMULATOR / NVIDIA" FontSize="11" Foreground="{StaticResource Muted}" Margin="1,3,0,0"/></StackPanel>
         </StackPanel>
-        <TextBlock Text="PREVIEW 0.1.4" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
+        <TextBlock Text="PREVIEW 7" HorizontalAlignment="Right" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,7,0,0"/>
       </Grid>
       <Grid x:Name="Home" Grid.Row="1">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -60,6 +60,7 @@
               <TextBlock Grid.Column="2" Text="&#xE8A7;" FontFamily="Segoe MDL2 Assets" FontSize="19" VerticalAlignment="Center"/>
             </Grid>
           </Button>
+          <Button x:Name="PlayNow" Content="Start game now" Visibility="Collapsed" Height="42" Margin="0,0,0,12"/>
           <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="146"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
             <Button x:Name="Settings" Height="61" Padding="14,13" AutomationProperties.Name="Settings"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="18" Margin="0,0,10,0" VerticalAlignment="Center"/><TextBlock Text="Settings" FontSize="16" FontWeight="SemiBold"/></StackPanel></Button>
             <Button x:Name="Setup" Grid.Column="2" Height="61" Padding="14,13" AutomationProperties.Name="Emulator setup"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="18" Margin="0,0,10,0" VerticalAlignment="Center"/><TextBlock Text="Emulator setup" FontSize="16" FontWeight="SemiBold"/></StackPanel></Button>
@@ -94,7 +95,7 @@
           <TextBlock Text="Shader preparation" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,14"/>
           <Grid Width="590" HorizontalAlignment="Left"><Grid.ColumnDefinitions><ColumnDefinition Width="350"/><ColumnDefinition Width="20"/><ColumnDefinition Width="220"/></Grid.ColumnDefinitions>
             <StackPanel><TextBlock Text="Before Play" FontWeight="SemiBold" Margin="0,0,0,8"/><ComboBox x:Name="ShaderCoverage" AutomationProperties.Name="Shader preparation before Play"><ComboBoxItem Content="All discovered pipelines · more coverage"/><ComboBoxItem Content="Previously used pipelines · shorter wait"/></ComboBox></StackPanel>
-            <StackPanel Grid.Column="2"><TextBlock Text="Compiler workers" FontWeight="SemiBold" Margin="0,0,0,8"/><ComboBox x:Name="ShaderWorkers" AutomationProperties.Name="Shader compiler workers"><ComboBoxItem Tag="1" Content="1 · lowest memory use"/><ComboBoxItem Tag="2" Content="2 · default"/><ComboBoxItem Tag="4" Content="4 workers"/><ComboBoxItem Tag="6" Content="6 · more CPU and RAM"/><ComboBoxItem Tag="8" Content="8 · highest memory use"/></ComboBox></StackPanel>
+            <StackPanel Grid.Column="2"><TextBlock Text="Compiler workers" FontWeight="SemiBold" Margin="0,0,0,8"/><ComboBox x:Name="ShaderWorkers" AutomationProperties.Name="Shader compiler workers"><ComboBoxItem Tag="1" Content="1 · lowest memory use"/><ComboBoxItem Tag="2" Content="2 · default"/><ComboBoxItem Tag="4" Content="4 workers"/><ComboBoxItem Tag="6" Content="6 workers"/><ComboBoxItem Tag="8" Content="8 workers"/><ComboBoxItem Tag="12" Content="12 · more CPU and RAM"/><ComboBoxItem Tag="16" Content="16 · highest memory use"/></ComboBox></StackPanel>
           </Grid>
           <TextBlock Text="Play prepares the full recorded catalogue by default. The first pass can take a long time; compatible completed work is reused. More workers may finish sooner but use more memory. Save settings to keep these choices." Foreground="{StaticResource Muted}" FontSize="12" Width="590" HorizontalAlignment="Left" TextWrapping="Wrap" Margin="0,8,0,16"/>
           <Button x:Name="PrepareShaders" Content="Prepare all discovered shaders" HorizontalAlignment="Left" Padding="14,10"/>

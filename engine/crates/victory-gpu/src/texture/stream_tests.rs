@@ -18,6 +18,54 @@ const PAGE: usize = 4096;
 const BYTES: usize = SIDE * SIDE * 4;
 
 #[test]
+fn texture_fingerprint_detects_a_write_through_an_aliased_mapping() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+    };
+
+    const SIZE: usize = 64 << 10;
+    struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+    impl Drop for View {
+        fn drop(&mut self) {
+            crate::inplace::views_gone(self.0.Value as usize, SIZE);
+            // SAFETY: this is the private test's mapped view, released once.
+            unsafe { UnmapViewOfFile(self.0) };
+        }
+    }
+
+    // SAFETY: a private, zero-initialized section. Both mappings hold
+    // their own reference, so the section handle can close after mapping.
+    let (first, second) = unsafe {
+        let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
+            PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+        assert!(!section.is_null());
+        let first = View(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE));
+        let second = View(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE));
+        assert!(!first.0.Value.is_null() && !second.0.Value.is_null());
+        assert_ne!(first.0.Value, second.0.Value);
+        CloseHandle(section);
+        (first, second)
+    };
+    let first_page = first.0.Value as usize;
+    let second_page = second.0.Value as usize;
+    let section_key = first_page;
+    let at = (first_page + PAGE) as u64;
+    crate::inplace::title_memory_view(first_page, SIZE, section_key, 0);
+    assert!(!super::fingerprint_has_alias(at, PAGE as u64));
+    crate::inplace::title_memory_view(second_page, SIZE, section_key, 0);
+    assert!(super::fingerprint_has_alias(at, PAGE as u64));
+    assert!(!super::fingerprint_has_alias(at, 0));
+    let before = super::fingerprint(at, PAGE as u64);
+    // SAFETY: write within the second writable view only. No notice is
+    // sent to the texture queue for the first view.
+    unsafe { second.0.Value.cast::<u8>().add(PAGE).write(0x5a) };
+    assert_ne!(super::fingerprint(at, PAGE as u64), before);
+    drop(second);
+    assert!(!super::fingerprint_has_alias(at, PAGE as u64));
+}
+
+#[test]
 #[ignore = "requires D3D12; run explicitly with --features diagnostics and --ignored"]
 fn announced_sparse_texture_refresh_is_immediate() {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};

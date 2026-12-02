@@ -1238,7 +1238,7 @@ struct Waiting {
     /// ([`TextureQueue::recheck`]): where its memory is (address, bytes),
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
-    checked: (u64, u64, u64, u8, u64),
+    checked: Checked,
 }
 
 /// Which title slots the queue of textures picked by index holds, readable
@@ -1398,7 +1398,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: Checked::default() });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1461,7 +1461,16 @@ impl TextureQueue {
 /// What [`TextureQueue::recheck`] noted of a slot uploaded whole: where its
 /// memory is (address, bytes), its fingerprint, the looks that found it
 /// unchanged, the frame of the upload.
-pub(crate) type Checked = (u64, u64, u64, u8, u64);
+pub(crate) type Checked = (u64, u64, u64, RecheckLook, u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RecheckLook {
+    /// An extra first fingerprint check on a known aliased mapping.
+    EarlyAlias,
+    #[default]
+    First,
+    Later(u8),
+}
 
 /// What the pass over textures picked by index found of a slot it took, as
 /// told to the queue ([`HostHeap::texture_slots_told`]).
@@ -1472,7 +1481,7 @@ pub(crate) enum Told {
     Done(Option<(u64, u64)>),
     /// Uploaded whole, looked at again ([`HostHeap::texture_slot_recheck`]):
     /// from frame, memory (address, bytes), fingerprint, looks, upload frame.
-    Recheck(u64, (u64, u64), u64, u8, u64),
+    Recheck(u64, (u64, u64), u64, RecheckLook, u64),
     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
     Later(u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
@@ -1585,7 +1594,7 @@ impl TextureQueue {
     /// title that fills a texture's memory after it wrote the view (the
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
-    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
+    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: RecheckLook, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
@@ -1594,7 +1603,7 @@ impl TextureQueue {
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    fn checked(&self, index: u32) -> Option<Checked> {
         self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
     }
 
@@ -1606,7 +1615,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: Checked::default() });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2594,7 +2603,7 @@ impl HostHeap {
         due: u64,
         at: (u64, u64),
         print: u64,
-        looks: u8,
+        looks: RecheckLook,
         uploaded: u64,
     ) {
         let mut textures = self.queue(super::queue_site::TELL);
@@ -2603,7 +2612,7 @@ impl HostHeap {
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<Checked> {
         self.queue(super::queue_site::TELL).checked(index)
     }
 
@@ -3555,7 +3564,9 @@ impl HostHeap {
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
         let texture = match view {
-            Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+            // An unbound view cannot become readable through a later memory
+            // notification. The title must write a new address into the slot.
+            Some(View::Placed(false, resource, desc)) if resource[0] != 1 && (desc[10] | desc[11]) != 0 => {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
@@ -3577,7 +3588,8 @@ impl HostHeap {
         // slot shaders pick by index says what it says.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+                if resource[0] != 1 && (desc[10] | desc[11]) != 0
+                    && !self.tabled_lately(index, crate::frame::current()) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -6501,7 +6513,7 @@ mod tests {
         let (w1, w2) = (write(&q, 1), write(&q, 2));
         // Slot 1 uploaded whole at frame 10, looked at again from frame 14;
         // slot 2's memory not there at frame 10.
-        q.recheck(1, w1, 14, (0x1_0000, 4096), 7, 0, 10);
+        q.recheck(1, w1, 14, (0x1_0000, 4096), 7, RecheckLook::First, 10);
         q.later(2, w2, 10, 4);
         let c = q.census(20);
         assert_eq!((c[2], c[5]), (1, 1));
@@ -6691,6 +6703,38 @@ mod tests {
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
+    }
+
+    #[test]
+    fn an_unbound_placed_texture_does_not_use_a_streaming_slot() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            assert!(
+                !std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_some_and(|v| v == "1"),
+                "required D3D12 descriptor heap unavailable"
+            );
+            return;
+        };
+        let index = 1;
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let unbound = View::Placed(false, resource, [0; 16]);
+        let empty = || {
+            assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
+            assert!(!heap.placed.lock().unwrap().by_slot.contains_key(&index));
+        };
+
+        heap.note_buffer(index, Some(&unbound), false);
+        empty();
+
+        // Exercise a placed address with a zero low word.
+        let mut desc = [0; 16];
+        desc[11] = 0x7fed;
+        let bound = View::Placed(false, resource, desc);
+        heap.note_buffer(index, Some(&bound), false);
+        assert_eq!(heap.texture_slots_due(u64::MAX, 8).0[0].0, index);
+        assert_eq!(heap.placed.lock().unwrap().by_slot.get(&index), Some(&(0x7fedu64 << 32)));
+
+        heap.note_buffer(index, Some(&unbound), false);
+        empty();
     }
 
     /// `VICTORY_STALE_TEXTURES=0`: nothing is ever stale, and a view that
@@ -6913,7 +6957,7 @@ mod tests {
         }
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w31 = write(&q, 31);
-        q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
+        q.recheck(31, w31, 5, (0x2000, 4096), 9, RecheckLook::EarlyAlias, 2);
         let w32 = write(&q, 32);
         q.later(32, w32, 2, 4);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
@@ -6946,7 +6990,7 @@ mod tests {
         let what = [
             (0, Told::Done(None)),
             (1, Told::Done(Some((12, 4096)))),
-            (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
+            (2, Told::Recheck(14, (0x1000, 64), 7, RecheckLook::First, 10)),
             (3, Told::Later(10, 4)),
             (4, Told::Held(30)),
             // A write the queue does not hold any more: dropped.
@@ -6957,7 +7001,7 @@ mod tests {
         assert!(told.is_empty());
         b.texture_slot_done(0, w(0), None);
         b.texture_slot_done(1, w(1), Some((12, 4096)));
-        b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
+        b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, RecheckLook::First, 10);
         b.texture_slot_later(3, w(3), 10, 4);
         b.texture_slot_held(4, w(4), 30);
         b.texture_slot_done(5, 0, None);
@@ -7001,7 +7045,7 @@ mod tests {
         let w2 = write(&q, 2);
         q.later(2, w2, 4, 4);
         q.partly(2, w2, 6, 4096);
-        q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
+        q.recheck(2, w2, 8, (0x1000, 4096), 7, RecheckLook::First, 6);
         q.hold(2, w2, 9);
         assert_eq!(marks.get(2), Some(w2));
         q.remove(2);
@@ -7287,7 +7331,7 @@ mod bake_flip_tests {
         let old_write = heap.texture_slots_due(u64::MAX, 4).0[0].1;
         // The pass recorded an upload and cached its unchanged source
         // fingerprint before that upload's conversion actually ran.
-        heap.texture_slot_recheck(index, old_write, 1000, (start, 4096), 77, 0, 90);
+        heap.texture_slot_recheck(index, old_write, 1000, (start, 4096), 77, RecheckLook::First, 90);
         assert!(heap.texture_slot_checked(index).is_some());
         {
             let _made = heap.made.lock(index);

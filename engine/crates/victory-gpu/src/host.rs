@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
@@ -1339,6 +1339,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Cheap check before looking for a depth plane a shader just wrote.
+    depth_planes_pending: AtomicBool,
+    /// Depth-plane views owned by this list until all its submissions complete.
+    plane_views: Mutex<Vec<PlaneViews>>,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -1558,6 +1562,7 @@ type States = std::collections::HashMap<
 /// prelude copies one side into the other at submission if that side is
 /// behind then. From its first use of a side on, the list knows.
 struct TwinUse {
+    resource: usize,
     /// The depth texture (the title resource's host copy) and its twin.
     depth: std::sync::Arc<crate::resource::HostTexture>,
     twin: std::sync::Arc<crate::resource::Twin>,
@@ -1609,20 +1614,9 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with one or two
-/// passes a frame the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
-
-/// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// The root signature and pipeline, made once per twin and depth format
+/// (`None`: the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
-    step: u32,
-    next: AtomicU32,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -1635,34 +1629,9 @@ unsafe impl Send for PlanePass {}
 // SAFETY: as above.
 unsafe impl Sync for PlanePass {}
 
-fn plane_pass() -> Option<&'static PlanePass> {
-    static PASS: OnceLock<Option<PlanePass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain heap creation and queries.
-        unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?;
-            Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                made: Mutex::default(),
-            })
-        }
-    })
-    .as_ref()
-}
+static PLANE_PASS: PlanePass = PlanePass {
+    made: Mutex::new(Vec::new()),
+};
 
 /// Compiles function `entry` of `source` for `target` with the system's
 /// compiler, as the indirect-argument clamp is (`crate::indirect`).
@@ -1782,39 +1751,81 @@ impl PlanePass {
     }
 }
 
-/// Records into `list` the pass that draws `plane`, the twin of the depth
-/// plane of `depth`, into that plane: `depth` in the depth-write state,
-/// `plane` readable by pixel shaders. The pass sets the list's descriptor
-/// heap, graphics root signature, pipeline, depth target, viewport,
-/// scissor and topology and puts none of them back: it is for a list that
-/// records nothing of the title's after it.
+struct PlaneViews {
+    srv: ID3D12DescriptorHeap,
+    dsv: ID3D12DescriptorHeap,
+    capacity: u32,
+    used: u32,
+}
+
+impl PlaneViews {
+    fn new(host: &Host, count: u32) -> windows::core::Result<Self> {
+        let capacity = count.max(16).next_power_of_two();
+        let heap = |kind, flags| D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: capacity,
+            Flags: flags,
+            NodeMask: 0,
+        };
+        // SAFETY: plain heap creation.
+        unsafe {
+            Ok(Self {
+                srv: host.device.CreateDescriptorHeap(&heap(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ))?,
+                dsv: host.device.CreateDescriptorHeap(&heap(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                    D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                ))?,
+                capacity,
+                used: 0,
+            })
+        }
+    }
+}
+
+struct PlaneDraw {
+    of: D3D12_RESOURCE_DESC,
+    source_format: DXGI_FORMAT,
+    depth_format: DXGI_FORMAT,
+    pipeline: PlanePipeline,
+    srv: ID3D12DescriptorHeap,
+    dsv: ID3D12DescriptorHeap,
+    first: u32,
+}
+
+/// Draws the twin into the depth plane, with the resources in depth-write
+/// and pixel-shader-read states. The caller restores guest state if it
+/// will record other draws or dispatches after this pass.
 fn record_plane_pass(
+    host: &Host,
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
+    draw: PlaneDraw,
 ) {
-    let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
-    };
-    // SAFETY: live resources.
-    let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
-    // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
-    // typeless one floats, read as R32_FLOAT (41). The depth view names
-    // the depth-stencil format of the texture's family (44: 45, 19: 20).
-    let steps = twin.Format.0 == 53;
-    let format = DXGI_FORMAT(match of.Format.0 {
-        44 => 45,
-        19 => 20,
-        typed => typed,
-    });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+    let PlaneDraw { of, source_format, depth_format, pipeline: (root, pipeline), srv, dsv, first } = draw;
+    // SAFETY: live dedicated heaps and an open list. Each shader-visible
+    // descriptor is assigned to this recording until the list's fence.
+    let (cpu, gpu, dsv_base, srv_step, dsv_step) = unsafe {
+        list.SetDescriptorHeaps(&[Some(srv.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        (
+            srv.GetCPUDescriptorHandleForHeapStart().ptr,
+            srv.GetGPUDescriptorHandleForHeapStart().ptr,
+            dsv.GetCPUDescriptorHandleForHeapStart().ptr,
+            host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
+        )
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let slot = first + slice * u32::from(of.MipLevels) + mip;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
+                Format: source_format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -1828,7 +1839,7 @@ fn record_plane_pass(
                 },
             };
             let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: format,
+                Format: depth_format,
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
                 Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
                     Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
@@ -1839,24 +1850,22 @@ fn record_plane_pass(
                 },
                 ..Default::default()
             };
-            let target = host.dsv(depth, Some(&target));
+            let dsv_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: dsv_base + (slot * dsv_step) as usize,
+            };
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+            let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu + (slot * srv_step) as usize,
             };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+            let srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: gpu + u64::from(slot * srv_step),
             };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            // SAFETY: an open list, live textures and dedicated slots.
             unsafe {
-                host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
-                list.SetGraphicsRootDescriptorTable(0, gpu);
-                list.OMSetRenderTargets(0, None, false, Some(&target));
+                host.device.CreateShaderResourceView(plane, Some(&view), srv_cpu);
+                host.device.CreateDepthStencilView(depth, Some(&target), dsv_handle);
+                list.SetGraphicsRootDescriptorTable(0, srv_gpu);
+                list.OMSetRenderTargets(0, None, false, Some(&dsv_handle));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
                     TopLeftX: 0.0,
                     TopLeftY: 0.0,
@@ -1871,9 +1880,6 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -4668,6 +4674,8 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                depth_planes_pending: AtomicBool::new(false),
+                plane_views: Mutex::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -7031,6 +7039,12 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.depth_planes_pending.store(false, Ordering::Relaxed);
+        // No shader-visible descriptor is reused before all submissions of
+        // this list finish. A fresh recording can reuse the same heaps.
+        for views in self.plane_views.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            views.used = 0;
+        }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7231,6 +7245,7 @@ impl HostList {
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
+                resource: resource as usize,
                 depth: depth.clone(),
                 twin: twin.clone(),
                 needs: [false; 2],
@@ -7282,23 +7297,101 @@ impl HostList {
         true
     }
 
-    /// Records the pass that draws the twin of the depth plane of `depth`
-    /// into the plane, if `twin` has one, with the moves to the states the
-    /// pass needs; the twin is left in the unordered access state. Only
-    /// for a list that records nothing of the title's afterwards
-    /// (`record_plane_pass`).
-    fn pass_plane(
+    /// Depth-plane writes that the next draw may consume. When a consumer
+    /// cannot be resolved in advance, the existing close-time path remains.
+    pub(crate) fn pending_depth_planes(&self) -> Vec<usize> {
+        if !self.depth_planes_pending.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let pending: Vec<_> = twins.values()
+            .filter(|u| u.behind[0] == Some(true) && !u.writing && u.twin.plane.is_some())
+            .map(|u| u.resource)
+            .collect();
+        if pending.is_empty() {
+            self.depth_planes_pending.store(false, Ordering::Relaxed);
+        }
+        pending
+    }
+
+    /// Synchronizes the plane of a known consumer before binding its state.
+    /// False leaves it to the existing path without changing the command list.
+    pub(crate) fn early_depth_plane(&self, resource: crate::object::This) -> bool {
+        let (Some(host), Some(twin)) = (host(), crate::resource::twin(resource)) else {
+            return false;
+        };
+        let Some(plane) = twin.plane.as_ref() else { return false };
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(u) = twins.get_mut(&(std::sync::Arc::as_ptr(&twin) as usize))
+            .filter(|u| u.behind[0] == Some(true) && !u.writing) else {
+            return false;
+        };
+        let Some(draw) = self.prepare_plane(host, &u.depth.texture, &plane.texture) else {
+            return false;
+        };
+        let depth = u.depth.clone();
+        u.behind[0] = Some(false);
+        u.late = false;
+        drop(twins);
+        self.changed_something();
+        self.twin_copy(&depth, &twin, false);
+        self.draw_plane(host, &depth, plane, draw);
+        true
+    }
+
+    fn prepare_plane(&self, host: &Host, depth: &ID3D12Resource, plane: &ID3D12Resource) -> Option<PlaneDraw> {
+        // SAFETY: live resources. A depth view uses the typed depth-stencil
+        // format of its family. The twin holds R16_UINT steps or R32_FLOAT.
+        let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
+        let steps = twin.Format.0 == 53;
+        let depth_format = DXGI_FORMAT(match of.Format.0 {
+            44 => 45,
+            19 => 20,
+            typed => typed,
+        });
+        let count = u32::from(of.DepthOrArraySize) * u32::from(of.MipLevels);
+        if count == 0 {
+            return None;
+        }
+        let pipeline = PLANE_PASS.pipeline(steps, depth_format)?;
+        let mut views = self.plane_views.lock().unwrap_or_else(|e| e.into_inner());
+        let page = if let Some(index) = views.iter().position(|v| v.capacity - v.used >= count) {
+            &mut views[index]
+        } else {
+            let made = match PlaneViews::new(host, count) {
+                Ok(made) => made,
+                Err(error) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(%error, "depth-plane descriptor allocation failed"));
+                    return None;
+                }
+            };
+            views.push(made);
+            views.last_mut().unwrap()
+        };
+        let first = page.used;
+        page.used += count;
+        Some(PlaneDraw {
+            of, source_format: DXGI_FORMAT(if steps { 57 } else { 41 }),
+            depth_format, pipeline, srv: page.srv.clone(), dsv: page.dsv.clone(), first,
+        })
+    }
+
+    /// Records a prepared conversion. The twin remains in unordered access
+    /// state. The caller restores any graphics state needed for the next draw.
+    fn draw_plane(
         &self,
+        host: &Host,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
-        twin: &crate::resource::Twin,
+        plane: &std::sync::Arc<crate::resource::HostTexture>,
+        draw: PlaneDraw,
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        record_plane_pass(host, &self.list, &depth.texture, &plane.texture, draw);
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -7353,7 +7446,11 @@ impl HostList {
             }
             // Nothing of the title's is recorded after this: the pass may
             // leave its own pipeline and target set.
-            self.pass_plane(depth, twin);
+            if let (Some(host), Some(plane)) = (host(), twin.plane.as_ref())
+                && let Some(draw) = self.prepare_plane(host, &depth.texture, &plane.texture)
+            {
+                self.draw_plane(host, depth, plane, draw);
+            }
             self.settle(depth, SHADER_RESOURCE);
         }
     }
@@ -7393,6 +7490,9 @@ impl HostList {
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
+            if u.twin.plane.is_some() {
+                self.depth_planes_pending.store(true, Ordering::Relaxed);
+            }
             self.changed_something();
         }
     }

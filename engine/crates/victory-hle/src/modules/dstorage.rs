@@ -549,6 +549,10 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    staging_bypass: bool,
+    /// After one smaller job bypasses a blocked request, reserve the next
+    /// available space for that same lane and sequence.
+    staging_reservation: Option<(u64, u64)>,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -561,6 +565,7 @@ struct Lanes {
     /// running them.
     done: (u64, u64, std::time::Duration),
     refused: u64,
+    bypassed: u64,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
@@ -616,12 +621,15 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    staging_bypass: std::env::var_os("VICTORY_DSTORAGE_STAGING_BYPASS").is_none_or(|v| v != "0"),
+                    staging_reservation: None,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
                     done: Default::default(),
                     refused: 0,
+                    bypassed: 0,
                     bcpack: Default::default(),
                     since: None,
                 }),
@@ -847,6 +855,7 @@ impl Lanes {
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                staging_bypasses = std::mem::take(&mut self.bypassed),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -859,30 +868,66 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    fn staging_fits(&self, bytes: u64) -> bool {
+        self.staged == 0
+            || self.staged.checked_add(bytes).is_some_and(|total| total <= self.staging)
+    }
+
+    /// Starts the front request in virtual-time order. A request that is
+    /// blocked on staging can admit one fitting request from another lane,
+    /// then gets the next available staging space.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1.request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
+        self.staging_reservation = self.staging_reservation.filter(|&(id, seq)| {
+            self.lanes
+                .get(&id)
+                .and_then(|lane| lane.reads.front())
+                .is_some_and(|read| read.0 == seq)
+        });
+        let order = |id, lane: &Lane, seq| (self.clock[lane.class], lane.class, lane.clock, seq, id);
+        let mut id = match self.staging_reservation {
+            Some((id, _)) => id,
+            None => self.lanes
+                .iter()
+                .filter_map(|(&id, lane)| Some(order(id, lane, lane.reads.front()?.0)))
+                .min()?.4,
+        };
+        let (seq, front) = self.lanes.get(&id)?.reads.front()?;
+        let mut staging = staging_bytes(&front.request);
+        if !self.staging_fits(staging) {
+            let next = if self.staging_bypass && self.staging_reservation.is_none() {
+                self.lanes
+                    .iter()
+                    .filter_map(|(&candidate, lane)| {
+                        let (seq, read) = lane.reads.front()?;
+                        let bytes = staging_bytes(&read.request);
+                        self.staging_fits(bytes).then(|| (order(candidate, lane, *seq), bytes))
+                    })
+                    .min()
+            } else {
+                None
+            };
+            let Some(((_, _, _, _, candidate), bytes)) = next else {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            };
+            self.staging_reservation = Some((id, *seq));
+            self.bypassed += 1;
+            id = candidate;
+            staging = bytes;
         }
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
+        if self.staging_reservation == Some((id, seq)) {
+            self.staging_reservation = None;
+        }
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        self.now = self.now.max(self.clock[class]);
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        self.lane_now[class] = self.lane_now[class].max(lane.clock);
         lane.clock += size;
         Some(Job {
             lane: id,
@@ -2258,12 +2303,15 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            staging_bypass: true,
+            staging_reservation: None,
             starved: false,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
+            bypassed: 0,
             bcpack: Default::default(),
             since: None,
         }
@@ -2360,6 +2408,56 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn a_staging_bypass_reserves_the_next_space_for_the_blocked_request() {
+        let mut l = lanes(100);
+        for (lane, size) in [(0, 70), (1, 60), (2, 20), (3, 5)] {
+            l.lanes.insert(lane, Lane::new(0, 64));
+            read(&mut l, lane, ZLIB, size);
+            l.submit(lane, false);
+        }
+        let running = l.start().unwrap();
+        assert_eq!(running.lane, 0);
+        let small = l.start().expect("an independent smaller read fits");
+        assert_eq!((small.lane, l.staged, l.bypassed), (2, 90, 1));
+        assert!(l.start().is_none(), "only one read bypasses the blocked request");
+        l.finish(&small, Ok(()));
+        assert!(l.start().is_none(), "finishing the bypass preserves the reservation");
+        l.finish(&running, Ok(()));
+        let blocked = l.start().unwrap();
+        assert_eq!((blocked.lane, l.staged), (1, 60));
+        assert!(l.staging_reservation.is_none());
+        let waiting = l.start().unwrap();
+        assert_eq!(waiting.lane, 3);
+        l.finish(&waiting, Ok(()));
+        l.finish(&blocked, Ok(()));
+        assert_eq!(l.staged, 0);
+    }
+
+    #[test]
+    fn removing_a_lane_releases_its_staging_reservation() {
+        let mut l = lanes(100);
+        for (lane, size) in [(0, 60), (1, 55), (2, 15), (3, 20)] {
+            l.lanes.insert(lane, Lane::new(0, 64));
+            read(&mut l, lane, ZLIB, size);
+            l.submit(lane, false);
+        }
+        let running = l.start().unwrap();
+        l.staging_bypass = false;
+        assert!(l.start().is_none(), "the legacy admission option is available");
+        l.staging_bypass = true;
+        let bypass = l.start().unwrap();
+        assert_eq!(bypass.lane, 2);
+        l.lanes.remove(&1);
+        let next = l.start().unwrap();
+        assert_eq!((next.lane, l.staged), (3, 95));
+        assert!(l.staging_reservation.is_none());
+        for job in [running, bypass, next] {
+            l.finish(&job, Ok(()));
+        }
+        assert_eq!(l.staged, 0);
     }
 
     #[test]

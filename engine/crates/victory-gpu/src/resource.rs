@@ -4859,9 +4859,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_depth_planes_twin_is_drawn_into_the_plane() {
-        use std::sync::atomic::Ordering::Relaxed;
+        depth_plane_consumer(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_list_depth_plane_preserves_guest_raster_state() {
+        depth_plane_consumer(true);
+    }
+
+    #[cfg(windows)]
+    fn depth_plane_consumer(same_list: bool) {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         use windows::core::s;
@@ -4912,6 +4921,9 @@ mod tests {
         let (upload, data) = host.upload_buffer(1024).unwrap();
         // SAFETY: the buffer's mapping, 1024 bytes.
         unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
+        let (initial, initial_data) = host.upload_buffer(1024).unwrap();
+        // SAFETY: the old contents have zero depth class in every pixel.
+        unsafe { initial_data.write_bytes(0, 1024) };
         let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: kind,
@@ -4948,41 +4960,12 @@ mod tests {
         };
         let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         // The colour target the draws cover: 4x4, 8 bits a texel.
-        let target = {
-            let heap = D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: 4,
-                Height: 4,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: DXGI_FORMAT(61),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                ..Default::default()
-            };
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation of a texture.
-            unsafe {
-                host.device
-                    .CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        None,
-                        &mut made,
-                    )
-                    .unwrap();
-            }
-            made.unwrap()
-        };
+        let mut target_object = null;
+        assert_eq!(create_committed(
+            null, &PROPERTIES, 0, &ResourceDesc { flags: 1, ..texture(4, 4, 61, 1) },
+            0x4, null.cast(), &RESOURCE_IIDS[0], &mut target_object,
+        ), S_OK);
+        let target = host_resource(target_object).unwrap();
         let rows_of = |format: i32| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -5012,11 +4995,10 @@ mod tests {
                 },
             }
         };
-        let (written, source, dest, tested, drawn) = (
+        let (written, source, dest, drawn) = (
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
         let moved = crate::host::transition;
@@ -5027,21 +5009,21 @@ mod tests {
         unsafe {
             let l = &fill.list;
             l.ResourceBarrier(&[moved(plane, written, dest)]);
-            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
+            let first = if same_list { &initial } else { &upload };
+            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(first, rows_of(53)), None);
             l.ResourceBarrier(&[moved(plane, dest, written)]);
         }
         fill.close();
         host.execute(&[&fill]);
 
-        // A list in which a shader writes the twins: closing it draws the
-        // depth plane's twin into the plane.
+        // Convert the initial contents at close, before the consuming list.
         let list = host.new_list().unwrap();
         assert!(list.twin_use(depth, true, true));
         list.twins_written();
         list.close();
         host.execute(&[&list]);
 
-        // The draws: a triangle over the target at the depth of a class,
+        // The draws: a triangle strip of four vertices at the depth of a class,
         // as the title's lighting places its rectangles.
         const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants = 1, b0)"
@@ -5049,7 +5031,7 @@ cbuffer Drawn : register(b0) { uint number; };
 [RootSignature(RS)]
 float4 corner(uint i : SV_VertexID) : SV_Position {
     float z = float(number) * asfloat(0x37800080);
-    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, z, 1.0);
+    return float4(float(i & 1) * 2.0 - 1.0, float(i >> 1) * 2.0 - 1.0, z, 1.0);
 }
 float4 lit() : SV_Target { return 1.0; }
 "#;
@@ -5100,50 +5082,63 @@ float4 lit() : SV_Target { return 1.0; }
                 host.device.CreateGraphicsPipelineState(&desc).unwrap();
             (signature, pipeline)
         };
-        let state = host_copy(depth).unwrap().state.load(Relaxed);
-        let state = D3D12_RESOURCE_STATES(state as i32);
-        let colour = host.rtv(Some(&target), None);
-        let depth_view = host.dsv(
-            host_depth,
-            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: DXGI_FORMAT(45),
-                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            }),
-        );
+        let colour = host.rtv(Some(target), None);
+        let mut target_words = [0u64; 14];
+        let mut depth_words = [0u64; 14];
+        let (rtv, dsv) = (target_words.as_mut_ptr() as u64, depth_words.as_mut_ptr() as u64);
+        crate::descriptor::create_rtv(null, target_object, &[61, 4, 0, 0, 0, 0], rtv);
+        crate::descriptor::create_dsv(null, depth, &[45, 3, 0, 0, 0, 0], dsv);
         let back = host.new_list().unwrap();
-        // SAFETY: an open list and live resources and views.
+        let mut draw_state = crate::draw::State::default();
+        draw_state.set_targets(&back, &[rtv], dsv);
+        draw_state.set_viewports(&back, &[D3D12_VIEWPORT {
+            TopLeftX: if same_list { 1.0 } else { 0.0 },
+            TopLeftY: 0.0,
+            Width: if same_list { 3.0 } else { 4.0 },
+            Height: 4.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        draw_state.set_scissors(&back, &[RECT {
+            left: 0,
+            top: if same_list { 1 } else { 0 },
+            right: 4,
+            bottom: if same_list { 3 } else { 4 },
+        }]);
+        draw_state.set_topology(&back, 5); // TRIANGLESTRIP, unlike the conversion.
+        // SAFETY: an open list; live colour target and clear handle.
+        unsafe { back.list.ClearRenderTargetView(colour, &[0.0; 4], None) };
+        if same_list {
+            assert!(back.twin_use(depth, true, true));
+            // SAFETY: an open list; a copy stands in for the shader write.
+            unsafe {
+                let l = &back.list;
+                l.ResourceBarrier(&[moved(plane, written, dest)]);
+                l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
+                l.ResourceBarrier(&[moved(plane, dest, written)]);
+            }
+            back.twins_written();
+            let consumers = back.pending_depth_planes();
+            assert_eq!(consumers, [depth as usize]);
+            assert!(draw_state.sync_depth_planes_before_binding(&back, &consumers));
+            assert!(back.pending_depth_planes().is_empty());
+        }
+        assert!(back.twin_use(depth, false, false));
+        crate::list::ensure_state(&back, depth, DEPTH_WRITE);
+        // SAFETY: an open list and live resources. Like the normal binding,
+        // set the consumer pipeline/root and parameters at the point of use.
+        // Its targets, viewport, scissor and topology must already be set.
         unsafe {
             let l = &back.list;
-            if state != tested {
-                l.ResourceBarrier(&[moved(host_depth, state, tested)]);
-            }
-            l.ClearRenderTargetView(colour, &[0.0; 4], None);
             l.SetGraphicsRootSignature(&signature);
             l.SetPipelineState(&pipeline);
-            l.OMSetRenderTargets(1, Some(&colour), false, Some(&depth_view));
-            l.RSSetViewports(&[D3D12_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: 4.0,
-                Height: 4.0,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]);
-            l.RSSetScissorRects(&[RECT {
-                left: 0,
-                top: 0,
-                right: 4,
-                bottom: 4,
-            }]);
-            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
             // Classes 65 and 129 are drawn; the others are not.
             for class in [65u32, 129] {
                 l.SetGraphicsRoot32BitConstant(0, class, 0);
-                l.DrawInstanced(3, 1, 0, 0);
+                l.DrawInstanced(4, 1, 0, 0);
             }
-            l.ResourceBarrier(&[moved(&target, drawn, source)]);
-            let (to, from) = (rows(&readback, rows_of(61)), whole(&target));
+            l.ResourceBarrier(&[moved(target, drawn, source)]);
+            let (to, from) = (rows(&readback, rows_of(61)), whole(target));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         }
         back.close();
@@ -5165,9 +5160,15 @@ float4 lit() : SV_Target { return 1.0; }
         };
         for (i, class) in CLASSES.into_iter().enumerate() {
             let covered = read[i / 4 * 256 + i % 4] != 0;
-            let drawn = matches!(class, 65 | 129);
-            assert_eq!(covered, drawn, "texel {i}, class {class}");
+            let visible = !same_list || (i % 4 >= 1 && (1..3).contains(&(i / 4)));
+            assert_eq!(covered, visible && matches!(class, 65 | 129), "texel {i}, class {class}");
         }
+        // SAFETY: no more reads; the CPU wrote none of the mapping.
+        unsafe { readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        let release = slot::<Release>;
+        assert_eq!(release(target_object, 0x10)(target_object), 0);
+        assert_eq!(release(depth, 0x10)(depth), 0);
+        println!("depth-plane readback verified (same list: {same_list})");
     }
 
     #[test]

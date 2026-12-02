@@ -128,11 +128,11 @@ internal static class LauncherTests
         Check(warmed["ARGCOUNT"] == "3" && warmed["ARG0"] == "warm" && warmed["ARG1"] == "--jobs" && warmed["ARG2"] == "4", "deep preparation did not warm the full catalogue after scanning");
         string fullLog = Path.Combine(deepRoot,"full.log");
         string fullTrace = Path.Combine(deepRoot,"full.trace");
-        Check(ShaderPreparation.RunDeepAsync(DeepProbe(probe,p,deepRoot,fullTrace),DeepProbe(probe,p,deepRoot,fullTrace),fullLog,null,CancellationToken.None,8,true).GetAwaiter().GetResult() == 0, "forced full scan failed");
+        Check(ShaderPreparation.RunDeepAsync(DeepProbe(probe,p,deepRoot,fullTrace),DeepProbe(probe,p,deepRoot,fullTrace),fullLog,null,CancellationToken.None,16,true).GetAwaiter().GetResult() == 0, "forced full scan failed");
         var full = DecodeProbe(File.ReadAllText(fullLog + ".scan.log"));
         var fullWarm = DecodeProbe(File.ReadAllText(fullLog + ".pipelines.log"));
-        Check(full["ARGCOUNT"] == "5" && full["ARG3"] == "8" && full["ARG4"] == "--full-scan", "full scan ignored the force setting or eight workers");
-        Check(fullWarm["ARGCOUNT"] == "3" && fullWarm["ARG2"] == "8", "full scan options leaked into the pipeline arguments");
+        Check(full["ARGCOUNT"] == "5" && full["ARG3"] == "16" && full["ARG4"] == "--full-scan", "full scan ignored the force setting or sixteen workers");
+        Check(fullWarm["ARGCOUNT"] == "3" && fullWarm["ARG2"] == "16", "full scan options leaked into the pipeline arguments");
         var play = Engine.BuildStart(probe,p,deepRoot,true);
         foreach (string key in new [] { "VICTORY_HOME", "VICTORY_GAME_DIR", "VICTORY_CACHE_DIR", "VICTORY_NATIVE_1440P", "VICTORY_WINDOWS_BAR_MB", "VICTORY_MENU_DLSS", "VICTORY_FIRSTLANE_PAIR" })
             Check(scanned[key] == play.EnvironmentVariables[key] && warmed[key] == play.EnvironmentVariables[key], "deep preparation diverged from gameplay setting " + key);
@@ -415,7 +415,7 @@ internal static class LauncherTests
                 Check(migrated.PrepareAllShaders && migrated.ShaderWorkers == 2, "legacy or invalid shader settings must use full preparation and safe workers");
             }
             p.PrepareAllShaders = false;
-            foreach (int workers in new [] { 1, 2, 4, 6, 8 })
+            foreach (int workers in new [] { 1, 2, 4, 6, 8, 12, 16 })
             {
                 p.ShaderWorkers = workers; p.Save(root);
                 var selected = Preferences.Load(root);
@@ -434,6 +434,7 @@ internal static class LauncherTests
             Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3") == "Scanning game files · 12 files · 9 shaders ready (4 new, 5 reused) · 2 failed · 1 unreadable, 3 oversized files", "scan progress hid failures or confused new translations with cached work");
             Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3 corrupt=2") == "Scanning game files · 12 files · 9 shaders ready (4 new, 5 reused) · 2 failed · 1 unreadable, 3 oversized files · 2 corrupt records", "scan progress hid corrupt shader records");
             Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3 corrupt=0 indexed=8 bytes_read=4096").EndsWith(" · 8 files reused from index"), "scan progress hid index reuse");
+            Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=0 corrupt=0 indexed=8 bytes_read=4294967296 large_records=2").EndsWith(" · 2 oversized records · 4.0 GiB read"), "scan progress hid large archive progress");
             Check(ShaderPreparation.DescribeProgress("7 prepared, 2 refused, 1 crashed; 10 of 12 processed in 4 s") == "Pipeline pass · 7 prepared · 2 refused · 1 compiler crashes · 10 of 12 processed", "preparation summary hid refused, crashed or unprocessed pipelines");
             Check(ShaderPreparation.DescribeProgress("shader hash aabbcc failed") == null, "raw shader diagnostics shown in UI");
             Check(!ShaderPreparation.HasCachedPipelines(warm), "empty shader cache was prepared");
@@ -453,7 +454,7 @@ internal static class LauncherTests
             Check(ShaderPreparation.RunAsync(allWarm,allLog,null,CancellationToken.None,true).GetAwaiter().GetResult()==0,"full catalogue process failed");
             Check(File.ReadAllText(allLog).Contains("ARGCOUNT=3") && !File.ReadAllText(allLog).Contains("ARG3="),"full catalogue was restricted to previously used pipelines");
             foreach (bool all in new [] { false, true })
-                foreach (int workers in new [] { 1, 2, 4, 6, 8, 3 })
+                foreach (int workers in new [] { 1, 2, 4, 6, 8, 12, 16, 3 })
                 {
                     string log = Path.Combine(root, "warm-workers-" + all + "-" + workers + ".log");
                     Check(ShaderPreparation.RunAsync(Engine.BuildStart(probe,p,root,true),log,null,CancellationToken.None,all,workers).GetAwaiter().GetResult() == 0, "selected-worker preparation failed");

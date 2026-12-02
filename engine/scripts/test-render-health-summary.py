@@ -60,6 +60,22 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["counters"]["memory_fault_entries_observed"]["observed_events"], 3)
         self.assertEqual(result["present_observations"], 2)
 
+    def test_matching_frame_ids_highlight_slow_intervals_with_overlapping_timers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            observations = home / "session-render-health.csv"
+            observations.write_text(LEGACY + "\n1,1,20,0,0,0,1,0,0,0\n1,2,180,0,0,0,3,0,0,0\n", encoding="utf-8")
+            timings = home / "session-frames.csv"
+            timings.write_text("frame,elapsed_ms,frame_ms,draws,cpu_prepare_ms,pipeline_wait_ms\n"
+                "1,20,20,100,2,0\n2,170,150,1001,120,110\n3,200,30,2000,19,0\n", encoding="utf-8")
+            result = summary.summarise(observations, timings, after_ms=50, min_draws=1000)["frame_timings"]
+            self.assertEqual(result["present_intervals"], 2)
+            self.assertEqual(result["percentiles_ms"]["frame_ms"]["p99"], 150)
+            self.assertEqual(result["slow_present_ids_with_health_observations"], 1)
+            self.assertEqual(result["health_events_at_slow_present_ids"]["late_depth_conversions"], 3)
+            self.assertEqual(result["slow_intervals_with_timer_at_least_70_percent_of_interval"],
+                {"cpu_prepare_ms": 1, "pipeline_wait_ms": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

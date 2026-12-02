@@ -1,4 +1,4 @@
-COASTLINE EMULATOR — PREVIEW 6
+COASTLINE EMULATOR — PREVIEW 7
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
@@ -116,14 +116,15 @@ play and find translations that have not been recorded by gameplay. It does not
 invent unknown pipeline combinations or dynamically generated shaders. The scan
 and pipeline steps run as separate processes to release memory between steps.
 The scanner recognizes DXBC and supported SGD5 records. It skips known
-media/texture extensions and files larger than 2 GiB. For unchanged files of
+media and texture extensions. Large archives are read in bounded windows.
+Individual shader records above 128 MiB are counted separately. For unchanged files of
 at least 64 KiB, repeat scans can read just the indexed shader ranges. Use Rescan
 unchanged files too to rebuild the index. Failed translations and unreadable or
 oversized files are counted in its log.
 
 Prepare all discovered shaders still offers a catalogue-only pass. Both actions
 use the same executable, resolution profile, adapter, cache and shader options as
-gameplay. Compiler workers can be 1, 2, 4, 6 or 8. The default is two. Larger
+gameplay. Compiler workers can be 1, 2, 4, 6, 8, 12 or 16. The default is two. Larger
 worker counts use more CPU and memory. The actions use the settings shown
 without saving unrelated changes.
 
@@ -133,6 +134,8 @@ crashes are retried when the relevant engine/driver/settings fingerprint changes
 current crashes remain quarantined. Worker-start failures and incomplete worker
 output now stop preparation with an error instead of implying success. Progress
 distinguishes processed work from ready pipelines, refusals and compiler crashes.
+Use Start game now during automatic preparation to stop the remaining compiler
+work and launch through the normal game entry point.
 
 FASTER FULL PREPARATION
 Full recorded-pipeline preparation remains the default. Compatible translated

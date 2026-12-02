@@ -41,7 +41,7 @@ namespace Coastline
         public bool ShowStats;
         public string Revision = Guid.NewGuid().ToString("N");
         public static int ValidFps(int value) { return value >= 30 && value <= 240 ? value : 60; }
-        public static int ValidShaderWorkers(int value) { return value == 1 || value == 2 || value == 4 || value == 6 || value == 8 ? value : 2; }
+        public static int ValidShaderWorkers(int value) { return value == 1 || value == 2 || value == 4 || value == 6 || value == 8 || value == 12 || value == 16 ? value : 2; }
         public Preferences Copy() { return (Preferences)MemberwiseClone(); }
         public static Preferences Load(string root)
         {
@@ -425,6 +425,7 @@ namespace Coastline
         private bool busy;
         private CancellationTokenSource setupCancellation;
         private CancellationTokenSource shaderCancellation;
+        private bool startWithoutRemainingShaders;
         public Launcher(string root, bool restart = false, bool forceAllShaders = false)
         {
             this.root = Path.GetFullPath(root);
@@ -452,6 +453,14 @@ namespace Coastline
                 Control<Image>("Backdrop").Source = bitmap;
             }
             Control<Button>("Play").Click += async delegate { await Play(); };
+            Control<Button>("PlayNow").Click += delegate {
+                if (shaderCancellation == null || shaderCancellation.IsCancellationRequested) return;
+                startWithoutRemainingShaders = true;
+                Control<Button>("PlayNow").IsEnabled = false;
+                Control<Button>("Play").IsEnabled = false;
+                shaderCancellation.Cancel();
+                Text("HomeStatus", "Stopping the remaining shader preparation…");
+            };
             Control<Button>("Settings").Click += delegate { ShowSettings(); };
             Control<Button>("Setup").Click += delegate { ShowSetup(); };
             Control<Button>("SetupBack").Click += delegate { if (!busy) HideSetup(); };
@@ -475,7 +484,7 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline — Preview 6\n\nIndexed shader preparation, GPU copy scheduling, and batched mapping checks.\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline — Preview 7\n\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }
@@ -651,8 +660,10 @@ namespace Coastline
                 bool allShaders = forceAllShaders || preferences.PrepareAllShaders;
                 if (ShaderPreparation.HasCachedPipelines(info, allShaders))
                 {
+                    startWithoutRemainingShaders = false;
                     shaderCancellation = new CancellationTokenSource();
                     Text("PlayLabel", "Cancel preparation");
+                    Control<Button>("PlayNow").Visibility = Visibility.Visible;
                     Text("HomeStatus", allShaders
                         ? "Preparing all discovered shader pipelines before play. The first full pass can take a long time; completed compatible work is reused."
                         : "Preparing previously used shader pipelines before play. Completed compatible work is reused.");
@@ -660,12 +671,19 @@ namespace Coastline
                     var progress = new Progress<string>(line => { if (shaderCancellation != null && !shaderCancellation.IsCancellationRequested) Text("HomeStatus", line); });
                     // RunAsync changes its arguments and output redirection. Keep the
                     // actual game's start information independent of the warm process.
-                    await Engine.PrepareForPlayAsync(Engine.BuildStart(engine, preferences, root, true), preferences, forceAllShaders, log, progress, shaderCancellation.Token);
-                    // A Cancel click can be queued after the worker's final
-                    // check but before this UI continuation resumes.
-                    shaderCancellation.Token.ThrowIfCancellationRequested();
+                    try
+                    {
+                        await Engine.PrepareForPlayAsync(Engine.BuildStart(engine, preferences, root, true), preferences, forceAllShaders, log, progress, shaderCancellation.Token);
+                        // A Cancel click can arrive before the UI continuation resumes.
+                        shaderCancellation.Token.ThrowIfCancellationRequested();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (!startWithoutRemainingShaders) throw;
+                    }
                     shaderCancellation.Dispose(); shaderCancellation = null;
                 }
+                Control<Button>("PlayNow").Visibility = Visibility.Collapsed;
                 Control<Button>("Play").IsEnabled = false;
                 Text("PlayLabel", "Starting…"); Text("HomeStatus", "Starting your game. Coastline will close to free memory.");
                 using (var process = Process.Start(info))
@@ -685,6 +703,9 @@ namespace Coastline
             finally
             {
                 if (shaderCancellation != null) { shaderCancellation.Dispose(); shaderCancellation = null; }
+                startWithoutRemainingShaders = false;
+                Control<Button>("PlayNow").Visibility = Visibility.Collapsed;
+                Control<Button>("PlayNow").IsEnabled = true;
                 busy = false; Control<Button>("Play").IsEnabled = true; Control<Button>("Settings").IsEnabled = true; Control<Button>("Setup").IsEnabled = true;
                 Text("PlayLabel", "Play story");
             }

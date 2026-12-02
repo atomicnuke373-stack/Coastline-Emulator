@@ -3077,16 +3077,22 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    let first = (a / PAGE).max(base);
+    let last = e.div_ceil(PAGE).min(base.saturating_add(copied.len()));
+    if first >= last {
+        return Vec::new();
+    }
+    let start = written.partition_point(|&(page, _)| page < first);
+    let mut writes = written[start..].iter().peekable();
+    let mut stale = Vec::new();
+    for page in first..last {
+        let taken = copied[page - base];
+        let write = writes.next_if(|&&(at, _)| at == page);
+        if taken == 0 || write.is_some_and(|&(_, at)| at > taken) {
+            stale.push(page);
+        }
+    }
+    stale
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -3956,9 +3962,9 @@ impl Shadow {
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
     /// write-watch journal alone, as the submission's one asking left it
-    /// (`crate::watch::asked`); where the journal cannot say (memory not
-    /// write-watched, a range not asked about) it is yes. A page the copy
-    /// never took whole counts as written if the title ever wrote it.
+    /// (`crate::watch::asked_stale`); where the journal cannot say (memory
+    /// not write-watched, a range not asked about) it is yes. A page the
+    /// copy never took whole is stale even without a reported write.
     ///
     /// For submissions sent to the card without a wait
     /// (`crate::host::late`): the ranges are those of flights in the air,
@@ -3985,10 +3991,7 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
-            None => true,
-        })
+        busy.into_iter().any(|(a, e)| crate::watch::asked_stale(a, e, base, &copied).unwrap_or(true))
     }
 
     /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
@@ -5288,10 +5291,23 @@ struct Entry {
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
 /// Keep host allocations serialized without taking the table's write lock.
-/// Holding a table read guard still excludes removal, replacement and
-/// invalidation throughout residency/mapping and publication. This mutex
-/// must never be acquired before the table guard or used to upgrade it.
+/// Only the creator holds a table read guard during residency, mapping and
+/// publication. Threads waiting for this mutex release their read guards so
+/// they cannot hold up removal, replacement or invalidation.
 static BUFFER_CREATION: Mutex<()> = Mutex::new(());
+
+fn read_for_creation<'table, 'gate, T>(
+    table: &'table std::sync::RwLock<T>,
+    read: std::sync::RwLockReadGuard<'_, T>,
+    gate: &'gate Mutex<()>,
+) -> (std::sync::RwLockReadGuard<'table, T>, std::sync::MutexGuard<'gate, ()>) {
+    drop(read);
+    let creating = {
+        let _waiting = crate::timeline::span("waiting for serialized buffer creation");
+        gate.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    (table.read().unwrap_or_else(|e| e.into_inner()), creating)
+}
 
 fn buffer_creation_readers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -5338,8 +5354,42 @@ fn make_once<'a, T>(slot: &'a OnceLock<T>, making: &Mutex<()>, make: impl FnOnce
 
 #[cfg(test)]
 mod buffer_creation_tests {
-    use super::make_once;
+    use super::{make_once, read_for_creation};
     use std::sync::{Barrier, Mutex, OnceLock, RwLock, atomic::{AtomicUsize, Ordering}};
+
+    #[test]
+    fn queued_creators_release_table_and_read_the_replacement() {
+        let table = RwLock::new(1);
+        let gate = Mutex::new(());
+        let creating = gate.lock().unwrap();
+        let (read, ready) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let table = &table;
+            let gate = &gate;
+            let waiting = scope.spawn(move || {
+                let held = table.read().unwrap();
+                assert_eq!(*held, 1);
+                read.send(()).unwrap();
+                let (held, _creating) = read_for_creation(table, held, gate);
+                *held
+            });
+            ready.recv().unwrap();
+            let started = std::time::Instant::now();
+            let replaced = loop {
+                if let Ok(mut write) = table.try_write() {
+                    *write = 2;
+                    break true;
+                }
+                if started.elapsed() >= std::time::Duration::from_secs(2) {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(creating);
+            assert!(replaced, "the waiting creator blocked a table change");
+            assert_eq!(waiting.join().unwrap(), 2);
+        });
+    }
 
     #[test]
     fn concurrent_asks_create_exactly_one_copy() {
@@ -5504,6 +5554,14 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+fn covering_buffer(
+    table: &BTreeMap<(u64, usize), Entry>,
+    address: u64,
+    end: u64,
+) -> Option<(&(u64, usize), &Entry)> {
+    table.range(..=(address, usize::MAX)).rev().take(64).find(|(_, entry)| entry.end >= end)
+}
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     buffers().insert(
@@ -5610,7 +5668,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.get().cloned())
+    covering_buffer(&buffers_read(), address, end).and_then(|(_, entry)| entry.shadow.get().cloned())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -5620,32 +5678,44 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let end = address.checked_add(len.max(1))?;
     let map = buffers_read();
-    let Some((key, entry)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) else {
+    let Some((key, entry)) = covering_buffer(&map, address, end) else {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
+    let use_shadow = |shadow: &Arc<Shadow>| {
+        if quick {
+            // Keep the table guard while recording its answer and epoch.
+            remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+        }
+        shadow.clone()
+    };
+    if let Some(shadow) = entry.shadow.get() {
+        return Some(use_shadow(shadow));
+    }
     let readers = buffer_creation_readers();
-    if entry.shadow.get().is_none() && !readers && !parallel_buffer_creation() {
+    if readers {
+        let (map, creating) = read_for_creation(&BUFFERS, map, &BUFFER_CREATION);
+        // The selected mapping can change while the creation gate is busy.
+        let Some((key, entry)) = covering_buffer(&map, address, end) else {
+            drop(map);
+            drop(creating);
+            return loose(address, end, len <= 1, any);
+        };
+        return make_once(&entry.shadow, &entry.making, || make_buffer_copy(key.0, entry.end - key.0)).map(use_shadow);
+    }
+    if !parallel_buffer_creation() {
         // Preserve the original allocation serialization and cache epoch
         // behavior unless the research path was explicitly requested. The
         // entry must be selected again after upgrading the table lock.
         drop(map);
         let map = buffers();
-        let Some((key, entry)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) else {
+        let Some((key, entry)) = covering_buffer(&map, address, end) else {
             drop(map);
             return loose(address, end, len <= 1, any);
         };
         return make_once(&entry.shadow, &entry.making, || make_buffer_copy(key.0, entry.end - key.0)).cloned();
     }
-    let making = if readers { &BUFFER_CREATION } else { &entry.making };
-    let shadow = make_once(&entry.shadow, making, || make_buffer_copy(key.0, entry.end - key.0))?;
-    if quick {
-        // Creation only fills this entry; it does not change which entry an
-        // address selects. Map changes and invalidation still bump the epoch
-        // under the write lock. Keep the read guard through remembering it.
-        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
-    }
-    Some(shadow.clone())
+    make_once(&entry.shadow, &entry.making, || make_buffer_copy(key.0, entry.end - key.0)).map(use_shadow)
 }
 
 /// Called once per live entry, while its table guard protects the title

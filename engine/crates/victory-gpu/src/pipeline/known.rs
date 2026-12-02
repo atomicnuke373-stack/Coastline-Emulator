@@ -382,10 +382,13 @@ pub fn keys(dir: &Path) -> Vec<String> {
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
+    // Device creation publishes the wave and other host facts that shader
+    // translation keys use. Sample the same facts as the compiler workers.
+    let driver = crate::host::host().map(|host| host.driver());
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
-        h.update(&host.driver().to_le_bytes());
+    if let Some(driver) = driver {
+        h.update(&driver.to_le_bytes());
     }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()

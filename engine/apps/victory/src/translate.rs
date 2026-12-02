@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +17,7 @@ use victory_shader::{
 };
 use victory_shader::{io, resource};
 
-use crate::shader::{MAX_FILE, Source, sources, sources_in};
+use crate::shader::{MAX_FILE, Source, sources};
 use crate::shader_scan_index::FileIndex;
 
 #[derive(Default)]
@@ -428,6 +429,7 @@ struct ScanCounts {
     failed: usize,
     unreadable: usize,
     oversized: usize,
+    large_records: usize,
     corrupt: usize,
 }
 
@@ -440,9 +442,9 @@ impl ScanCounts {
         // Stable progress record consumed by Coastline; ready never includes
         // a rejected translation, failed cache write or corrupt packed record.
         println!(
-            "shader scan: files={} ready={} translated={} cached={} failed={} unreadable={} oversized={} corrupt={} indexed={} bytes_read={}",
+            "shader scan: files={} ready={} translated={} cached={} failed={} unreadable={} oversized={} corrupt={} indexed={} bytes_read={} large_records={}",
             self.files, self.ready(), self.translated, self.cached, self.failed,
-            self.unreadable, self.oversized, self.corrupt, self.indexed, self.bytes_read
+            self.unreadable, self.oversized, self.corrupt, self.indexed, self.bytes_read, self.large_records
         );
     }
 }
@@ -481,41 +483,246 @@ fn validate_scan_roots(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-struct ScanFile {
-    blocks: Vec<Vec<u8>>,
-    packed: bool,
-    indexed: bool,
-    save_index: Option<FileIndex>,
+const SCAN_WINDOW: usize = 8 << 20;
+// Records are much smaller than their carriers. Cap individual candidate
+// reads so an accidental magic followed by a bogus size cannot allocate GiB.
+const MAX_SCAN_RECORD: usize = 128 << 20;
+const PACKED_SHADER_MARKER: [u8; 4] = 0x000d_dce7_u32.to_le_bytes();
+
+#[derive(Clone, Copy)]
+enum ScanRecord {
+    Raw,
+    Packed,
 }
 
-fn open_scan_file(path: &Path, index_dir: Option<&Path>, full_scan: bool) -> std::io::Result<Option<ScanFile>> {
+impl ScanRecord {
+    /// Read enough of the candidate header to find its full extent. The
+    /// shader parsers still validate the bytes at that extent.
+    fn extent(self, bytes: &[u8], at: usize) -> Option<Range<usize>> {
+        let word = |n| Some(u32::from_le_bytes(bytes.get(n..n + 4)?.try_into().ok()?) as usize);
+        match self {
+            Self::Raw => Some(at..at.checked_add(word(at + 0x18)?)?),
+            Self::Packed => {
+                let size = word(at.checked_sub(4)?)?;
+                if size < 12 || word(at + 4)? != size || word(at + 8)? > 64 << 20 {
+                    return None;
+                }
+                Some(at.checked_sub(6)?..at.checked_add(size)?)
+            }
+        }
+    }
+
+    fn source(self, bytes: &[u8]) -> Option<Source<'_>> {
+        match self {
+            Self::Raw => {
+                Container::parse(bytes).ok()?;
+                Some(Source::Raw { offset: 0, data: bytes })
+            }
+            Self::Packed => victory_game::sgd5::records(bytes)
+                .find(|record| record.offset == 6)
+                .map(Source::Packed),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScanPass {
+    Discover,
+    Indexed(bool),
+    PackedPrefix,
+}
+
+/// Seekable, bounded carrier reads. Only markers starting in the current
+/// window are handled here. The prefix/suffix let their headers cross a
+/// boundary. Payloads crossing the window are then read at their exact
+/// extents, independently of the next window.
+fn scan_windows(
+    file: &mut (impl Read + Seek),
+    range: Range<u64>,
+    stop_at: u64,
+    size: usize,
+    pass: ScanPass,
+    visit: &mut impl FnMut(&[Source<'_>], &[Range<u64>], u64, usize),
+) -> std::io::Result<(bool, u64)> {
+    let mut buffer = Vec::new();
+    let mut outside = Vec::new();
+    let mut packed = matches!(pass, ScanPass::Indexed(true) | ScanPass::PackedPrefix);
+    let mut seen_packed_marker = false;
+    let mut revisit_before = range.start;
+    let mut at = range.start;
+    while at < stop_at {
+        let next = at.saturating_add(size as u64).min(stop_at);
+        let start = at.saturating_sub(6).max(range.start);
+        let end = next.saturating_add(31).min(range.end);
+        buffer.resize((end - start) as usize, 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer)?;
+        let from = (at - start) as usize;
+        let count = (next - at) as usize;
+        let search = &buffer[from..(from + count + 3).min(buffer.len())];
+        if matches!(pass, ScanPass::Discover) && !packed {
+            packed = victory_game::sgd5::is_sgd5(search);
+            if packed && seen_packed_marker {
+                revisit_before = at;
+            } else if !packed {
+                seen_packed_marker |= memchr::memmem::find(search, &PACKED_SHADER_MARKER).is_some();
+            }
+        }
+        let raw = (!matches!(pass, ScanPass::PackedPrefix))
+            .then(|| memchr::memmem::find_iter(search, b"DXBC"))
+            .into_iter()
+            .flatten()
+            .take_while(|&offset| offset < count)
+            .map(|offset| (ScanRecord::Raw, from + offset));
+        let records = packed
+            .then(|| memchr::memmem::find_iter(search, &PACKED_SHADER_MARKER))
+            .into_iter()
+            .flatten()
+            .take_while(|&offset| offset < count)
+            .map(|offset| (ScanRecord::Packed, from + offset));
+        let mut jobs = Vec::new();
+        let mut spans = Vec::new();
+        let mut large_records = 0;
+        for (kind, offset) in raw.chain(records) {
+            let Some(extent) = kind.extent(&buffer, offset) else { continue };
+            if extent.end as u64 > range.end - start {
+                continue;
+            }
+            let absolute = start + extent.start as u64..start + extent.end as u64;
+            if extent.len() > MAX_SCAN_RECORD {
+                large_records += 1;
+                continue;
+            }
+            if let Some(bytes) = buffer.get(extent.clone()) {
+                if let Some(source) = kind.source(bytes) {
+                    let actual = source.file_range();
+                    spans.push(absolute.start + actual.start as u64..absolute.start + actual.end as u64);
+                    jobs.push(source);
+                }
+                continue;
+            }
+            if extent.len() > outside.len() {
+                outside.try_reserve_exact(extent.len() - outside.len()).map_err(std::io::Error::other)?;
+            }
+            outside.resize(extent.len(), 0);
+            file.seek(SeekFrom::Start(absolute.start))?;
+            file.read_exact(&mut outside)?;
+            match kind.source(&outside) {
+                Some(source) => visit(&[source], &[absolute], outside.len() as u64, 0),
+                None => visit(&[], &[], outside.len() as u64, 0),
+            }
+        }
+        visit(&jobs, &spans, buffer.len() as u64, large_records);
+        at = next;
+    }
+    Ok((packed, revisit_before))
+}
+
+fn compile_scan_jobs(
+    jobs: &[Source<'_>],
+    threads: usize,
+    seen: &Mutex<HashSet<blake3::Hash>>,
+    state: &Mutex<ScanState>,
+    compile: &(impl Fn(&[u8]) -> std::result::Result<bool, String> + Sync),
+) {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Some(bytes) = job.bytes() else {
+                let mut state = lock(state);
+                state.counts.corrupt += 1;
+                state.progress();
+                continue;
+            };
+            let hash = blake3::hash(&bytes);
+            if !lock(seen).insert(hash) {
+                continue;
+            }
+            let outcome = compile(&bytes);
+            let mut state = lock(state);
+            match outcome {
+                Ok(true) => state.counts.cached += 1,
+                Ok(false) => state.counts.translated += 1,
+                Err(why) => {
+                    state.counts.failed += 1;
+                    state.failures.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                }
+            }
+            state.progress();
+        }
+    };
+    let workers = threads.min(jobs.len());
+    if workers == 1 {
+        work();
+    } else if workers > 1 {
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(work);
+            }
+            work();
+        });
+    }
+}
+
+fn scan_shader_archive(
+    path: &Path,
+    index_dir: Option<&Path>,
+    full_scan: bool,
+    mut opened: impl FnMut(bool),
+    mut process: impl FnMut(&[Source<'_>], u64, usize),
+) -> std::io::Result<()> {
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
-    if metadata.len() > MAX_FILE {
-        return Ok(None);
-    }
-    // Opening and publishing an index is more expensive than scanning a small file.
-    let index = index_dir.filter(|_| metadata.len() >= 64 << 10)
+    let len = metadata.len();
+    // Opening and publishing an index costs more than reading a small file.
+    let index = index_dir.filter(|_| len >= 64 << 10)
         .and_then(|dir| FileIndex::new(dir, path, &file, &metadata));
-    if !full_scan
-        && let Some(index) = &index
-        && let Some(ranges) = index.load()
-        && let Ok(blocks) = ranges.read(&mut file)
+    let cached = (!full_scan).then_some(index.as_ref()).flatten()
+        .and_then(FileIndex::load)
+        .filter(|_| index.as_ref().is_some_and(|index| index.unchanged(&file)));
+    opened(cached.is_some());
+    if let Some(cached) = cached {
+        for range in cached.spans {
+            let stop_at = range.end;
+            scan_windows(
+                &mut file,
+                range,
+                stop_at,
+                SCAN_WINDOW,
+                ScanPass::Indexed(cached.packed),
+                &mut |jobs, _, bytes, oversized| process(jobs, bytes, oversized),
+            )?;
+        }
+        return Ok(());
+    }
+
+    let mut saved = index.as_ref().map(|_| Vec::new());
+    let mut visit = |jobs: &[Source<'_>], ranges: &[Range<u64>], bytes, oversized| {
+        process(jobs, bytes, oversized);
+        if let Some(saved_ranges) = &mut saved {
+            if oversized == 0 && saved_ranges.len() + ranges.len() <= crate::shader_scan_index::MAX_SPANS {
+                saved_ranges.extend_from_slice(ranges);
+            } else {
+                // Keep scanning and translating even if the index cannot
+                // represent a complete scan within its bounded size.
+                saved = None;
+            }
+        }
+    };
+    let (packed, revisit) = scan_windows(&mut file, 0..len, len, SCAN_WINDOW, ScanPass::Discover, &mut visit)?;
+    // An archive can hold packed records before its SGD5 signature. Once
+    // we find that signature, visit earlier packed markers once. Raw
+    // containers in that prefix were already processed.
+    if revisit != 0 {
+        scan_windows(&mut file, 0..len, revisit, SCAN_WINDOW, ScanPass::PackedPrefix, &mut visit)?;
+    }
+    if let (Some(index), Some(saved)) = (index, saved)
         && index.unchanged(&file)
+        && let Err(error) = index.save(saved, packed)
     {
-        return Ok(Some(ScanFile { blocks, packed: ranges.packed, indexed: true, save_index: None }));
+        eprintln!("shader scan could not save the index for {}: {error}", path.display());
     }
-    // Reopen the scan from byte zero if a file was edited while reading its index.
-    file.seek(SeekFrom::Start(0))?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(metadata.len() as usize).map_err(std::io::Error::other)?;
-    (&mut file).take(MAX_FILE + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_FILE {
-        return Ok(None);
-    }
-    let packed = victory_game::sgd5::is_sgd5(&data);
-    let save_index = index.filter(|index| index.unchanged(&file));
-    Ok(Some(ScanFile { blocks: vec![data], packed, indexed: false, save_index }))
+    Ok(())
 }
 
 fn scan_precompile(
@@ -552,74 +759,34 @@ fn scan_precompile(
             if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
-            let file = match open_scan_file(entry.path(), index_dir, full_scan) {
-                Ok(Some(file)) => file,
-                Ok(None) => {
+            let scanned = scan_shader_archive(
+                entry.path(),
+                index_dir,
+                full_scan,
+                |indexed| {
                     let mut state = lock(&state);
-                    state.counts.oversized += 1;
+                    state.counts.files += 1;
+                    state.counts.indexed += usize::from(indexed);
                     state.progress();
-                    continue;
-                }
-                Err(error) if entry.depth() == 0 => {
+                },
+                |jobs, bytes, oversized| {
+                    {
+                        let mut state = lock(&state);
+                        state.counts.bytes_read += bytes;
+                        state.counts.large_records += oversized;
+                        state.progress();
+                    }
+                    compile_scan_jobs(jobs, threads, &seen, &state, &compile);
+                },
+            );
+            if let Err(error) = scanned {
+                if entry.depth() == 0 {
                     return Err(error).with_context(|| format!("reading shader scan file {}", entry.path().display()));
                 }
-                Err(error) => {
-                    eprintln!("shader scan could not read {}: {error}", entry.path().display());
-                    let mut state = lock(&state);
-                    state.counts.unreadable += 1;
-                    state.progress();
-                    continue;
-                }
-            };
-            {
+                eprintln!("shader scan could not read {}: {error}", entry.path().display());
                 let mut state = lock(&state);
-                state.counts.files += 1;
-                state.counts.indexed += usize::from(file.indexed);
-                state.counts.bytes_read += file.blocks.iter().map(|block| block.len() as u64).sum::<u64>();
+                state.counts.unreadable += 1;
                 state.progress();
-            }
-            let jobs: Vec<_> = file.blocks.iter().flat_map(|block| sources_in(block, file.packed)).collect();
-            if let Some(index) = &file.save_index
-                && let Err(error) = index.save(&jobs, file.packed)
-            {
-                eprintln!("shader scan could not save the index for {}: {error}", entry.path().display());
-            }
-            let next = AtomicUsize::new(0);
-            let work = || {
-                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Some(bytes) = job.bytes() else {
-                        let mut state = lock(&state);
-                        state.counts.corrupt += 1;
-                        state.progress();
-                        continue;
-                    };
-                    let hash = blake3::hash(&bytes);
-                    if !lock(&seen).insert(hash) {
-                        continue;
-                    }
-                    let outcome = compile(&bytes);
-                    let mut state = lock(&state);
-                    match outcome {
-                        Ok(true) => state.counts.cached += 1,
-                        Ok(false) => state.counts.translated += 1,
-                        Err(why) => {
-                            state.counts.failed += 1;
-                            state.failures.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                        }
-                    }
-                    state.progress();
-                }
-            };
-            let workers = threads.min(jobs.len());
-            if workers == 1 {
-                work();
-            } else if workers > 1 {
-                std::thread::scope(|s| {
-                    for _ in 1..workers {
-                        s.spawn(work);
-                    }
-                    work();
-                });
             }
         }
     }
@@ -645,11 +812,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, full_scan: bool) -> 
     let started = std::time::Instant::now();
     let state = scan_precompile(&paths, threads, index_dir.as_deref(), full_scan, victory_hle::modules::d3d12x::precompile)?;
     println!(
-        "{} shaders ready ({} translated now, {} reused), {} failed, {:.0} s; {} unreadable entries, {} oversized files, {} corrupt records",
+        "{} shaders ready ({} translated now, {} reused), {} failed, {:.0} s; {} unreadable entries, {} oversized files, {} oversized shader records, {} corrupt records",
         state.counts.ready(), state.counts.translated, state.counts.cached,
         state.counts.failed,
         started.elapsed().as_secs_f64(),
-        state.counts.unreadable, state.counts.oversized, state.counts.corrupt
+        state.counts.unreadable, state.counts.oversized, state.counts.large_records, state.counts.corrupt
     );
     for (why, (n, hash)) in state.failures {
         println!("  {n:>5}  {why}  (e.g. {hash})");
@@ -1173,6 +1340,135 @@ mod tests {
         bytes
     }
 
+    fn packed_container(container: &[u8]) -> Vec<u8> {
+        // A final, uncompressed DEFLATE block inside an SGD5 record.
+        let size = container.len() as u16;
+        let packed_len = (container.len() + 5 + 12) as u32;
+        let mut record = vec![0, 0x3c];
+        for word in [packed_len, 0x000d_dce7, packed_len, u32::from(size)] {
+            record.extend_from_slice(&word.to_le_bytes());
+        }
+        record.push(1);
+        record.extend_from_slice(&size.to_le_bytes());
+        record.extend_from_slice(&(!size).to_le_bytes());
+        record.extend_from_slice(container);
+        record
+    }
+
+    #[test]
+    fn shader_scan_windows_find_the_same_records_at_split_boundaries() {
+        let mut data = vec![0; 30];
+        // Both the raw signature and the payload cross a 32-byte window.
+        let mut shader = empty_container(1);
+        shader.resize(96, 0);
+        shader[0x18..0x1c].copy_from_slice(&96u32.to_le_bytes());
+        data.extend(shader);
+        // A record with its marker on the boundary and its prefix before it.
+        // It also precedes the archive's SGD5 signature.
+        data.resize(154, 0);
+        data.extend(packed_container(&empty_container(2)));
+        data.resize(254, 0);
+        data.extend(victory_game::sgd5::MAGIC);
+        data.resize(312, 0);
+        data.extend(packed_container(&empty_container(3)));
+        let mut torn_raw = empty_container(4);
+        torn_raw[0x18..0x1c].copy_from_slice(&4096u32.to_le_bytes());
+        data.extend(torn_raw);
+        let torn_packed = packed_container(&empty_container(5));
+        data.extend(&torn_packed[..torn_packed.len() - 10]);
+
+        let mut expected: Vec<_> = super::sources(&data).iter().map(|source| {
+            let extent = source.file_range();
+            (extent.start as u64, extent.end as u64, source.bytes().map(|bytes| bytes[4]))
+        }).collect();
+        expected.sort_unstable();
+        let len = data.len() as u64;
+        for window in [7, 32, 64, 4096] {
+            let mut file = std::io::Cursor::new(&data);
+            let mut found = Vec::new();
+            let mut visit = |jobs: &[super::Source<'_>], spans: &[std::ops::Range<u64>], _, large| {
+                assert_eq!(large, 0);
+                assert_eq!(jobs.len(), spans.len());
+                found.extend(jobs.iter().zip(spans).map(|(source, extent)| {
+                    (extent.start, extent.end, source.bytes().map(|bytes| bytes[4]))
+                }));
+            };
+            let (packed, revisit) = super::scan_windows(
+                &mut file, 0..len, len, window, super::ScanPass::Discover, &mut visit,
+            ).unwrap();
+            assert!(packed);
+            if revisit != 0 {
+                super::scan_windows(
+                    &mut file, 0..len, revisit, window, super::ScanPass::PackedPrefix, &mut visit,
+                ).unwrap();
+            }
+            found.sort_unstable();
+            assert_eq!(found, expected, "window size {window}");
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn shader_scan_index_reads_a_record_past_four_gibibytes() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = ScanDirectory::new();
+        let path = dir.0.join("sparse.bin");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        #[cfg(windows)]
+        mark_sparse_for_scan_test(&file);
+        let start = (1u64 << 32) + 0x7ffe;
+        let contents = empty_container(21);
+        file.seek(SeekFrom::Start(start)).unwrap();
+        file.write_all(&contents).unwrap();
+        drop(file);
+        let file = std::fs::File::open(&path).unwrap();
+        let index = super::FileIndex::new(&dir.0, &path, &file, &file.metadata().unwrap()).unwrap();
+        index.save(vec![start..start + contents.len() as u64], false).unwrap();
+        let mut bytes_read = 0;
+        let mut found = Vec::new();
+        super::scan_shader_archive(&path, Some(&dir.0), false, |indexed| assert!(indexed), |jobs, bytes, _| {
+            bytes_read += bytes;
+            found.extend(jobs.iter().map(|job| job.bytes().unwrap()[4]));
+        }).unwrap();
+        assert_eq!(bytes_read, contents.len() as u64);
+        assert_eq!(found, [21]);
+    }
+
+    #[cfg(windows)]
+    fn mark_sparse_for_scan_test(file: &std::fs::File) {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn DeviceIoControl(
+                file: *mut c_void,
+                code: u32,
+                input: *const c_void,
+                input_size: u32,
+                output: *mut c_void,
+                output_size: u32,
+                returned: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+        }
+        const FSCTL_SET_SPARSE: u32 = 0x900c4;
+        let mut returned = 0;
+        // SAFETY: The owned file is open for writing. This synchronous
+        // request takes no input/output buffers and returns only the count.
+        let made = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(), FSCTL_SET_SPARSE, std::ptr::null(), 0,
+                std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(made, 0, "set sparse: {}", std::io::Error::last_os_error());
+    }
+
     #[test]
     fn shader_scan_counts_new_cached_and_failed_unique_containers() {
         let dir = ScanDirectory::new();
@@ -1297,22 +1593,11 @@ mod tests {
         std::fs::create_dir(&index).unwrap();
         let file = dir.0.join("archive.bin");
         let container = empty_container(2);
-        // A final, uncompressed DEFLATE block inside an SGD5 record.
-        let size = container.len() as u16;
-        let mut deflate = vec![1];
-        deflate.extend_from_slice(&size.to_le_bytes());
-        deflate.extend_from_slice(&(!size).to_le_bytes());
-        deflate.extend_from_slice(&container);
-        let packed_len = deflate.len() as u32 + 12;
         let mut data = b"SGD5".to_vec();
         data.resize(1 << 18, 0);
         data.extend_from_slice(&empty_container(1));
         data.resize(1 << 19, 0);
-        data.extend_from_slice(&[0, 0x3c]);
-        for word in [packed_len, 0x000D_DCE7, packed_len, u32::from(size)] {
-            data.extend_from_slice(&word.to_le_bytes());
-        }
-        data.extend(deflate);
+        data.extend(packed_container(&container));
         std::fs::write(&file, &data).unwrap();
         for expected_indexed in [0, 1] {
             let state = super::scan_precompile(std::slice::from_ref(&file), 4, Some(&index), false, |bytes| {

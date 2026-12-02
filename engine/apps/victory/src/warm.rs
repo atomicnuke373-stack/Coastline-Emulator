@@ -1,8 +1,8 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
@@ -31,14 +31,15 @@ fn folder() -> Result<PathBuf> {
 /// Successful work and compiler failures both belong to one compatible
 /// translator, driver, sampler order, program path and adapter. An older
 /// failure must not hide a pipeline a newer translator can now prepare.
-fn fingerprint() -> (String, String) {
+fn fingerprint() -> (String, String, String) {
     let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
     let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
     let mut h = blake3::Hasher::new();
-    h.update(known::fingerprint().as_bytes());
+    let compatibility = known::fingerprint();
+    h.update(compatibility.as_bytes());
     h.update(program.as_bytes());
     h.update(card.as_bytes());
-    (h.finalize().to_hex()[..16].to_owned(), card)
+    (h.finalize().to_hex()[..16].to_owned(), card, compatibility)
 }
 
 /// Both record files start with `fingerprint key`; a failure has its reason
@@ -54,17 +55,68 @@ fn recorded<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
     }).collect()
 }
 
+// The bounded hint written by the runtime. It never grants eligibility.
+const FIRST_USE_FILE: &str = "early-pipeline-order.txt";
+const FIRST_USE_FORMAT: &str = "COASTLINE_PIPELINE_ORDER_V1";
+const FIRST_USE_MAX: usize = 8192;
+const FIRST_USE_BYTES: u64 = (FIRST_USE_MAX * 34 + 128) as u64;
+
+#[derive(Default)]
+struct EarlyPipelines<'a> {
+    keys: HashSet<&'a str>,
+    rank: HashMap<&'a str, usize>,
+}
+
+impl<'a> EarlyPipelines<'a> {
+    fn read(early: &'a str, order: &'a str, compatibility: &str) -> Self {
+        let keys: HashSet<_> = early.lines().collect();
+        let mut rank = HashMap::new();
+        let mut lines = order.lines();
+        if lines.next().and_then(|header| header.split_once(' ')) == Some((FIRST_USE_FORMAT, compatibility)) {
+            for (position, key) in lines.take(FIRST_USE_MAX).enumerate() {
+                if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) && keys.contains(key) {
+                    rank.entry(key).or_insert(position);
+                }
+            }
+        }
+        Self { keys, rank }
+    }
+
+    fn prioritize(&self, keys: &[String], indices: &mut [usize]) {
+        indices.sort_by_cached_key(|&n| {
+            let key = keys[n].as_str();
+            (!self.keys.contains(key), self.rank.get(key).copied().unwrap_or(usize::MAX), key)
+        });
+    }
+}
+
+fn read_first_use(dir: &Path) -> String {
+    let Ok(file) = std::fs::File::open(dir.join(FIRST_USE_FILE)) else { return String::new() };
+    let mut text = String::new();
+    if file.take(FIRST_USE_BYTES + 1).read_to_string(&mut text).is_ok_and(|n| n as u64 <= FIRST_USE_BYTES) {
+        text
+    } else {
+        String::new()
+    }
+}
+
 fn selected(
-    keys: &[String], done: &HashSet<&str>, bad: &HashSet<&str>, early: &HashSet<&str>,
+    keys: &[String], done: &HashSet<&str>, bad: &HashSet<&str>, early: &EarlyPipelines<'_>,
     again: bool, used: bool, limit: Option<usize>,
 ) -> Vec<usize> {
     let mut all: Vec<usize> = (0..keys.len()).filter(|&n| {
         let key = keys[n].as_str();
-        (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+        (again || !done.contains(key)) && !bad.contains(key) && (!used || early.keys.contains(key))
     }).collect();
-    // Previously requested pipelines first, the rest in stable key order.
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
+    if let Some(limit) = limit.filter(|&limit| limit < all.len()) {
+        // The hint changes scheduling only, even for a limited preparation.
+        all.sort_by_cached_key(|&n| (!early.keys.contains(keys[n].as_str()), &keys[n]));
+        all.truncate(limit);
+        if early.rank.is_empty() {
+            return all;
+        }
+    }
+    early.prioritize(keys, &mut all);
     all
 }
 
@@ -114,7 +166,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
     // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
     // the picture where the 5070 had not made a pipeline yet).
-    let (fingerprint, card) = fingerprint();
+    let (fingerprint, card, compatibility) = fingerprint();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let catalogue = known::PreparationCatalogue::open(&dir)
@@ -125,7 +177,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad = recorded(&bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().collect();
+    let order = read_first_use(&dir);
+    let early = EarlyPipelines::read(&early, &order, &compatibility);
     let all = selected(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -268,20 +321,21 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
-    let (fingerprint, _) = fingerprint();
+    let (fingerprint, _, compatibility) = fingerprint();
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
     let bad = recorded(&bad, &fingerprint);
-    let early: HashSet<&str> = early.lines().collect();
+    let order = read_first_use(&dir);
+    let early = EarlyPipelines::read(&early, &order, &compatibility);
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.keys.contains(key) || slow.contains(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    early.prioritize(&keys, &mut all);
     let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
@@ -666,7 +720,7 @@ mod tests {
         assert_eq!(recorded(&records, OLD), HashSet::from([SECOND]));
         assert!(recorded(&records, "1111222233334444").is_empty());
         let keys = [FIRST, SECOND, THIRD].map(str::to_owned);
-        assert_eq!(selected(&keys, &HashSet::new(), &recorded(&records, CURRENT), &HashSet::new(), false, false, None), vec![0, 1]);
+        assert_eq!(selected(&keys, &HashSet::new(), &recorded(&records, CURRENT), &EarlyPipelines::default(), false, false, None), vec![0, 1]);
     }
 
     #[test]
@@ -674,7 +728,8 @@ mod tests {
         let keys = [SECOND, FOURTH, FIRST, THIRD].map(str::to_owned);
         let done = HashSet::from([SECOND]);
         let bad = HashSet::from([FIRST]);
-        let early = HashSet::from([SECOND, FOURTH]);
+        let early_text = format!("{SECOND}\n{FOURTH}\n");
+        let early = EarlyPipelines::read(&early_text, "", CURRENT);
         assert_eq!(selected(&keys, &done, &bad, &early, false, false, None), vec![1, 3]);
         assert_eq!(selected(&keys, &done, &bad, &early, false, true, None), vec![1]);
         assert_eq!(selected(&keys, &done, &bad, &early, true, false, None), vec![0, 1, 3]);
@@ -682,6 +737,51 @@ mod tests {
         assert!(selected(&keys, &done, &bad, &early, false, false, Some(0)).is_empty());
         let completed = format!("{OLD} {FIRST}\n{CURRENT} {SECOND}\n");
         assert_eq!(recorded(&completed, CURRENT), done);
+    }
+
+    #[test]
+    fn compatible_first_use_ranks_only_eligible_early_jobs() {
+        let keys = [FOURTH, FIRST, THIRD, SECOND].map(str::to_owned);
+        let membership = format!("{THIRD}\n{FOURTH}\n{SECOND}\n");
+        let order = format!("{FIRST_USE_FORMAT} {CURRENT}\r\n{FIRST}\r\n{FOURTH}\r\ntruncated\r\n{THIRD}\r\n{FOURTH}\r\n");
+        let early = EarlyPipelines::read(&membership, &order, CURRENT);
+        let empty = HashSet::new();
+        let all = selected(&keys, &empty, &empty, &early, false, false, None);
+        assert_eq!(all, [0, 2, 3, 1]);
+        assert_eq!(selected(&keys, &empty, &empty, &early, false, true, None), [0, 2, 3]);
+        assert_eq!(selected(&keys, &empty, &empty, &early, false, false, Some(2)), [2, 3]);
+        let done = HashSet::from([THIRD]);
+        let bad = HashSet::from([FOURTH]);
+        assert_eq!(selected(&keys, &done, &bad, &early, false, true, None), [3]);
+        for workers in [1, 2, 4, 6, 8] {
+            let scheduled: Vec<_> = pipeline_batches(&all, workers).into_iter().flatten().copied().collect();
+            assert_eq!(scheduled, all);
+        }
+    }
+
+    #[test]
+    fn missing_and_stale_first_use_hints_keep_the_historical_order() {
+        let keys = [FOURTH, FIRST, THIRD, SECOND].map(str::to_owned);
+        let membership = format!("{THIRD}\n{FOURTH}\n{SECOND}\n");
+        let stale = format!("{FIRST_USE_FORMAT} {OLD}\n{FOURTH}\n{THIRD}\n");
+        let unknown = format!("COASTLINE_PIPELINE_ORDER_V2 {CURRENT}\n{FOURTH}\n");
+        for hint in ["", &stale, &unknown] {
+            let early = EarlyPipelines::read(&membership, hint, CURRENT);
+            assert_eq!(selected(&keys, &HashSet::new(), &HashSet::new(), &early, false, false, None), [3, 2, 0, 1]);
+        }
+    }
+
+    #[test]
+    fn invalid_or_excessive_first_use_files_are_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(read_first_use(directory.path()).is_empty());
+        let path = directory.path().join(FIRST_USE_FILE);
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_first_use(directory.path()).is_empty());
+        std::fs::write(&path, vec![b' '; FIRST_USE_BYTES as usize + 1]).unwrap();
+        assert!(read_first_use(directory.path()).is_empty());
+        std::fs::write(&path, b"bounded data").unwrap();
+        assert_eq!(read_first_use(directory.path()), "bounded data");
     }
 
     #[test]
@@ -871,7 +971,7 @@ mod tests {
         // verify every completion exactly once at each supported concurrency.
         let directory = TestDirectory::new("repeated batches");
         let launch = WorkerLaunch { working_directory: directory.0.clone(), ..WorkerLaunch::capture().unwrap() };
-        for jobs in [1, 2, 4, 6, 8] {
+        for jobs in [1, 2, 4, 6, 8, 12, 16] {
             let observed = Mutex::new(Vec::new());
             std::thread::scope(|s| {
                 for worker in 0..jobs {
