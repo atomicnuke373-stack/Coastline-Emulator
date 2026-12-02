@@ -1,3 +1,8 @@
+COASTLINE V6 PORTWATCH PREVIEW 4 - 2 DECEMBER 2026
+
+- When the diffuse lighting resolve points at stencil, prefer the matching
+  depth view of that texture and mip range before trying another depth view.
+
 COASTLINE V6 PORTWATCH PREVIEW 3 - 2 DECEMBER 2026
 
 - Keep the previous compatible texture in a shared slot until the replacement

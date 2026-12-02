@@ -74,6 +74,11 @@ https://github.com/Androtim/MiniVI/commit/73f4cc870
 Use aliasing barriers only for pooled uploads, after ReVIctory:
 https://github.com/ReTerryDavis/ReVIctory/commit/da9a8083d
 
+PortWatch Preview 4 reference
+Depth view selection from Mandy, after TaynanGT's Victory-United change
+(292adb5a8):
+https://github.com/ProjectLeonida/mandy/blob/43fc605ed/d3d12/crates/leonida-gpu/src/draw.rs
+
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is
 not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.

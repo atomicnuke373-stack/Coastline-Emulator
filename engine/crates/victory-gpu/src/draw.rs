@@ -145,6 +145,34 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
+/// A Texture2D depth SRV that exposes the same mips as a stencil SRV.
+/// Adapted from Mandy (43fc605ed), following TaynanGT's Victory-United change (292adb5a8).
+fn depth_matches_stencil(stencil: &View, depth: &View) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+    };
+    let (View::Shader(stencil_resource, Some(s)), View::Shader(depth_resource, Some(d))) = (stencil, depth) else {
+        return false;
+    };
+    let expected = match DXGI_FORMAT(crate::resource::pc_format(s[0]) as i32) {
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        _ => return false,
+    };
+    let texture_2d = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+    *stencil_resource != 0
+        && stencil_resource == depth_resource
+        && s[1] == texture_2d
+        && d[1] == texture_2d
+        && s[6] == 1
+        && d[6] == 0
+        && crate::resource::pc_format(d[0]) == expected.0 as u32
+        && d[2] == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        && s[4..6] == d[4..6]
+        && s[7] == d[7]
+}
+
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
     /// the depth target the draw only tests (0: none, or one it writes),
@@ -3855,10 +3883,7 @@ impl State {
         else {
             return false;
         };
-        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
-            t.used.iter().find(|u| {
-                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
-            })?;
+        let view_at = |(slot, offset): (u8, u32)| {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
@@ -3866,8 +3891,13 @@ impl State {
             // record; its host texture is the one placed_texture names (run
             // final-3: the miss program's depth and most of its textures).
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
-            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-            let resource = match view {
+            Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+        };
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let resource = match view_at((slot, offset))? {
                 View::Shader(r, _) | View::Unordered(r, ..) => r,
                 _ => return None,
             };
@@ -3900,21 +3930,15 @@ impl State {
         // (The description's words are D3D12_SHADER_RESOURCE_VIEW_DESC's: its
         // union starts at word 4, so a 2D view's plane is word 6; word 5 is
         // its levels, which run final-3 mistook for the plane.)
-        fn stencil_view(view: Option<View>) -> bool {
-            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+        fn stencil_view(view: &View) -> bool {
             match view {
-                Some(View::Shader(_, Some(d))) => {
+                View::Shader(_, Some(d)) => {
                     matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
                 }
                 _ => false,
             }
         }
-        let stencil_at = |(slot, offset): (u8, u32)| {
-            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
-                return false;
-            };
-            stencil_view(crate::descriptor::view(table + u64::from(offset) * 4))
-        };
+        let stencil_at = |at| view_at(at).as_ref().is_some_and(stencil_view);
         let depth_like = |d: &D3D12_RESOURCE_DESC| {
             use windows::Win32::Graphics::Dxgi::Common::{
                 DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
@@ -3960,8 +3984,22 @@ impl State {
         };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
-                scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
+                let (output, _) = image.as_ref()?;
+                let fits = |d: &D3D12_RESOURCE_DESC| depth_like(d) && (d.Width, d.Height) == (output.Width, output.Height);
+                let companion = view_at(DEPTH).filter(stencil_view).and_then(|stencil| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                        .map(|u| (u.slot, u.table_offset_dwords))
+                        .find_map(|at| {
+                            let depth = view_at(at)?;
+                            if !depth_matches_stencil(&stencil, &depth) {
+                                return None;
+                            }
+                            entry(ResourceType::Srv, at).filter(|(d, _)| fits(d) && d.SampleDesc.Count == 1)
+                        })
+                });
+                companion.or_else(|| scan(ResourceType::Srv, &fits))
             }),
             Role::Miss => usual_depth(MISS_DEPTH)
                 .filter(|(d, _)| {
@@ -4013,10 +4051,10 @@ impl State {
                 let mut plain = None;
                 for offset in (0..1600u32).step_by(8) {
                     let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
-                    if stencil_view(Some(view.clone())) {
+                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                    if stencil_view(&view) {
                         continue;
                     }
-                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
                     let View::Shader(resource, _) = view else { continue };
                     let Some(host) = crate::resource::host_resource(resource as This) else { continue };
                     // SAFETY: a live resource.
@@ -6030,6 +6068,39 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn ambient_depth_matches_the_stencil_texture_and_mips() {
+        use super::{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_SRV_DIMENSION_TEXTURE2D, View, depth_matches_stencil};
+        let make_view = |resource, format, plane, mip, levels| {
+            let mut desc = [0; 10];
+            desc[0] = format;
+            desc[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+            desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc[4] = mip;
+            desc[5] = levels;
+            desc[6] = plane;
+            View::Shader(resource, Some(desc))
+        };
+        for (stencil_format, depth_format) in [(22, 21), (47, 46), (120, 119)] {
+            let stencil = make_view(7, stencil_format, 1, 2, 3);
+            let matching = make_view(7, depth_format, 0, 2, 3);
+            assert!(depth_matches_stencil(&stencil, &matching));
+            for mismatched in [
+                make_view(8, depth_format, 0, 2, 3),
+                make_view(7, depth_format, 0, 1, 3),
+                make_view(7, depth_format, 0, 2, 1),
+                make_view(7, depth_format, 1, 2, 3),
+                make_view(7, 41, 0, 2, 3),
+                stencil.clone(),
+            ] {
+                assert!(!depth_matches_stencil(&stencil, &mismatched));
+            }
+            let View::Shader(resource, Some(mut desc)) = matching else { unreachable!() };
+            desc[2] = 0;
+            assert!(!depth_matches_stencil(&stencil, &View::Shader(resource, Some(desc))));
+        }
+    }
 
     #[test]
     fn mesh_skip_reason_preserves_the_experiment_and_short_circuit() {

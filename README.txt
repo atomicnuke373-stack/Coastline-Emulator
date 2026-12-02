@@ -1,9 +1,13 @@
-COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 3
+COASTLINE EMULATOR — V6 PORTWATCH PREVIEW 4
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
+
+PORTWATCH PREVIEW 4 - 2 DECEMBER 2026
+The diffuse lighting resolve can use the depth plane of the same texture
+and mip range when its usual input points to stencil.
 
 PORTWATCH PREVIEW 3 - 2 DECEMBER 2026
 Shared descriptor slots keep the previous compatible texture until a pooled
@@ -56,9 +60,6 @@ are still selectable. Finished compatible work is retained between passes.
 The reported pickup squares, distant roof loading and indoor shadows still need
 comparison in the same game scenes. This update includes relevant corrections
 and better diagnostics; the package's automated fixtures are not a game capture.
-If texture staging has been recreated, a failed first conversion can temporarily
-show its zero fallback until a retry succeeds. Keeping an older GPU image in
-that case requires further work on upload ordering and descriptor publication.
 If an issue remains, use Settings -> Open logs and retain that session's engine
 log, rendering-health CSV and shader-preparation log. CHANGELOG.txt describes
 the full batch, and BUILD-INFO.txt records what this particular build validated.
