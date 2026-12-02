@@ -1,9 +1,17 @@
-COASTLINE EMULATOR — RENDERING EXPERIMENTAL BUILD
+COASTLINE EMULATOR — V6 PORTWATCH PREVIEW
 
 This branch adds texture-refresh and shader-translation correctness fixes.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.
+
+PORTWATCH PREVIEW - 2 DECEMBER 2026
+Ordinary Play can defer a final stalled pipeline after 30 seconds once all
+worker batches have been assigned. It remains eligible for compilation in
+gameplay or on the next preparation pass. Explicit full preparation keeps
+the regular watchdog. Under memory pressure the engine limits new speculative
+texture upload allocations. Released address-based GPU copies return their
+local-VRAM reservation so later copies can reuse the budget.
 
 CONSOLIDATED UPDATE - 1 DECEMBER 2026
 This package combines the unfinished rendering, memory, runtime, shader-worker

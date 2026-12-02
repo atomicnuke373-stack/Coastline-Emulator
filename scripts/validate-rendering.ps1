@@ -234,6 +234,7 @@ try {
             'warm::tests::completed_worker_notifies_watchdog_without_waiting_for_poll',
             'warm::tests::worker_stdout_closure_does_not_disable_hang_deadline',
             'warm::tests::worker_hang_with_open_stdout_is_killed',
+            'warm::tests::launch_preparation_defers_only_the_last_started_pipeline',
             'warm::tests::worker_activity_refreshes_hang_deadline',
             'warm::tests::worker_callback_panic_stops_child_and_watchdog',
             'warm::tests::synthetic_short_worker_teardown_timing',

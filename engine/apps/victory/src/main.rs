@@ -288,6 +288,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Allow a stalled final pipeline in each worker batch to be retried later.
+        #[arg(long)]
+        launch_preparation: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -480,7 +483,8 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, launch_preparation, these } =>
+            warm::run(jobs, limit, again, used, these, launch_preparation),
         #[cfg(windows)]
         Command::Preload { paths, jobs } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -492,7 +496,7 @@ fn main() -> Result<()> {
             }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
+            warm::run(jobs, None, false, false, None, false)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]

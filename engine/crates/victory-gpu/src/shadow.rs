@@ -134,6 +134,7 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    _address_vram: Option<AddressVram<'static>>,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -4913,6 +4914,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                _address_vram: None,
             });
         }
         let shadow = Arc::new(shadow);
@@ -5070,6 +5072,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            _address_vram: None,
         });
         Some(shadow)
     }
@@ -5672,6 +5675,7 @@ fn make_buffer_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size,
+                _address_vram: None,
             };
             (on_card, Some(card))
         }
@@ -5849,6 +5853,27 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// A live address-based buffer's share of its local-VRAM budget.
+struct AddressVram<'a> {
+    used: &'a AtomicU64,
+    len: u64,
+}
+
+impl<'a> AddressVram<'a> {
+    fn reserve(used: &'a AtomicU64, len: u64, limit: u64) -> Option<Self> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(len).filter(|&total| total <= limit)
+        }).ok()?;
+        Some(Self { used, len })
+    }
+}
+
+impl Drop for AddressVram<'_> {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.len, Ordering::Relaxed);
+    }
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -5871,16 +5896,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used.saturating_add(len) < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
-    } else {
-        None
-    };
-    let buffer = match on_card {
-        Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+    let on_card = room.then(|| AddressVram::reserve(&USED, len, most)).flatten()
+        .and_then(|reservation| host.uav_buffer(len).map(|buffer| (buffer, reservation)));
+    let (buffer, address_vram) = match on_card {
+        Some((buffer, reservation)) => (buffer, Some(reservation)),
+        None => (host.shared_buffer(len)?.0, None),
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
@@ -5899,6 +5921,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        _address_vram: address_vram,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -5989,6 +6012,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
+                _address_vram: None,
             };
             (on_card, Some(card))
         }
@@ -6146,6 +6170,21 @@ mod window_tests {
         assert!(!wc_bar_eligible(2 * MIB, true, false, MIB), "readback was not disabled");
         assert!(!wc_bar_eligible(2 * MIB, false, true, MIB), "ordinary shared buffer needs readback");
         assert!(wc_bar_eligible(0, true, true, 0), "explicit zero minimum is preserved");
+    }
+
+    #[test]
+    fn released_address_vram_can_be_reserved_again() {
+        use super::{AddressVram, AtomicU64, Ordering};
+
+        let used = AtomicU64::new(0);
+        let first = AddressVram::reserve(&used, 6, 10).unwrap();
+        assert!(AddressVram::reserve(&used, 5, 10).is_none());
+        assert_eq!(used.load(Ordering::Relaxed), 6);
+        let second = AddressVram::reserve(&used, 4, 10).unwrap();
+        drop(second);
+        drop(first);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        assert!(AddressVram::reserve(&used, 10, 10).is_some());
     }
 
     #[test]

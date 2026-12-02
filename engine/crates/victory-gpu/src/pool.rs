@@ -39,9 +39,11 @@ const STAGING_KEPT: usize = 8;
 /// System-memory upload blocks need their own ceiling: spare VRAM does not
 /// imply spare RAM. Only fully returned, rested blocks can be reclaimed;
 /// the limit never restricts live uploads or shortens their reuse delay.
-/// `VICTORY_STAGING_SPARES` counts 64 MiB blocks (0..=8, default 8).
-fn staging_spares(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(STAGING_KEPT).min(STAGING_KEPT)
+/// `VICTORY_STAGING_SPARES` counts 64 MiB blocks (0..=8). The default is
+/// two on hosts with at most 32 GiB of RAM, eight elsewhere.
+fn staging_spares(value: Option<&str>, limited_ram: bool) -> usize {
+    let default = if limited_ram { SPARE } else { STAGING_KEPT };
+    value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).min(STAGING_KEPT)
 }
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
@@ -401,7 +403,10 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> = std::sync::LazyLock::new(|| {
-    let most = staging_spares(std::env::var("VICTORY_STAGING_SPARES").ok().as_deref());
+    let most = staging_spares(
+        std::env::var("VICTORY_STAGING_SPARES").ok().as_deref(),
+        crate::residency::limited_host_ram(),
+    );
     tracing::info!(blocks = most, mib = most * 64, "system RAM ceiling for spare texture-upload blocks");
     Mutex::new(Pool::new(most))
 });
@@ -947,14 +952,17 @@ mod tests {
 
     #[test]
     fn staging_ceiling_is_independent_of_available_vram() {
-        assert_eq!(staging_spares(None), 8);
-        assert_eq!(staging_spares(Some(" 1 ")), 1);
-        assert_eq!(staging_spares(Some("0")), 0);
-        assert_eq!(staging_spares(Some("64")), 8);
-        assert_eq!(staging_spares(Some("invalid")), 8);
-        assert_eq!(staging_spares(Some("-1")), 8);
+        assert_eq!(staging_spares(None, false), 8);
+        assert_eq!(staging_spares(None, true), 2);
+        assert_eq!(staging_spares(Some("invalid"), true), 2);
+        assert_eq!(staging_spares(Some("4"), true), 4);
+        assert_eq!(staging_spares(Some(" 1 "), false), 1);
+        assert_eq!(staging_spares(Some("0"), false), 0);
+        assert_eq!(staging_spares(Some("64"), false), 8);
+        assert_eq!(staging_spares(Some("invalid"), false), 8);
+        assert_eq!(staging_spares(Some("-1"), false), 8);
 
-        let mut pool = Pool::new(staging_spares(Some("1")));
+        let mut pool = Pool::new(staging_spares(Some("1"), false));
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
         let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
         pool.give(resting, 0);

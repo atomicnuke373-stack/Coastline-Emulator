@@ -1,3 +1,25 @@
+COASTLINE V6 PORTWATCH PREVIEW - 2 DECEMBER 2026
+
+Ordinary Play can defer a stalled final pipeline in a worker batch once every
+batch has been assigned. Coastline keeps completed entries, stops and reaps
+the stalled offline compiler after 30 seconds without pipeline progress, and
+leaves that pipeline eligible for gameplay compilation or a later preparation
+pass. Explicit full preparation retains the existing compiler watchdog.
+Adapted in approach from Lumice/victory-linux (d4f53f32); Coastline prepares
+pipelines in isolated subprocesses.
+
+Under host-memory pressure, speculative texture work stops growing the upload
+pool while existing ranges remain available for reuse. The engine defaults to
+at most two idle upload blocks on hosts with 32 GiB of RAM or less. Explicit
+staging overrides still apply, including Coastline's one-block preset. Adapted
+from DoubleGhosty/cool_fox (2c7a83fd).
+
+Address-based GPU buffers now count against the local VRAM cap only while
+their copies are alive. Freeing a copy or falling back after a failed GPU
+allocation returns its reservation. This lets new copies use local VRAM
+again after earlier copies in the same session are freed. Adapted from
+lobomfz/VIctory-xmem (7df1fdd1).
+
 COASTLINE CONSOLIDATED RENDERING AND MEMORY UPDATE - 1 DECEMBER 2026
 
 Recovered the pending work after the last tested e81e42f package and reconciled

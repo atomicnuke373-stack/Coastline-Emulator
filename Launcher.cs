@@ -404,7 +404,7 @@ namespace Coastline
             bool all = forceAll || preferences.PrepareAllShaders;
             if (ShaderPreparation.HasCachedPipelines(start, all))
             {
-                int exit = await ShaderPreparation.RunAsync(start, log, progress, cancellation, all, preferences.ShaderWorkers);
+                int exit = await ShaderPreparation.RunAsync(start, log, progress, cancellation, all, preferences.ShaderWorkers, launchPreparation: !forceAll);
                 cancellation.ThrowIfCancellationRequested();
                 if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open Settings → Open logs for details.");
             }
@@ -474,7 +474,7 @@ namespace Coastline
             Control<Button>("OpenSaves").Click += delegate { OpenFolder("data"); };
             Control<Button>("OpenLogs").Click += delegate { OpenFolder("logs"); };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline Emulator — rendering experimental build\n\nSunset launcher with original generated artwork.\nTexture and shader correctness changes on the 0.1.4 base.\nBuild and validation details: BUILD-INFO.txt and package-manifest.json\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline Emulator — V6 PortWatch preview\n\nSunset launcher with original generated artwork.\nTexture and shader correctness changes on the 0.1.4 base.\nBuild and validation details: BUILD-INFO.txt and package-manifest.json\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }

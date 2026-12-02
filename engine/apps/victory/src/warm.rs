@@ -17,6 +17,7 @@ use victory_hle::known_pipelines as known;
 const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
+const LAUNCH_STALL: Duration = Duration::from_secs(30);
 const WATCHDOG_CHECK: Duration = Duration::from_millis(500);
 
 /// As the runs count one that takes long.
@@ -67,7 +68,7 @@ fn selected(
     all
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, launch_preparation: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
@@ -111,6 +112,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let worker_slots = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let stopped = AtomicBool::new(false);
+    let deferred = AtomicUsize::new(0);
     let failed = Mutex::new(None);
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -126,7 +128,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         let Some(&chunk) = chunks.get(batch) else { break };
                         let mut rest = chunk;
                         while !rest.is_empty() && !stopped.load(Ordering::Relaxed) {
-                            let outcome = child(&launch, worker, batch + 1, rest, |n, ms, there| {
+                            let tail = || launch_preparation && next.load(Ordering::Relaxed) >= chunks.len();
+                            let outcome = child(&launch, worker, batch + 1, rest, tail, |n, ms, there| {
                                 if ms >= SLOW_MS {
                                     writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]).context("recording a slow pipeline")?;
                                 }
@@ -149,6 +152,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 Ok(())
                             })?;
                             rest = &rest[outcome.completed..];
+                            if outcome.deferred {
+                                let n = rest[0];
+                                println!("pipeline {n} {}: deferred after {} s without progress", keys[n], LAUNCH_STALL.as_secs());
+                                deferred.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
                             match (outcome.crashed, rest.split_first()) {
                                 (Some(why), Some((&n, after))) => {
                                     // The one it was at.
@@ -193,6 +202,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    let deferred = deferred.into_inner();
+    if deferred != 0 {
+        println!("launch preparation: {deferred} stalled pipelines deferred");
+    }
     if let Some(error) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(error.context("shader preparation incomplete; completed work has been kept"));
     }
@@ -268,6 +281,7 @@ enum ChildEvent {
 struct ChildOutcome {
     completed: usize,
     crashed: Option<String>,
+    deferred: bool,
 }
 
 /// Only a validated `at n` can identify a shader-specific crash. A process
@@ -319,11 +333,11 @@ impl<'a> ChildProgress<'a> {
         if success {
             anyhow::ensure!(self.completed == self.expected.len() && self.active.is_none(),
                 "compiler worker exited successfully after reporting {} of {} pipelines", self.completed, self.expected.len());
-            return Ok(ChildOutcome { completed: self.completed, crashed: None });
+            return Ok(ChildOutcome { completed: self.completed, crashed: None, deferred: false });
         }
         anyhow::ensure!(self.active.is_some(),
             "compiler worker stopped outside a pipeline after {} of {} completions: {why}", self.completed, self.expected.len());
-        Ok(ChildOutcome { completed: self.completed, crashed: Some(why) })
+        Ok(ChildOutcome { completed: self.completed, crashed: Some(why), deferred: false })
     }
 }
 
@@ -352,7 +366,7 @@ impl WorkerLaunch {
 /// Has a process make `these`; a shader crash is contained, but process or
 /// protocol failures propagate so the launcher does not start after a false
 /// preparation success.
-fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
+fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], tail: impl Fn() -> bool + Sync, each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
@@ -362,7 +376,7 @@ fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], ea
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(IDLE_PRIORITY_CLASS);
-    child_command(&mut command, these, each).with_context(|| format!(
+    supervise_child(&mut command, these, each, LONGEST, LAUNCH_STALL, tail).with_context(|| format!(
         "shader compiler worker {worker}, batch {batch}, first pipeline {:?}, {} remaining in this batch",
         these.first(), these.len()))
 }
@@ -388,6 +402,7 @@ fn worker_start_error(command: &Command) -> String {
         path_status(executable))
 }
 
+#[cfg(test)]
 fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<ChildOutcome> {
     child_command_with_deadline(command, these, &mut each, LONGEST)
 }
@@ -395,13 +410,17 @@ fn child_command(command: &mut Command, these: &[usize], mut each: impl FnMut(us
 /// Completion closes the channel and wakes this wait immediately. The
 /// periodic check still handles a worker that stops producing output or
 /// closes stdout without exiting; valid pipeline records refresh `heard`.
-fn watchdog_expired(completed: mpsc::Receiver<()>, heard: &Mutex<Instant>, longest: Duration, check: Duration) -> bool {
+fn watchdog_expired(
+    completed: mpsc::Receiver<()>,
+    check: Duration,
+    deadline: impl Fn() -> Option<WorkerDeadline>,
+) -> Option<WorkerDeadline> {
     loop {
         match completed.recv_timeout(check) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if lock(heard).elapsed() > longest {
-                    return true;
+                if let Some(reason) = deadline() {
+                    return Some(reason);
                 }
             }
         }
@@ -428,7 +447,25 @@ impl Drop for ChildScope<'_> {
     }
 }
 
-fn child_command_with_deadline(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>, longest: Duration) -> Result<ChildOutcome> {
+#[cfg(test)]
+fn child_command_with_deadline(command: &mut Command, these: &[usize], each: impl FnMut(usize, f64, bool) -> Result<()>, longest: Duration) -> Result<ChildOutcome> {
+    supervise_child(command, these, each, longest, LAUNCH_STALL, || false)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkerDeadline {
+    Hang,
+    Defer,
+}
+
+fn supervise_child(
+    command: &mut Command,
+    these: &[usize],
+    mut each: impl FnMut(usize, f64, bool) -> Result<()>,
+    longest: Duration,
+    launch_stall: Duration,
+    tail: impl Fn() -> bool + Sync,
+) -> Result<ChildOutcome> {
     let mut process = command.spawn().with_context(|| worker_start_error(command))?;
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
@@ -436,24 +473,36 @@ fn child_command_with_deadline(command: &mut Command, these: &[usize], mut each:
         anyhow::bail!("shader compiler worker has no output pipe");
     };
     let process = Mutex::new(process);
-    let heard = Mutex::new(Instant::now());
-    let hung = AtomicBool::new(false);
+    let activity = Mutex::new((Instant::now(), false));
+    let stopped_for = Mutex::new(None);
     let mut progress = ChildProgress::new(these);
     let (reported, status) = std::thread::scope(|s| {
         let (completion, completed) = mpsc::channel();
         let _cleanup = ChildScope { process: &process, completion: Some(completion) };
-        let (heard, hung, process) = (&heard, &hung, &process);
-        s.spawn(move || {
-            if watchdog_expired(completed, heard, longest, WATCHDOG_CHECK) {
-                hung.store(true, Ordering::Relaxed);
-                let _ = lock(process).kill();
+        s.spawn(|| {
+            let reason = watchdog_expired(completed, WATCHDOG_CHECK, || {
+                let (heard, making_last) = *lock(&activity);
+                let elapsed = heard.elapsed();
+                if making_last && elapsed >= launch_stall && tail() {
+                    Some(WorkerDeadline::Defer)
+                } else if elapsed >= longest {
+                    Some(WorkerDeadline::Hang)
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = reason {
+                if lock(&process).kill().is_ok() {
+                    *lock(&stopped_for) = Some(reason);
+                }
             }
         });
         let reported = (|| -> Result<()> {
             for line in BufReader::new(out).lines() {
                 let line = line.context("reading shader compiler worker output")?;
                 if let Some(event) = progress.line(&line)? {
-                    *lock(heard) = Instant::now();
+                    let making_last = event == ChildEvent::Started && progress.completed + 1 == these.len();
+                    *lock(&activity) = (Instant::now(), making_last);
                     if let ChildEvent::Completed { n, ms, there } = event {
                         each(n, ms, there)?;
                     }
@@ -462,18 +511,18 @@ fn child_command_with_deadline(command: &mut Command, these: &[usize], mut each:
             Ok(())
         })();
         if reported.is_err() {
-            let _ = lock(process).kill();
+            let _ = lock(&process).kill();
         }
         // Keep the watchdog alive until the process exits, even if it closes
         // stdout first. Do not hold its mutex across a blocking wait.
         let status = loop {
-            let waited = lock(process).try_wait();
+            let waited = lock(&process).try_wait();
             match waited {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(error) => {
-                    let _ = lock(process).kill();
-                    let _ = lock(process).wait();
+                    let _ = lock(&process).kill();
+                    let _ = lock(&process).wait();
                     break Err(error);
                 }
             }
@@ -482,7 +531,18 @@ fn child_command_with_deadline(command: &mut Command, these: &[usize], mut each:
     });
     reported?;
     let status = status.context("waiting for the shader compiler worker")?;
-    let why = if hung.load(Ordering::Relaxed) {
+    let stopped_for = stopped_for.into_inner().unwrap_or_else(|e| e.into_inner());
+    // A completion can already be buffered when the watchdog kills a
+    // worker. Preserve that result if it arrived before termination.
+    if !status.success() && stopped_for == Some(WorkerDeadline::Defer)
+        && progress.completed + 1 == these.len() && progress.active.is_some()
+    {
+        return Ok(ChildOutcome { completed: progress.completed, crashed: None, deferred: true });
+    }
+    if stopped_for == Some(WorkerDeadline::Defer) && progress.completed == these.len() {
+        return progress.finish(true, String::new());
+    }
+    let why = if stopped_for == Some(WorkerDeadline::Hang) {
         format!("hung for {} s", longest.as_secs_f64())
     } else {
         format!("{status}")
@@ -561,7 +621,7 @@ mod tests {
         for line in ["at 7", "made 7 10.25 1", "at 11", "made 11 0 0"] {
             complete.line(line).unwrap();
         }
-        assert_eq!(complete.finish(true, String::new()).unwrap(), ChildOutcome { completed: 2, crashed: None });
+        assert_eq!(complete.finish(true, String::new()).unwrap(), ChildOutcome { completed: 2, crashed: None, deferred: false });
     }
 
     #[test]
@@ -591,7 +651,7 @@ mod tests {
         for line in ["at 7", "made 7 1 1", "at 11"] {
             active.line(line).unwrap();
         }
-        assert_eq!(active.finish(false, "hung".to_owned()).unwrap(), ChildOutcome { completed: 1, crashed: Some("hung".to_owned()) });
+        assert_eq!(active.finish(false, "hung".to_owned()).unwrap(), ChildOutcome { completed: 1, crashed: Some("hung".to_owned()), deferred: false });
     }
 
     #[test]
@@ -677,14 +737,18 @@ mod tests {
             let result = child_command(&mut command, &[7], |_, _, _| Ok(()));
             std::env::set_current_dir(&launch.working_directory).unwrap();
             drop(elsewhere);
-            assert_eq!(result.unwrap(), ChildOutcome { completed: 1, crashed: None });
+            assert_eq!(result.unwrap(), ChildOutcome { completed: 1, crashed: None, deferred: false });
             println!("\nat 7\nmade 7 1.25 1");
             std::io::stdout().flush().unwrap();
             std::process::exit(0);
         }
-        if matches!(mode.as_str(), "hang" | "closed-stdout" | "refresh") {
+        if matches!(mode.as_str(), "hang" | "closed-stdout" | "refresh" | "last-hangs") {
             println!("\nat 7");
             std::io::stdout().flush().unwrap();
+            if mode == "last-hangs" {
+                println!("made 7 1.25 1\nat 11");
+                std::io::stdout().flush().unwrap();
+            }
             if mode == "closed-stdout" {
                 use std::os::windows::io::{AsRawHandle, FromRawHandle};
                 // SAFETY: this isolated fixture process deliberately closes its
@@ -723,7 +787,7 @@ mod tests {
     #[test]
     fn replacement_workers_keep_the_captured_working_directory() {
         let outcome = child_command(&mut fixture_command("pinned-cwd"), &[7], |_, _, _| Ok(())).unwrap();
-        assert_eq!(outcome, ChildOutcome { completed: 1, crashed: None });
+        assert_eq!(outcome, ChildOutcome { completed: 1, crashed: None, deferred: false });
     }
 
     #[test]
@@ -751,7 +815,7 @@ mod tests {
                                 completed.push(n);
                                 Ok(())
                             }).unwrap();
-                            assert_eq!(outcome, ChildOutcome { completed: AT_ONCE, crashed: None });
+                            assert_eq!(outcome, ChildOutcome { completed: AT_ONCE, crashed: None, deferred: false });
                             assert_eq!(completed, expected);
                             lock(observed).extend(completed);
                         }
@@ -772,7 +836,7 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(observed, vec![(7, 1.25, true), (11, 2.5, false)]);
-        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None });
+        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None, deferred: false });
         let silent = child_command(&mut fixture_command("silent"), &[7, 11], |_, _, _| panic!("silent worker completed work"));
         assert!(silent.unwrap_err().to_string().contains("reporting 0 of 2"));
         let partial = child_command(&mut fixture_command("partial"), &[7, 11], |_, _, _| Ok(()));
@@ -797,7 +861,7 @@ mod tests {
         let (completion, completed) = mpsc::channel();
         let (observed, observation) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let expired = watchdog_expired(completed, &Mutex::new(Instant::now()), LONGEST, Duration::from_secs(30));
+            let expired = watchdog_expired(completed, Duration::from_secs(30), || Some(WorkerDeadline::Hang)).is_some();
             observed.send(expired).unwrap();
         });
         drop(completion);
@@ -829,6 +893,27 @@ mod tests {
     }
 
     #[test]
+    fn launch_preparation_defers_only_the_last_started_pipeline() {
+        let mut observed = Vec::new();
+        let outcome = supervise_child(&mut fixture_command("last-hangs"), &[7, 11], |n, _, _| {
+            observed.push(n);
+            Ok(())
+        }, Duration::from_secs(5), Duration::from_millis(500), || true).unwrap();
+        assert_eq!(observed, [7]);
+        assert_eq!(outcome, ChildOutcome { completed: 1, crashed: None, deferred: true });
+
+        let outcome = supervise_child(&mut fixture_command("hang"), &[7, 11], |_, _, _| {
+            panic!("unfinished worker reported a completion");
+        }, Duration::from_secs(2), Duration::from_millis(500), || true).unwrap();
+        assert_eq!(outcome, ChildOutcome { completed: 0, crashed: Some("hung for 2 s".to_owned()), deferred: false });
+
+        let outcome = supervise_child(&mut fixture_command("hang"), &[7], |_, _, _| {
+            panic!("unfinished worker reported a completion");
+        }, Duration::from_secs(2), Duration::from_millis(500), || false).unwrap();
+        assert_eq!(outcome, ChildOutcome { completed: 0, crashed: Some("hung for 2 s".to_owned()), deferred: false });
+    }
+
+    #[test]
     fn worker_hang_with_open_stdout_is_killed() {
         let outcome = child_command_with_deadline(&mut fixture_command("hang"), &[7], |_, _, _| {
             panic!("hung worker reported a completion");
@@ -847,7 +932,7 @@ mod tests {
             Ok(())
         }, Duration::from_secs(3)).unwrap();
         assert_eq!(observed, vec![(7, true), (11, false)]);
-        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None });
+        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None, deferred: false });
     }
 
     #[test]
@@ -901,7 +986,7 @@ mod tests {
         let before = Instant::now();
         let outcome = child_command(&mut fixture_command("complete"), &[7, 11], |_, _, _| Ok(())).unwrap();
         let notified_ms = before.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None });
+        assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None, deferred: false });
         println!("synthetic short-worker teardown: polling_reference_ms={polling_ms:.3}; notified_ms={notified_ms:.3}; no gameplay measurement");
     }
 }

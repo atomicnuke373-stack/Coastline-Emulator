@@ -22,6 +22,8 @@ namespace Coastline
             if (start.Success) return "Preparing " + start.Groups[1].Value + " recorded pipelines with " + start.Groups[2].Value + " workers…";
             var count = Regex.Match(line, @"^(\d+) of (\d+), (\d+) s");
             if (count.Success) return "Processed " + count.Groups[1].Value + " of " + count.Groups[2].Value + " recorded pipelines · " + count.Groups[3].Value + " seconds";
+            var deferred = Regex.Match(line, @"^launch preparation: (\d+) stalled pipelines deferred");
+            if (deferred.Success) return deferred.Groups[1].Value + " stalled pipelines deferred for retry";
             var summary = Regex.Match(line, @"^(\d+) prepared, (\d+) refused, (\d+) crashed; (\d+) of (\d+) processed");
             if (summary.Success) return "Pipeline pass · " + summary.Groups[1].Value + " prepared · " + summary.Groups[2].Value
                 + " refused · " + summary.Groups[3].Value + " compiler crashes · " + summary.Groups[4].Value + " of " + summary.Groups[5].Value + " processed";
@@ -36,9 +38,10 @@ namespace Coastline
 
         // Reuse precisely the game's executable path, cache and shader options.
         // The driver's cache can differ between copies of the same executable.
-        public static Task<int> RunAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel, bool allDiscovered = false, int workers = 2)
+        public static Task<int> RunAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel, bool allDiscovered = false, int workers = 2, bool launchPreparation = false)
         {
-            return RunCommandAsync(start, "warm --jobs " + Preferences.ValidShaderWorkers(workers) + (allDiscovered ? "" : " --used"), log, progress, cancel);
+            return RunCommandAsync(start, "warm --jobs " + Preferences.ValidShaderWorkers(workers) + (allDiscovered ? "" : " --used")
+                + (launchPreparation ? " --launch-preparation" : ""), log, progress, cancel);
         }
 
         // Scanning can find translations before a pipeline catalogue exists.

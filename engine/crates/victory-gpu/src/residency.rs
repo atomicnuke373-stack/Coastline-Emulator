@@ -87,7 +87,9 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    // Speculative uploads can reuse existing ranges but should stop adding
+    // system-memory blocks while either physical memory or commit is pressured.
+    (bake || !pressured()) && has_growth_reserve(sample_commit(now), bake)
 }
 
 pub(crate) fn limited_host_ram() -> bool {

@@ -350,7 +350,9 @@ internal static class LauncherTests
             string log=Path.Combine(restartRoot,forceAll ? "forced-all.log" : "saved-all.log");
             Engine.PrepareForPlayAsync(start,p,forceAll,log,null,CancellationToken.None).GetAwaiter().GetResult();
             var made=DecodeProbe(File.ReadAllText(log));
-            Check(made["ARGCOUNT"]=="3" && made["ARG0"]=="warm" && !made.ContainsKey("ARG3"),"Play/restart did not prepare the full recorded catalogue");
+            Check(made["ARGCOUNT"]==(forceAll ? "3" : "4") && made["ARG0"]=="warm" &&
+                (forceAll ? !made.ContainsKey("ARG3") : made["ARG3"]=="--launch-preparation"),
+                "Play/restart did not pass the expected full-catalogue preparation policy");
         }
         var failed=Engine.BuildStart(probe,p,restartRoot,true); failed.EnvironmentVariables["VICTORY_TEST_WARM"]="fail";
         Reject(()=>Engine.PrepareForPlayAsync(failed,p,true,Path.Combine(restartRoot,"failed.log"),null,CancellationToken.None).GetAwaiter().GetResult(),"restart preparation failure was ignored");

@@ -49,6 +49,11 @@ https://github.com/readmet3xt-lab/foxhound/commit/e659ba8c42b3f014f52d0e41849e97
 Compact committed mip fallbacks:
 https://github.com/DoubleGhosty/cool_fox/commit/fc3bae9aacd977a7a3b5504143aa727568d5429a
 
+PortWatch preview startup and host-memory policy references:
+https://github.com/Lumice/victory-linux/commit/d4f53f32
+https://github.com/DoubleGhosty/cool_fox/commit/2c7a83fd
+https://github.com/lobomfz/VIctory-xmem/commit/7df1fdd1
+
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is
 not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.
