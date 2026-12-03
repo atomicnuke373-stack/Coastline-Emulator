@@ -3756,7 +3756,13 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        batch: Option<&ListedCopyScope>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3767,6 +3773,9 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             if views.recording != recording {
+                // Finish copying out of the CPU-only heap before another
+                // recording can overwrite its source slots.
+                views.copies.flush();
                 views.recording = recording;
                 views.made.clear();
             }
@@ -3789,10 +3798,24 @@ impl HostHeap {
                 };
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
             }
+            let batch = batch.is_some_and(|scope| scope.accepts(self, recording, index));
+            if !batch {
+                views.copies.flush();
+            }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+            let from = views.slot(made.at);
+            let twin_from = (made.twin && twins).then(|| views.slot(made.at + 1));
+            let mut emit = |to, from| {
+                self.note_list_copy(to);
+                if batch {
+                    views.copies.push(self.cpu(to), from);
+                } else {
+                    Self::copy_one(self.cpu(to), from);
+                }
+            };
+            emit(index, from);
+            if let Some(from) = twin_from {
+                emit(self.raw + index, from);
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3803,16 +3826,20 @@ impl HostHeap {
         })
     }
 
-    /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
-    /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
-        #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "diagnostics")]
+    fn note_list_copy(&self, to: u32) {
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    fn note_list_copy(&self, _: u32) {}
+
+    fn copy_one(to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { host.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -7262,12 +7289,115 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, None).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, None).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+    }
+
+    #[test]
+    fn listed_descriptor_copy_batch_keeps_handle_order_across_capacity() {
+        let mut batch = PendingListCopies::new();
+        let mut sizes = Vec::new();
+        let mut copied = Vec::new();
+        let mut record = |dst: &[D3D12_CPU_DESCRIPTOR_HANDLE], src: &[D3D12_CPU_DESCRIPTOR_HANDLE]| {
+            sizes.push(dst.len());
+            assert_eq!(dst.len(), src.len());
+            copied.extend(dst.iter().zip(src).map(|(to, from)| (to.ptr, from.ptr)));
+        };
+        let pairs: Vec<_> = (0..65).map(|i| (0x2000 + 32 * i, 0x1000 + 32 * (i % 9))).collect();
+        for &(to, from) in &pairs {
+            batch.push_with(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from }, &mut record);
+        }
+        batch.drain(record);
+        batch.drain(|_, _| panic!("an empty batch cannot issue a device call"));
+        assert_eq!(sizes, [64, 1]);
+        assert_eq!(copied, pairs);
+    }
+
+    #[test]
+    fn fresh_table_copy_batch_preserves_views_and_fallbacks() {
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        use windows::core::Interface;
+
+        let Some(heap) = HostHeap::new(false, 4) else {
+            assert!(std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_none_or(|v| v != "1"), "required D3D12 device/heap unavailable");
+            return;
+        };
+        let (_, _, data) = heap.strides.as_ref().expect("view heap strides");
+        let snapshot = |slot: u32| {
+            // SAFETY: this fixture has reserved `slot` in the mapped stride table.
+            let stride = unsafe { *((*data as *const u32).add(slot as usize)) };
+            let twin = heap.twins.get(slot as usize).is_some_and(|t| t.load(Ordering::Relaxed));
+            let kept = heap.kept_in(slot).map(|resource| resource.as_raw() as usize);
+            (stride, twin, kept)
+        };
+        let memory = vec![0u64; 1 << 11];
+        let address = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let placed = |format: u32| {
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[format, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0], desc)
+        };
+        let record = |view| {
+            let mut words = [0u32; 8];
+            let handle = words.as_mut_ptr() as u64;
+            crate::descriptor::record(handle, view);
+            crate::descriptor::record_at(handle).expect("guest descriptor record")
+        };
+        let a = record(placed(42)); // R32_UINT
+        let b = record(placed(59)); // R16_SINT
+        let constant = record(View::Constant(address, 16));
+        let first = heap.dynamic(9).expect("reserved private table slots");
+        let recording = 0x1235;
+        assert!(ListedCopyScope::new(&heap, recording, 0, 2).is_none());
+        assert!(ListedCopyScope::new(&heap, recording, first, 0).is_none());
+        assert!(ListedCopyScope::new(&heap, recording, u32::MAX, 2).is_none());
+        assert!(heap.make_listed(recording, a, first, None).is_some());
+        assert!(heap.make_listed(recording, b, first + 1, None).is_some());
+        assert_eq!(snapshot(first).0, 4 | VIEW_INTEGER);
+        assert_eq!(snapshot(first + 1).0, 2 | VIEW_INTEGER | VIEW_SIGNED);
+        assert!(snapshot(first).2.is_some());
+        assert!(snapshot(first + 1).2.is_some());
+
+        let pending = || LIST_VIEWS.with(|cache| {
+            let cache = cache.borrow();
+            let views = cache.as_ref().expect("listed views source heap");
+            // SAFETY: this is the live CPU-only source heap.
+            assert_eq!(unsafe { views.heap.GetDesc() }.Flags, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            views.copies.len
+        });
+        let scope = ListedCopyScope::new(&heap, recording, first + 2, 4).expect("private table scope");
+        assert!(heap.make_listed(recording, b, first + 2, Some(&scope)).is_some());
+        assert!(heap.make_listed(recording, a, first + 3, Some(&scope)).is_some());
+        assert!(pending() >= 2);
+        assert!(heap.make_listed(recording, constant, first + 4, Some(&scope)).is_none());
+        scope.flush();
+        heap.make_null(first + 4);
+        assert_eq!(pending(), 0);
+        assert_eq!(snapshot(first + 2), snapshot(first + 1));
+        assert_eq!(snapshot(first + 3), snapshot(first));
+        assert_eq!(snapshot(first + 4), (0, false, None));
+
+        assert!(heap.make_listed(recording, a, first + 5, Some(&scope)).is_some());
+        // A repeated destination flushes the old copy and writes in place.
+        assert!(heap.make_listed(recording, b, first + 5, Some(&scope)).is_some());
+        assert_eq!(pending(), 0);
+        assert_eq!(snapshot(first + 5), snapshot(first + 1));
+        drop(scope);
+
+        let scope = ListedCopyScope::new(&heap, recording, first + 6, 2).expect("second private table scope");
+        assert!(heap.make_listed(recording, a, first + 6, Some(&scope)).is_some());
+        assert!(heap.make_listed(recording, b, first + 7, Some(&scope)).is_some());
+        assert!(pending() >= 2);
+        // A different recording reuses CPU source slots after flushing.
+        assert!(heap.make_listed(recording + 1, a, first + 8, None).is_some());
+        assert_eq!(pending(), 0);
+        assert_eq!(snapshot(first + 6), snapshot(first + 8));
+        assert_eq!(snapshot(first + 7), snapshot(first + 1));
     }
 }
 
@@ -7282,6 +7412,124 @@ pub(crate) struct Listed {
     pub(crate) ready: (u64, usize, bool),
     /// The title's slot last noted for it, and whether the draw read it.
     pub(crate) tabled: Option<(u32, bool)>,
+}
+
+/// Limits deferred copies to one fresh private table, in increasing slot
+/// order. The main and raw-twin ranges of that table are disjoint.
+pub(crate) struct ListedCopyScope {
+    heap: u64,
+    recording: u64,
+    next: std::cell::Cell<u32>,
+    end: u32,
+}
+
+impl ListedCopyScope {
+    pub(crate) fn for_table(heap: &HostHeap, recording: u64, first: u32, count: u32) -> Option<Self> {
+        // Try independently of list-view caching. A/B runs can compare
+        // the driver cost of one scatter copy to many single copies.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_LIST_VIEWS").is_some_and(|v| v == "1")) {
+            return None;
+        }
+        Self::new(heap, recording, first, count)
+    }
+
+    fn new(heap: &HostHeap, recording: u64, first: u32, count: u32) -> Option<Self> {
+        let end = first.checked_add(count)?;
+        if heap.sampler || first < heap.count || end > heap.count + heap.dynamic || count == 0 {
+            return None;
+        }
+        Some(Self { heap: heap.id(), recording, next: std::cell::Cell::new(first), end })
+    }
+
+    fn accepts(&self, heap: &HostHeap, recording: u64, index: u32) -> bool {
+        if heap.id() != self.heap || self.recording != recording || !(self.next.get()..self.end).contains(&index) {
+            return false;
+        }
+        self.next.set(index + 1);
+        true
+    }
+
+    pub(crate) fn flush(&self) {
+        LIST_VIEWS.with(|views| {
+            if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == self.recording) {
+                views.copies.flush();
+            }
+        });
+    }
+}
+
+impl Drop for ListedCopyScope {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Bounded scatter copies from CPU-only ListViews into private table slots.
+/// Adapted from ReTerryDavis/ReVIctory ad297b1f2.
+struct PendingListCopies {
+    src: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    dst: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    len: usize,
+}
+
+impl PendingListCopies {
+    fn new() -> Self {
+        let handles = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 64];
+        Self { src: handles, dst: handles, len: 0 }
+    }
+
+    fn push(&mut self, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.push_with(to, from, Self::copy);
+    }
+
+    fn push_with(
+        &mut self,
+        to: D3D12_CPU_DESCRIPTOR_HANDLE,
+        from: D3D12_CPU_DESCRIPTOR_HANDLE,
+        copy: impl FnOnce(&[D3D12_CPU_DESCRIPTOR_HANDLE], &[D3D12_CPU_DESCRIPTOR_HANDLE]),
+    ) {
+        if self.len == self.dst.len() {
+            self.drain(copy);
+        }
+        self.dst[self.len] = to;
+        self.src[self.len] = from;
+        self.len += 1;
+    }
+
+    fn drain(&mut self, copy: impl FnOnce(&[D3D12_CPU_DESCRIPTOR_HANDLE], &[D3D12_CPU_DESCRIPTOR_HANDLE])) {
+        let len = std::mem::take(&mut self.len);
+        if len != 0 {
+            copy(&self.dst[..len], &self.src[..len]);
+        }
+    }
+
+    fn flush(&mut self) {
+        self.drain(Self::copy);
+    }
+
+    fn copy(dst: &[D3D12_CPU_DESCRIPTOR_HANDLE], src: &[D3D12_CPU_DESCRIPTOR_HANDLE]) {
+        if dst.len() == 1 {
+            HostHeap::copy_one(dst[0], src[0]);
+        } else if let Some(host) = host() {
+            // SAFETY: the sources are slots of this recording's live,
+            // non-shader-visible ListViews heap. The destinations are
+            // distinct reserved CBV/SRV/UAV slots that the GPU cannot
+            // read until this list is submitted. Null sizes mean one
+            // descriptor per handle. A recording switch flushes first.
+            unsafe {
+                host.device.CopyDescriptors(
+                    dst.len() as u32,
+                    dst.as_ptr(),
+                    None,
+                    src.len() as u32,
+                    src.as_ptr(),
+                    None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
 }
 
 struct ListView {
@@ -7310,6 +7558,7 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    copies: PendingListCopies,
 }
 
 impl ListViews {
@@ -7324,12 +7573,13 @@ impl ListViews {
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     NumDescriptors: Self::SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                     ..Default::default()
                 })
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), copies: PendingListCopies::new() })
         }
     }
 

@@ -47,7 +47,9 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `VICTORY_LIBRARY_HANDLE=0`: closed, as before.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
@@ -659,6 +661,7 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
+    save_stalls(dir);
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
@@ -918,9 +921,113 @@ fn save_first_use(dir: &std::path::Path) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ObservedWait {
+    ms: u32,
+    order: u64,
+}
+
+#[derive(Default)]
+struct PipelineStalls {
+    keys: HashMap<String, ObservedWait>,
+    next: u64,
+}
+
+impl PipelineStalls {
+    fn note(&mut self, key: &str, ms: u32) -> bool {
+        if let Some(wait) = self.keys.get_mut(key) {
+            if ms <= wait.ms {
+                return false;
+            }
+            wait.ms = ms;
+            return true;
+        }
+        if self.keys.len() == super::known::STALL_HINT_MAX {
+            let (key, wait) = self.keys.iter().min_by_key(|(_, wait)| (wait.ms, Reverse(wait.order))).unwrap();
+            if ms <= wait.ms {
+                return false;
+            }
+            let discarded = key.clone();
+            self.keys.remove(&discarded);
+        }
+        self.keys.insert(key.to_owned(), ObservedWait { ms, order: self.next });
+        self.next = self.next.saturating_add(1);
+        true
+    }
+
+    fn encode(&self, compatibility: &str) -> String {
+        let mut text = format!("{} {compatibility}\n", super::known::STALL_HINT_FORMAT);
+        let mut waits: Vec<_> = self.keys.iter().collect();
+        waits.sort_by_key(|(_, wait)| wait.order);
+        for (key, wait) in waits {
+            let _ = writeln!(&mut text, "{key} {} {}", wait.ms, wait.order);
+        }
+        text
+    }
+}
+
+static STALLS: Mutex<Option<PipelineStalls>> = Mutex::new(None);
+static STALLS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// A recording thread actually waited for this requested pipeline.
+pub(crate) fn note_stall(key: &str, waited: std::time::Duration) {
+    use super::known::{STALL_HINT_MAX_MS, STALL_HINT_MIN_MS, stall_priority_enabled};
+    let millis = waited.as_millis();
+    if millis < u128::from(STALL_HINT_MIN_MS) || !stall_priority_enabled()
+        || key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return;
+    }
+    let millis = millis.min(u128::from(STALL_HINT_MAX_MS)) as u32;
+    if STALLS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(PipelineStalls::default).note(key, millis) {
+        STALLS_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn save_stalls(dir: &std::path::Path) {
+    if !STALLS_CHANGED.load(Ordering::Relaxed) {
+        return;
+    }
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if !STALLS_CHANGED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let Some(fingerprint) = super::known::refusal_context() else {
+        STALLS_CHANGED.store(true, Ordering::Relaxed);
+        return;
+    };
+    let Some(snapshot) = STALLS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|stalls| stalls.encode(&fingerprint)) else { return };
+    if let Err(error) = write_atomically(&dir.join(super::known::STALL_HINT_FILE), snapshot.as_bytes()) {
+        STALLS_CHANGED.store(true, Ordering::Relaxed);
+        tracing::warn!(%error, "pipeline stall priority not saved");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_stall_priority_keeps_peak_waits_in_a_bounded_set() {
+        let mut stalls = PipelineStalls::default();
+        let key = |n: usize| format!("{n:032x}");
+        for n in 0..super::super::known::STALL_HINT_MAX {
+            assert!(stalls.note(&key(n), 100 + (n / 2) as u32));
+        }
+        assert!(!stalls.note(&key(1000), 100));
+        assert!(stalls.note(&key(1000), 500));
+        assert!(!stalls.keys.contains_key(&key(1)));
+        assert!(stalls.note(&key(0), 301));
+        assert!(!stalls.note(&key(0), 150));
+        assert_eq!(stalls.keys.get(&key(0)).map(|w| (w.ms, w.order)), Some((301, 0)));
+        assert_eq!(stalls.keys.len(), super::super::known::STALL_HINT_MAX);
+        let text = stalls.encode("same-device");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("COASTLINE_PIPELINE_STALLS_V1 same-device"));
+        assert_eq!(lines.next(), Some(format!("{} 301 0", key(0)).as_str()));
+        assert_eq!(text.lines().count(), super::super::known::STALL_HINT_MAX + 1);
+    }
 
     #[test]
     fn first_use_order_includes_existing_keys_and_stays_bounded() {

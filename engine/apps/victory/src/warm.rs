@@ -1,6 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -99,11 +100,13 @@ const FIRST_USE_FILE: &str = "early-pipeline-order.txt";
 const FIRST_USE_FORMAT: &str = "COASTLINE_PIPELINE_ORDER_V1";
 const FIRST_USE_MAX: usize = 8192;
 const FIRST_USE_BYTES: u64 = (FIRST_USE_MAX * 34 + 128) as u64;
+const STALL_HINT_BYTES: u64 = (known::STALL_HINT_MAX * 60 + 128) as u64;
 
 #[derive(Default)]
 struct EarlyPipelines<'a> {
     keys: HashSet<&'a str>,
     rank: HashMap<&'a str, usize>,
+    stalls: HashMap<&'a str, (Reverse<u32>, u64)>,
 }
 
 impl<'a> EarlyPipelines<'a> {
@@ -118,21 +121,57 @@ impl<'a> EarlyPipelines<'a> {
                 }
             }
         }
-        Self { keys, rank }
+        Self { keys, rank, stalls: HashMap::new() }
+    }
+
+    fn with_stalls(mut self, stalls: &'a str, compatibility: Option<&str>) -> Self {
+        let Some(compatibility) = compatibility else { return self };
+        let mut lines = stalls.lines();
+        if lines.next().and_then(|header| header.split_once(' ')) != Some((known::STALL_HINT_FORMAT, compatibility)) {
+            return self;
+        }
+        for line in lines.take(known::STALL_HINT_MAX) {
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(key), Some(ms), Some(order), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
+            if is_hex(key, 32) && self.keys.contains(key)
+                && let (Ok(ms), Ok(order)) = (ms.parse::<u32>(), order.parse::<u64>())
+                && (known::STALL_HINT_MIN_MS..=known::STALL_HINT_MAX_MS).contains(&ms)
+            {
+                self.stalls.entry(key).or_insert((Reverse(ms), order));
+            }
+        }
+        self
     }
 
     fn prioritize(&self, keys: &[String], indices: &mut [usize]) {
         indices.sort_by_cached_key(|&n| {
             let key = keys[n].as_str();
-            (!self.keys.contains(key), self.rank.get(key).copied().unwrap_or(usize::MAX), key)
+            (
+                !self.keys.contains(key),
+                self.stalls.get(key).copied().unwrap_or((Reverse(0), u64::MAX)),
+                self.rank.get(key).copied().unwrap_or(usize::MAX),
+                key,
+            )
         });
     }
 }
 
 fn read_first_use(dir: &Path) -> String {
-    let Ok(file) = std::fs::File::open(dir.join(FIRST_USE_FILE)) else { return String::new() };
+    read_hint(dir, FIRST_USE_FILE, FIRST_USE_BYTES)
+}
+
+fn read_stall_priority(dir: &Path) -> String {
+    if known::stall_priority_enabled() {
+        read_hint(dir, known::STALL_HINT_FILE, STALL_HINT_BYTES)
+    } else {
+        String::new()
+    }
+}
+
+fn read_hint(dir: &Path, name: &str, bytes: u64) -> String {
+    let Ok(file) = std::fs::File::open(dir.join(name)) else { return String::new() };
     let mut text = String::new();
-    if file.take(FIRST_USE_BYTES + 1).read_to_string(&mut text).is_ok_and(|n| n as u64 <= FIRST_USE_BYTES) {
+    if file.take(bytes + 1).read_to_string(&mut text).is_ok_and(|n| n as u64 <= bytes) {
         text
     } else {
         String::new()
@@ -151,7 +190,7 @@ fn selected(
         // The hint changes scheduling only, even for a limited preparation.
         all.sort_by_cached_key(|&n| (!early.keys.contains(keys[n].as_str()), &keys[n]));
         all.truncate(limit);
-        if early.rank.is_empty() {
+        if early.rank.is_empty() && early.stalls.is_empty() {
             return all;
         }
     }
@@ -222,7 +261,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let unsupported = stable_refusals(&refusals);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let order = read_first_use(&dir);
-    let early = EarlyPipelines::read(&early, &order, &compatibility);
+    let stalls = read_stall_priority(&dir);
+    let early = EarlyPipelines::read(&early, &order, &compatibility).with_stalls(&stalls, context.as_deref());
     completed.extend(unsupported.iter().copied());
     let all = selected(&keys, &completed, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -236,6 +276,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         all.len()
     );
     println!("shader refusals: {} compatible unsupported entries{}", unsupported.len(), if again { " (retry requested)" } else { "" });
+    if !early.stalls.is_empty() {
+        let prioritized = all.iter().filter(|&&n| early.stalls.contains_key(keys[n].as_str())).count();
+        println!("pipeline stall priority: {prioritized} previously blocked pipelines among {} selected", all.len());
+    }
     println!("shader worker launch: executable={:?}; working_directory={:?}; pipeline_cache={:?}",
         launch.executable, launch.working_directory, dir);
     let index_file = if chunks.is_empty() || std::env::var_os("VICTORY_WARM_CATALOGUE_INDEX").is_some_and(|v| v == "0") {
@@ -396,12 +440,14 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
     let bad = recorded(&bad, &fingerprint);
-    let refusals = known::refusal_context()
-        .and_then(|stamp| refusal_file(&dir, &std::env::current_exe().ok()?, &stamp).ok())
+    let context = known::refusal_context();
+    let refusals = context.as_deref()
+        .and_then(|stamp| refusal_file(&dir, &std::env::current_exe().ok()?, stamp).ok())
         .as_deref().map(read_refusals).unwrap_or_default();
     let unsupported = stable_refusals(&refusals);
     let order = read_first_use(&dir);
-    let early = EarlyPipelines::read(&early, &order, &compatibility);
+    let stalls = read_stall_priority(&dir);
+    let early = EarlyPipelines::read(&early, &order, &compatibility).with_stalls(&stalls, context.as_deref());
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
@@ -897,6 +943,51 @@ mod tests {
             let scheduled: Vec<_> = pipeline_batches(&all, workers).into_iter().flatten().copied().collect();
             assert_eq!(scheduled, all);
         }
+    }
+
+    #[test]
+    fn pipeline_stall_priority_reorders_only_selected_compatible_early_jobs() {
+        let keys = [FOURTH, SECOND, FIRST, THIRD].map(str::to_owned);
+        let membership = format!("{FIRST}\n{SECOND}\n{THIRD}\n");
+        let order = format!("{FIRST_USE_FORMAT} {CURRENT}\n{FIRST}\n{THIRD}\n{SECOND}\n");
+        let stalls = format!(
+            "{} {CURRENT}\n{FIRST} 75 0\n{SECOND} 800 2\n{THIRD} 800 1\n{FOURTH} 9000 0\n{SECOND} 500 0\n{FIRST} 60001 0\n",
+            known::STALL_HINT_FORMAT,
+        );
+        let make = |stamp| EarlyPipelines::read(&membership, &order, CURRENT).with_stalls(&stalls, stamp);
+        let empty = HashSet::new();
+        let current = make(Some(CURRENT));
+        assert_eq!(current.stalls.len(), 3);
+        assert_eq!(selected(&keys, &empty, &empty, &current, false, false, None), [3, 1, 2, 0]);
+        // The highest hint is excluded by the unchanged limit membership.
+        assert_eq!(selected(&keys, &empty, &empty, &current, false, true, Some(2)), [1, 2]);
+        let completed = HashSet::from([THIRD]);
+        let crashed = HashSet::from([SECOND]);
+        assert_eq!(selected(&keys, &completed, &crashed, &current, false, false, None), [2, 0]);
+        assert_eq!(selected(&keys, &completed, &crashed, &current, true, false, None), [3, 2, 0]);
+        for stale in [make(Some(OLD)), make(None)] {
+            assert!(stale.stalls.is_empty());
+            assert_eq!(selected(&keys, &empty, &empty, &stale, false, false, None), [2, 3, 1, 0]);
+        }
+        let missing_order = EarlyPipelines::read(&membership, "", CURRENT).with_stalls(&stalls, Some(CURRENT));
+        assert_eq!(selected(&keys, &empty, &empty, &missing_order, false, true, Some(2)), [1, 2]);
+    }
+
+    #[test]
+    fn pipeline_stall_priority_rejects_corrupt_or_oversized_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(known::STALL_HINT_FILE);
+        let read = || read_hint(dir.path(), known::STALL_HINT_FILE, STALL_HINT_BYTES);
+        std::fs::write(&path, vec![b' '; STALL_HINT_BYTES as usize + 1]).unwrap();
+        assert!(read().is_empty());
+        std::fs::write(&path, b"\xff").unwrap();
+        assert!(read().is_empty());
+        let text = format!("{} {CURRENT}\n{FIRST} 0 0\n{FIRST} 40 0\n{FIRST} NaN 0\n{FIRST} 70 extra\n{FIRST} 100 1 trailing\n{SECOND} 100 2\n", known::STALL_HINT_FORMAT);
+        std::fs::write(&path, text).unwrap();
+        let content = read();
+        let member = format!("{FIRST}\n{SECOND}\n");
+        let early = EarlyPipelines::read(&member, "", CURRENT).with_stalls(&content, Some(CURRENT));
+        assert_eq!(early.stalls.keys().copied().collect::<Vec<_>>(), [SECOND]);
     }
 
     #[test]

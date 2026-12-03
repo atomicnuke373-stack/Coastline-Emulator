@@ -26,6 +26,7 @@ use crate::pipeline::host::HostPipeline;
 
 #[cfg(feature = "diagnostics")]
 mod fixed_srv;
+mod heap_sweep;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -793,14 +794,22 @@ struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: heap_sweep::BufferRanges<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        static INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let indexed = *INDEX.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_INDEX_HEAP_SPANS").is_some_and(|value| value == "1");
+            if on {
+                tracing::info!("indexing bindless buffer ranges (VICTORY_INDEX_HEAP_SPANS=1)");
+            }
+            on
+        });
+        Self { passes: 0, ranges: heap_sweep::BufferRanges::new(indexed), unwatched: Default::default() }
     }
 }
 
@@ -1342,12 +1351,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        ranges.forget_part(part);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         slots
@@ -1425,16 +1434,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let spans = ranges.spans();
+    let (views, copies) = (spans.views, spans.len());
+    let mut bytes = 0u64;
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1446,9 +1448,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    let mut found = Vec::with_capacity(copies);
     let mut next_unwatched = std::collections::HashMap::new();
     for (shadow, from, to) in spans.values() {
+        bytes += to - from;
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1461,6 +1464,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
     }
+    drop(spans);
     *unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
@@ -1478,7 +1482,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -4901,6 +4905,11 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let copies = if list_views {
+                crate::descriptor::host::ListedCopyScope::for_table(host, recording, first, n)
+            } else {
+                None
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4910,7 +4919,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(handle)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, copies.as_ref())
                 {
                     let kind = group
                         .entry(k)
@@ -4960,10 +4969,18 @@ impl State {
                         && let Some(title_index) = heap.index(handle)
                         && let Some(view) = crate::descriptor::host::listed_view(recording, words)
                     {
+                        if let Some(copies) = &copies {
+                            copies.flush();
+                        }
                         trace.entry_for_record(list, host, index, title_index, handle, true, Some(words))
                             .observe(Some(&view));
                     }
                     continue;
+                }
+                // Constants, nulls and uncached views still publish in
+                // this order through their existing paths.
+                if let Some(copies) = &copies {
+                    copies.flush();
                 }
                 let used = group.entry(k);
                 #[cfg(feature = "diagnostics")]
@@ -5019,6 +5036,9 @@ impl State {
                     trace.observe(view.as_ref());
                 }
             }
+            // The table's offset can be bound only after its descriptors
+            // have reached the shader-visible slots.
+            drop(copies);
             made.push((slot, first * 32));
         }
         made

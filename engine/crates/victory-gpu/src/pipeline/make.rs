@@ -396,11 +396,13 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut blocked = false;
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
+        blocked = true;
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
@@ -425,6 +427,9 @@ fn wait(p: &Pending, frame: u64) {
                 spent.1 += waited;
             }
         }
+    }
+    if blocked {
+        super::library::note_stall(&p.key, waited);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(

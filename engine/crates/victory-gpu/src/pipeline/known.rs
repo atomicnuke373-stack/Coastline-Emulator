@@ -394,6 +394,19 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+pub const STALL_HINT_FILE: &str = "early-pipeline-stalls.txt";
+pub const STALL_HINT_FORMAT: &str = "COASTLINE_PIPELINE_STALLS_V1";
+pub const STALL_HINT_MAX: usize = 256;
+pub const STALL_HINT_MIN_MS: u32 = 50;
+pub const STALL_HINT_MAX_MS: u32 = 60_000;
+
+/// Collect actual draw/dispatch waits and let compatible warm-up runs use
+/// them to reorder work that the ordinary catalogue rules already selected.
+pub fn stall_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_STALL_PRIORITY").is_some_and(|v| v == "1"))
+}
+
 /// Exact runtime inputs required before a worker can report a reusable
 /// translator refusal. Failure to probe the device or sampler book is a miss.
 pub fn refusal_context() -> Option<String> {
