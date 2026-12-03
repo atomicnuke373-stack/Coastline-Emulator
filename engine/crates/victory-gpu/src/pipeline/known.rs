@@ -33,6 +33,7 @@ use super::host::{GraphicsState, HostPipeline};
 
 mod index;
 pub use index::{PreparationCatalogue, WorkerCatalogue, make_indexed};
+pub use super::library::LibraryPreparation;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -488,6 +489,15 @@ pub enum Preparation {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and result.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, Preparation)>)) {
+    make_with_library_status(dir, which, |index, result| {
+        each(index, result.map(|(ms, preparation, _)| (ms, preparation)));
+    });
+}
+
+/// Report both driver preparation and independently confirmed library residency.
+pub fn make_with_library_status(
+    dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, Preparation, LibraryPreparation)>),
+) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -511,12 +521,12 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = if let Some(key) = entry.first_chunk::<16>() {
+        let (made, library) = if let Some(key) = entry.first_chunk::<16>() {
             super::library::record_prepared(key, || prepare(parse(entry, &mut read)))
         } else {
-            Preparation::Retry
+            (Preparation::Retry, LibraryPreparation::Unconfirmed)
         };
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made, library)));
     }
 }
 

@@ -261,7 +261,51 @@ thread_local! {
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static VERIFIED_PSO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREPARATION: std::cell::Cell<Option<PreparationStatus>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the host pipeline library confirmed during one offline build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryPreparation {
+    Confirmed,
+    DriverOnlyStaticSamplers,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PreparationStatus {
+    confirmed: bool,
+    static_samplers: bool,
+    unconfirmed: bool,
+}
+
+impl PreparationStatus {
+    fn record(&mut self, outcome: LibraryPreparation) {
+        match outcome {
+            LibraryPreparation::Confirmed => self.confirmed = true,
+            LibraryPreparation::DriverOnlyStaticSamplers => self.static_samplers = true,
+            LibraryPreparation::Unconfirmed => self.unconfirmed = true,
+        }
+    }
+
+    fn outcome(self) -> LibraryPreparation {
+        if self.unconfirmed {
+            LibraryPreparation::Unconfirmed
+        } else if self.confirmed {
+            LibraryPreparation::Confirmed
+        } else if self.static_samplers {
+            LibraryPreparation::DriverOnlyStaticSamplers
+        } else {
+            LibraryPreparation::Unconfirmed
+        }
+    }
+}
+
+fn note_preparation(outcome: LibraryPreparation) {
+    if let Some(mut status) = PREPARATION.get() {
+        status.record(outcome);
+        PREPARATION.set(Some(status));
+    }
 }
 
 const VERIFIED_FILE: &str = "host-pipeline-keys-v1.txt";
@@ -291,17 +335,18 @@ pub(super) fn prepared_keys() -> &'static HashSet<String> {
 
 /// Recording a candidate is only a scheduling hint. Loading it again
 /// still requires the matching description and a driver-validated library.
-pub(super) fn record_prepared<T>(key: &[u8; 16], work: impl FnOnce() -> T) -> T {
-    VERIFIED_PSO.set(false);
+pub(super) fn record_prepared<T>(key: &[u8; 16], work: impl FnOnce() -> T) -> (T, LibraryPreparation) {
+    PREPARATION.set(Some(PreparationStatus::default()));
     let result = work();
-    if VERIFIED_PSO.replace(false) {
+    let outcome = PREPARATION.take().unwrap_or_default().outcome();
+    if outcome == LibraryPreparation::Confirmed {
         let key = key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let mut keys = PREPARED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
         if keys.len() < VERIFIED_LIMIT && !keys.contains(&key) {
             keys.push(key);
         }
     }
-    result
+    (result, outcome)
 }
 
 fn save_prepared_keys(dir: &std::path::Path) -> std::io::Result<()> {
@@ -661,12 +706,19 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+    let static_samplers = STATIC_SAMPLERS.get();
+    let Some(library) = library().filter(|_| !static_samplers) else {
         if cache_only() {
             return Err(windows::core::Error::empty());
         }
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        let pso = create()?;
+        note_preparation(if static_samplers {
+            LibraryPreparation::DriverOnlyStaticSamplers
+        } else {
+            LibraryPreparation::Unconfirmed
+        });
+        return Ok(pso);
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -680,7 +732,7 @@ pub(crate) fn pipeline(
     TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
-            VERIFIED_PSO.set(true);
+            note_preparation(LibraryPreparation::Confirmed);
             LOADED.fetch_add(1, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
@@ -712,8 +764,10 @@ pub(crate) fn pipeline(
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        VERIFIED_PSO.set(true);
+        note_preparation(LibraryPreparation::Confirmed);
         library.added.fetch_add(1, Ordering::Relaxed);
+    } else {
+        note_preparation(LibraryPreparation::Unconfirmed);
     }
     Ok(pso)
 }
@@ -1281,6 +1335,19 @@ mod tests {
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+    }
+
+    #[test]
+    fn library_confirmation_cannot_hide_an_unconfirmed_native_pipeline() {
+        let mut status = PreparationStatus::default();
+        assert_eq!(status.outcome(), LibraryPreparation::Unconfirmed);
+        status.record(LibraryPreparation::DriverOnlyStaticSamplers);
+        assert_eq!(status.outcome(), LibraryPreparation::DriverOnlyStaticSamplers);
+        status.record(LibraryPreparation::Confirmed);
+        assert_eq!(status.outcome(), LibraryPreparation::Confirmed);
+        status.record(LibraryPreparation::Unconfirmed);
+        status.record(LibraryPreparation::Confirmed);
+        assert_eq!(status.outcome(), LibraryPreparation::Unconfirmed);
     }
 
     #[test]

@@ -582,28 +582,48 @@ fn bounded_host_library(dir: &Path, keys: &[String], all: &[usize], jobs: usize)
         return Ok(());
     }
     let began = Instant::now();
-    let made = AtomicUsize::new(0);
+    let (confirmed, driver_only, unconfirmed) =
+        (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for t in 0..jobs {
             let work: Vec<_> = all.iter().copied().skip(t).step_by(jobs).collect();
-            let made = &made;
+            let (confirmed, driver_only, unconfirmed) = (&confirmed, &driver_only, &unconfirmed);
             scope.spawn(move || known::with_warm_worker(|| {
-                known::make(dir, &work, |index, result| {
-                    if let Some((ms, result)) = result {
-                        made.fetch_add(usize::from(result == known::Preparation::Prepared), Ordering::Relaxed);
-                        println!("host pipeline library key {} {result:?} in {ms:.1} ms", keys[index]);
+                known::make_with_library_status(dir, &work, |index, result| {
+                    if let Some((ms, result, library)) = result {
+                        if result == known::Preparation::Prepared {
+                            let count = match library {
+                                known::LibraryPreparation::Confirmed => confirmed,
+                                known::LibraryPreparation::DriverOnlyStaticSamplers => driver_only,
+                                known::LibraryPreparation::Unconfirmed => unconfirmed,
+                            };
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        println!("host pipeline library key {} {result:?} in {ms:.1} ms ({library:?})", keys[index]);
                     }
                 });
             }));
         }
     });
     let (bytes, stored, loaded) = known::keep_prepared_library().context("committing the prepared host pipeline library")?;
-    let made = made.load(Ordering::Relaxed);
+    let confirmed = confirmed.into_inner();
+    let driver_only = driver_only.into_inner();
+    let unconfirmed = unconfirmed.into_inner();
+    let made = confirmed + driver_only + unconfirmed;
     println!("host pipeline library: {made}/{} prepared, {stored} stored, {loaded} loaded, {bytes} bytes written in {:.2} s",
         all.len(), began.elapsed().as_secs_f64());
-    anyhow::ensure!(made == all.len(), "some selected pipelines could not be prepared for the host library");
-    anyhow::ensure!(stored + loaded >= made as u64,
-        "some prepared pipelines have no confirmed library entry ({stored} stored, {loaded} loaded for {made} prepared)");
+    check_host_library_results(all.len(), confirmed, driver_only, unconfirmed, stored, loaded)?;
+    println!("host pipeline library ready: {confirmed} confirmed, {driver_only} driver-only");
+    Ok(())
+}
+
+fn check_host_library_results(
+    selected: usize, confirmed: usize, driver_only: usize, unconfirmed: usize, stored: u64, loaded: u64,
+) -> Result<()> {
+    anyhow::ensure!(confirmed + driver_only + unconfirmed == selected,
+        "some selected pipelines could not be prepared");
+    anyhow::ensure!(unconfirmed == 0 && stored + loaded >= confirmed as u64,
+        "some prepared pipelines have no confirmed library entry ({confirmed} confirmed, {unconfirmed} unconfirmed, {driver_only} driver-only; {stored} stored, {loaded} loaded)");
     Ok(())
 }
 
@@ -1827,5 +1847,13 @@ mod tests {
         let current_stalls = format!("{} current-context\n{TIMING_ONLY} 4 500 11\n", known::STALL_HINT_FORMAT);
         let early = early.with_stalls(&current_stalls, Some("current-context"));
         assert_eq!(selected_critical(&keys, &completed, &bad, &early, 12), vec![2]);
+    }
+
+    #[test]
+    fn critical_library_only_exempts_explicit_driver_only_builds_from_confirmation() {
+        assert!(check_host_library_results(12, 10, 2, 0, 0, 10).is_ok());
+        assert!(check_host_library_results(12, 9, 2, 1, 0, 12).is_err());
+        assert!(check_host_library_results(12, 10, 2, 0, 0, 9).is_err());
+        assert!(check_host_library_results(12, 9, 2, 0, 0, 12).is_err());
     }
 }

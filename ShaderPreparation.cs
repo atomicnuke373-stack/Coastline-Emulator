@@ -33,6 +33,10 @@ namespace Coastline
                     + (scan.Groups[9].Success && scan.Groups[9].Value != "0" ? " · " + scan.Groups[9].Value + " files reused from index" : "")
                     + (scan.Groups[11].Success && scan.Groups[11].Value != "0" ? " · " + scan.Groups[11].Value + " oversized records" : "") + read;
             }
+            var critical = Regex.Match(line, @"^host pipeline library ready: (\d+) confirmed, (\d+) driver-only$");
+            if (critical.Success)
+                return "Critical pipelines ready · " + critical.Groups[1].Value + " confirmed in the library"
+                    + (critical.Groups[2].Value != "0" ? " · " + critical.Groups[2].Value + " driver-only" : "");
             var start = Regex.Match(line, @"(\d+) to make, (\d+) processes");
             if (start.Success) return "Preparing " + start.Groups[1].Value + " recorded pipelines with " + start.Groups[2].Value + " workers…";
             var count = Regex.Match(line, @"^(\d+) of (\d+), (\d+) s");

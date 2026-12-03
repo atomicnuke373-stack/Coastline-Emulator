@@ -478,6 +478,8 @@ internal static class LauncherTests
             Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=3 corrupt=0 indexed=8 bytes_read=4096").EndsWith(" · 8 files reused from index"), "scan progress hid index reuse");
             Check(ShaderPreparation.DescribeProgress("shader scan: files=12 ready=9 translated=4 cached=5 failed=2 unreadable=1 oversized=0 corrupt=0 indexed=8 bytes_read=4294967296 large_records=2").EndsWith(" · 2 oversized records · 4.0 GiB read"), "scan progress hid large archive progress");
             Check(ShaderPreparation.DescribeProgress("7 prepared, 2 refused, 1 crashed; 10 of 12 processed in 4 s") == "Pipeline pass · 7 prepared · 2 refused · 1 compiler crashes · 10 of 12 processed", "preparation summary hid refused, crashed or unprocessed pipelines");
+            Check(ShaderPreparation.DescribeProgress("host pipeline library ready: 10 confirmed, 2 driver-only") == "Critical pipelines ready · 10 confirmed in the library · 2 driver-only", "mixed critical preparation lost its driver-only result");
+            Check(ShaderPreparation.DescribeProgress("host pipeline library: 12/12 prepared, 0 stored, 10 loaded, 0 bytes written in 0.18 s") == null, "the diagnostic tally must not report unconfirmed success");
             Check(ShaderPreparation.DescribeProgress("shader hash aabbcc failed") == null, "raw shader diagnostics shown in UI");
             Check(!ShaderPreparation.HasCachedPipelines(warm), "empty shader cache was prepared");
             string pipelineDir = Path.Combine(warm.EnvironmentVariables["VICTORY_CACHE_DIR"],"pipelines"); Directory.CreateDirectory(pipelineDir);
