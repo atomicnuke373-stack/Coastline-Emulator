@@ -1,7 +1,9 @@
-COASTLINE EMULATOR — PREVIEW 8
+COASTLINE EMULATOR — PREVIEW 9
 
-This preview adds depth ordering, texture publication and shader-translation
-fixes. The translator source changed, so shader translations rebuild once.
+This preview limits idle upload storage and retires queued texture work for
+destroyed descriptor heaps. Shader preparation uses previous opening stalls
+to prioritize compatible pipelines. The engine's experimental manual warm
+mode enables persistent workers with VICTORY_WARM_PERSISTENT=1.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.

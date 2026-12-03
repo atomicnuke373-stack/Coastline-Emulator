@@ -91,6 +91,12 @@ Lazy command-list allocation and bounded reuse reviewed against longroad and Min
 https://github.com/Lesloo/longroad/commit/87feabed8efd2c7879181cf007f2d049db961648
 https://github.com/Androtim/MiniVI/commit/d18d629106df1665740180571e7b8146d6787efc
 
+Coastline Preview 9 references
+Retired heap publication cleanup reviewed against MiniVI:
+https://github.com/Androtim/MiniVI/commit/3c0d92473cfd1365071da0f1e74432d4148c7151
+Persistent manual shader warm workers inspired by ReVIctory:
+https://github.com/ReTerryDavis/ReVIctory/commit/5ccd6e46000e20feca26163bcad2b4095df0f08b
+
 Game files, extracted game shaders, saves, game screenshots and NVIDIA SDK
 binaries are not part of this package. Coastline is an emulator launcher and is
 not affiliated with or endorsed by Rockstar Games, Take-Two, Microsoft or NVIDIA.

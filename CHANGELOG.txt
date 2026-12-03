@@ -1,3 +1,17 @@
+COASTLINE PREVIEW 9 - 3 DECEMBER 2026
+
+- Completed upload buffers use nearby size classes and idle limits. The
+  system-memory pool reduces retention under commit pressure. The mapped
+  GPU pool has its own budget.
+- Retired descriptor heaps release queued publication and wakeup records.
+  Publication checks the heap generation before using a queued result.
+- Opening shader preparation counts distinct frames that waited for a
+  pipeline. Repeated stalls can take precedence over a single long wait.
+- Placed-texture diagnostics sample a bounded set of normalized descriptors
+  and filler pairs to limit memory and processing cost.
+- Manual shader preparation can opt in to a persistent worker for up to
+  three validated batches. Workers check commit at each batch boundary.
+
 COASTLINE PREVIEW 8 - 3 DECEMBER 2026
 
 - Prime a draw's read-only depth before reading shader-selected textures.
