@@ -314,6 +314,48 @@ fn partial_image_store_gpu_readback() {
     eprintln!("partial-store execution/readback fixture passed");
 }
 
+#[test]
+#[ignore = "requires an explicitly available D3D12 adapter"]
+fn packed_particle_atlas_store_preserves_all_bits_in_r32_uint() {
+    use super::lower::image_store_tests::{PACKED_ATLAS_TEXEL, packed_atlas_store_shader};
+
+    let shader = packed_atlas_store_shader();
+    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        validator.validate(&mut shader.dxil.clone()).expect("packed atlas fixture DXIL validates");
+    }
+    // UAV s1+104 occupies descriptor 13; the preceding descriptors are unused.
+    let texel = [[0.0; 4]; 1];
+    let mut views: Vec<_> = (0..13).map(|_| View::Texture(1, 1, &texel)).collect();
+    views.push(View::UintTextureUav(1, 1));
+    let outputs = run(&shader, &views);
+    assert!(!outputs.is_empty(), "no D3D12 adapter executed the atlas store");
+    for (label, words) in outputs {
+        assert_eq!(words, [PACKED_ATLAS_TEXEL], "{label}");
+    }
+}
+
+#[test]
+#[ignore]
+fn temporary_packed_atlas_float_uav_warp_comparison() {
+    use super::host::{Dispatch, Host, Root};
+    use super::lower::image_store_tests::packed_atlas_store_shader_with_digest;
+
+    let host = Host::new(true).expect("WARP");
+    let shader = packed_atlas_store_shader_with_digest([0; 16]);
+    let texel = [[0.0; 4]; 1];
+    let mut views: Vec<_> = (0..13).map(|_| View::Texture(1, 1, &texel)).collect();
+    views.push(View::UintTextureUav(1, 1));
+    let output = host.compute_pipeline(&shader).and_then(|(root, pso)| {
+        host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(vec![0]))],
+            views: &views,
+            samplers: &[],
+            groups: [1, 1, 1],
+        })
+    });
+    eprintln!("old float-declared UAV readback on software D3D12: {output:x?}");
+}
+
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
 /// view is globally coherent on the host, as is every access to it.
 #[test]

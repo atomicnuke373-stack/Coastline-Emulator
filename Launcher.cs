@@ -496,7 +496,7 @@ namespace Coastline
                 catch (Exception ex) { Text("SettingsStatus", ex.Message); }
             };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline — Preview 12\n\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline — Preview 13\n\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }

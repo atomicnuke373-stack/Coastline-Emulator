@@ -1,4 +1,4 @@
-COASTLINE PREVIEW 12 | GAME TESTS
+COASTLINE PREVIEW 13 | GAME TESTS
 
 Use Settings > Game tests to open game-tests.ini. Uncomment the options for
 one comparison and save. Changes apply at the next launch. A commented or

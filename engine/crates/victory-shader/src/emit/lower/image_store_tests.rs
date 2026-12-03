@@ -20,6 +20,16 @@ fn lower_store(words: &[u32]) -> Result<Lowered, ShaderError> {
 }
 
 fn lower_store_with_lds(words: &[u32], lds: bool) -> Result<Lowered, ShaderError> {
+    lower_store_at(words, lds, 0, 0, [0; 16])
+}
+
+fn lower_store_at(
+    words: &[u32],
+    lds: bool,
+    slot: u8,
+    table_offset_dwords: u32,
+    digest: [u8; 16],
+) -> Result<Lowered, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -30,17 +40,17 @@ fn lower_store_with_lds(words: &[u32], lds: bool) -> Result<Lowered, ShaderError
             sgprs: 1,
             base_register: 0,
             user_data: 0,
-            slot: 0,
+            slot,
         }],
         used: vec![UsedResource {
             kind: ResourceType::Uav,
             root: RootType::Table,
-            table_offset_dwords: 0,
+            table_offset_dwords,
             lower_bound: 0,
             stride: 0,
             dwords: 8,
             user_data: 0,
-            slot: 0,
+            slot,
         }],
         io: StageIo::Cs(ComputeIo {
             rsrc2: (u32::from(lds) << 15) | (2 << 1),
@@ -52,17 +62,20 @@ fn lower_store_with_lds(words: &[u32], lds: bool) -> Result<Lowered, ShaderError
     let st = crate::structure::structure(&p)?;
     let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = crate::io::raise(&p, &native)?;
-    super::lower(&super::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-    })
+    super::lower_native(
+        &super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        },
+        digest,
+    )
 }
 
 /// A one-thread 2D store. Only supplied VGPRs are initialized, so reading
@@ -127,6 +140,65 @@ fn partial_store_program(mask: u32, d16: bool) -> Vec<u32> {
         S_ENDPGM,
     ]);
     words
+}
+
+// This is a valid RGB9E5 word. Interpreted as an f32 it is a signaling NaN.
+pub(in crate::emit) const PACKED_ATLAS_TEXEL: u32 = 0x7f80_c001;
+
+fn atlas_store(slot: u8, offset: u32, digest: [u8; 16]) -> Lowered {
+    let mut words = program(
+        STORE_2D,
+        15,
+        false,
+        &[PACKED_ATLAS_TEXEL, 1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits()],
+    );
+    words[3] |= 4 * offset; // Load the eight dwords of this UAV.
+    lower_store_at(&words, false, slot, offset, digest).expect("atlas store lowers")
+}
+
+#[test]
+fn packed_atlas_store_changes_only_the_identified_shader_and_table_entry() {
+    for digest in super::PACKED_PARTICLE_ATLAS_DIGESTS {
+        let mut other_digest = digest;
+        other_digest[15] ^= 1;
+        assert_ne!(atlas_store(1, 104, digest).dxil, atlas_store(1, 104, other_digest).dxil);
+        for (slot, offset) in [(1, 96), (0, 104)] {
+            assert_eq!(atlas_store(slot, offset, digest).dxil, atlas_store(slot, offset, other_digest).dxil);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires VICTORY_TEST_DXC and VICTORY_TEST_DXV executable paths"]
+fn packed_atlas_store_lowers_to_uint32_and_keeps_the_other_entry_float() {
+    for digest in super::PACKED_PARTICLE_ATLAS_DIGESTS {
+        let packed = validate_and_dump(&atlas_store(1, 104, digest).dxil);
+        let ordinary = validate_and_dump(&atlas_store(1, 96, digest).dxil);
+        assert!(packed.contains("call void @dx.op.textureStore.i32("));
+        assert!(packed.contains("%dx.types.ResourceProperties { i32 4098, i32 261 }"));
+        assert!(!packed.contains("call void @dx.op.textureStore.f32("));
+        assert!(ordinary.contains("call void @dx.op.textureStore.f32("));
+        assert!(!ordinary.contains("call void @dx.op.textureStore.i32("));
+    }
+}
+
+pub(in crate::emit) fn packed_atlas_store_shader_with_digest(digest: [u8; 16]) -> crate::emit::HostShader {
+    let shader = atlas_store(1, 104, digest);
+    crate::emit::HostShader {
+        stage: HwStage::Cs,
+        dxil: shader.dxil,
+        user_data: shader.user_data,
+        samplers: shader.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: shader.root_cbvs,
+        root_srvs: shader.root_srvs,
+        root_uavs: shader.root_uavs,
+        root_indexed_views: Vec::new(),
+    }
+}
+
+pub(in crate::emit) fn packed_atlas_store_shader() -> crate::emit::HostShader {
+    packed_atlas_store_shader_with_digest(super::PACKED_PARTICLE_ATLAS_DIGESTS[0])
 }
 
 #[test]

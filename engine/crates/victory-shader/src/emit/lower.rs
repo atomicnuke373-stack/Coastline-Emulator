@@ -95,8 +95,21 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    lower_with_options(parts, counted_in_threads(parts), false)
+}
+
+// ptfx_CS_lightAtlas_NonLocalLights_Sprite and ptfx_CS_lightAtlas_Sprite.
+const PACKED_PARTICLE_ATLAS_DIGESTS: [[u8; 16]; 2] = [
+    [0xfc, 0xd2, 0x32, 0x00, 0x7a, 0x61, 0xd7, 0x57, 0xb0, 0x52, 0x63, 0x2e, 0xdd, 0x2b, 0xde, 0xbd],
+    [0x92, 0x32, 0x87, 0x56, 0x09, 0x1f, 0x4d, 0xd7, 0x62, 0x49, 0x4d, 0xc0, 0x7e, 0x8d, 0x80, 0xac],
+];
+
+pub(super) fn lower_native(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
+    let packed_particle_atlas =
+        parts.native.stage == HwStage::Cs && PACKED_PARTICLE_ATLAS_DIGESTS.contains(&digest);
+    lower_with_options(parts, counted_in_threads(parts), packed_particle_atlas)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -119,10 +132,19 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
+#[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_with_options(parts, counted, false)
+}
+
+fn lower_with_options(
+    parts: &Parts,
+    counted: bool,
+    packed_particle_atlas: bool,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, packed_particle_atlas).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -272,6 +294,7 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    packed_particle_atlas: bool,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -1882,7 +1905,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, packed_particle_atlas: bool) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -2165,6 +2188,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            packed_particle_atlas,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -3549,6 +3573,28 @@ impl<'a> Lower<'a> {
         };
         let a = self.scalar.get(load).filter(|a| a.dynamic.is_none())?;
         Some((a.param, a.offset + 4 * u32::from(*first)))
+    }
+
+    /// The two atlas kernels pack RGB9E5 into one word for the R32_UINT
+    /// UAV at s1+104. Their alternate s1+96 UAV takes float color.
+    fn is_packed_particle_atlas(&self, src: &Source) -> bool {
+        const ATLAS_DWORD: u32 = 104;
+        if !self.packed_particle_atlas {
+            return false;
+        }
+        let Some((param, offset)) = self.entry(src) else {
+            return false;
+        };
+        let root = &self.x.native.layout[param];
+        offset == 4 * ATLAS_DWORD
+            && root.root == RootType::Table
+            && root.slot == 1
+            && self.used_kind(src).is_some_and(|u| {
+                u.kind == ResourceType::Uav
+                    && u.slot == 1
+                    && u.table_offset_dwords == ATLAS_DWORD
+                    && u.dwords == 8
+            })
     }
 
     /// See [`Lower::coherent`].
@@ -11928,7 +11974,8 @@ impl<'a> Lower<'a> {
             if is_counter && raw_dmask != 1 && *d16 {
                 return Err("a 16-bit image store of some channels");
             }
-            let counter = raw_dmask == 1 && is_counter;
+            let single_uint = (raw_dmask == 1 && is_counter)
+                || (raw_dmask == 15 && !*d16 && self.is_packed_particle_atlas(src));
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11937,7 +11984,7 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
-            if counter {
+            if single_uint {
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same

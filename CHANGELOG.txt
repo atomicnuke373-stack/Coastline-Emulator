@@ -1,3 +1,9 @@
+COASTLINE PREVIEW 13 - 3 DECEMBER 2026
+
+- Preserve packed particle lighting in both particle atlas shaders. The
+  translated shaders write the packed RGB9E5 values as unsigned integers
+  and retain floating-point output for the separate color target.
+
 COASTLINE PREVIEW 12 - 3 DECEMBER 2026
 
 - Use the verified scene depth plane for reflected rays in place of the
