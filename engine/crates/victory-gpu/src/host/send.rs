@@ -113,10 +113,35 @@ pub(super) struct Memory {
     data: usize,
     size: u64,
     placement: Placement,
+    #[cfg(feature = "diagnostics")]
+    counted_pending: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
+
+#[cfg(feature = "diagnostics")]
+impl Memory {
+    fn pending(&mut self) {
+        if super::memory_checkpoint::enabled() {
+            self.counted_pending = true;
+            PENDING[self.placement as usize].fetch_add(self.size, Ordering::Relaxed);
+        }
+    }
+
+    fn completed(&mut self) {
+        if std::mem::take(&mut self.counted_pending) {
+            PENDING[self.placement as usize].fetch_sub(self.size, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.completed();
+    }
+}
 
 const MIB: u64 = 1 << 20;
 const MIN_SIZE: u64 = 8 * MIB;
@@ -195,6 +220,23 @@ impl<T> Spare<T> {
 /// Only allocations returned after their submission completed enter here.
 static SPARE: Mutex<[Spare<Memory>; 2]> = Mutex::new([Spare::new(SHARED_LIMIT), Spare::new(MAPPED_LIMIT)]);
 static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
+static PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Bytes retained from queue submission to completion handling, and bytes
+/// reusable after completion. Skip the idle sample if the pool is busy.
+#[cfg(feature = "diagnostics")]
+pub(super) fn checkpoint_memory() -> ([u64; 2], Option<[u64; 2]>) {
+    let idle = match SPARE.try_lock() {
+        Ok(spare) => Some([spare[0].bytes, spare[1].bytes]),
+        Err(std::sync::TryLockError::Poisoned(error)) => {
+            let spare = error.into_inner();
+            Some([spare[0].bytes, spare[1].bytes])
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    (PENDING.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)), idle)
+}
 
 fn checkout<T>(spares: &mut [Spare<T>; 2], size: u64) -> Option<T> {
     // Prefer the smallest eligible size class. Small requests leave a large
@@ -207,16 +249,23 @@ fn checkout<T>(spares: &mut [Spare<T>; 2], size: u64) -> Option<T> {
     Some(spares[kind].take(index).memory)
 }
 
-fn shared_retention(limited_ram: bool, pressured: bool, critical: bool) -> (u64, u64) {
+fn shared_retention(limited_ram: bool, pressured: bool, critical: bool, pressure_trim: bool) -> (u64, u64) {
     if critical {
         (32 * MIB, 1_000)
-    } else if pressured {
+    } else if pressure_trim && pressured {
         (128 * MIB, 5_000)
     } else if limited_ram {
         (256 * MIB, 10_000)
     } else {
         (SHARED_LIMIT, IDLE_MS)
     }
+}
+
+/// The diagnostic control keeps the critical limit and the ordinary pool
+/// caps. It isolates the extra trim triggered by moderate pressure.
+pub(super) fn pressure_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_POOL_PRESSURE_TRIM").is_none_or(|v| v != "0"))
 }
 
 fn release_spares(placement: Placement, released: Vec<Idle<Memory>>) {
@@ -233,6 +282,7 @@ pub(super) fn trim_idle() {
         crate::residency::limited_host_ram(),
         crate::residency::pressured(),
         crate::residency::critical_commit(),
+        pressure_trim(),
     );
     let now = coarse_ms();
     let (shared, mapped, shared_spare, mapped_spare) = {
@@ -297,21 +347,29 @@ mod tests {
         let checked_out = checkout(&mut pool, 64 * MIB).unwrap();
         assert_eq!(checked_out, 2);
 
-        let (limit, age) = shared_retention(true, true, false);
+        let (limit, age) = shared_retention(true, true, false, true);
         let released = pool[0].trim(250, limit, age);
         assert_eq!(released.iter().map(|one| one.memory).collect::<Vec<_>>(), [1]);
         assert!(pool[0].give(idle(5, 64, 250), SHARED_LIMIT).is_empty());
-        let (limit, age) = shared_retention(true, true, true);
+        let (limit, age) = shared_retention(true, true, true, true);
         let released = pool[0].trim(2000, limit, age);
         assert_eq!(released.iter().map(|one| one.memory).collect::<Vec<_>>(), [5]);
         assert!(pool[1].trim(2000, MAPPED_LIMIT, IDLE_MS).is_empty());
         assert_eq!([pool[0].bytes, pool[1].bytes], [32 * MIB, 128 * MIB]);
         assert_eq!(pool[0].give(idle(checked_out, 64, 2000), SHARED_LIMIT)[0].memory, checked_out);
 
-        let (limit, age) = shared_retention(true, false, false);
+        let (limit, age) = shared_retention(true, false, false, true);
         assert!(pool[0].trim(3000, limit, age).is_empty());
         assert!(pool[0].give(idle(6, 64, 3000), SHARED_LIMIT).is_empty());
         assert_eq!(pool[0].bytes, 96 * MIB);
+    }
+
+    #[test]
+    fn comparison_keeps_critical_and_normal_limits() {
+        assert_eq!(shared_retention(false, true, false, false), (SHARED_LIMIT, IDLE_MS));
+        assert_eq!(shared_retention(true, true, false, false), (256 * MIB, 10_000));
+        assert_eq!(shared_retention(false, true, false, true), (128 * MIB, 5_000));
+        assert_eq!(shared_retention(true, true, true, false), (32 * MIB, 1_000));
     }
 }
 
@@ -346,11 +404,19 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
         placement,
+        #[cfg(feature = "diagnostics")]
+        counted_pending: false,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    #[cfg(feature = "diagnostics")]
+    let memory = {
+        let mut memory = memory;
+        memory.completed();
+        memory
+    };
     let placement = memory.placement;
     let idle = Idle { size: memory.size, entered: coarse_ms(), memory };
     let kept = if on_card() { MAPPED_LIMIT } else { SHARED_LIMIT };
@@ -520,6 +586,13 @@ impl Own {
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut memory = self.memory;
+            memory.pending();
+            memory
+        }
+        #[cfg(not(feature = "diagnostics"))]
         self.memory
     }
 }

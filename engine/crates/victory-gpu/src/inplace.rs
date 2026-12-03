@@ -308,6 +308,20 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Registered section-view span and unique 64 KiB units those views cover.
+/// Both are address coverage, independent of Windows commit and residency.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn checkpoint_sections() -> Option<(u64, u64)> {
+    let views = match VIEWS.try_read() {
+        Ok(views) => views,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let span = views.views.values().map(|&(len, _, _)| len as u64).sum();
+    let distinct = views.pages.len() as u64 * K64 as u64;
+    Some((span, distinct))
+}
+
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {

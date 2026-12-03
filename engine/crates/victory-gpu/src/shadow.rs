@@ -3288,6 +3288,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    trim_idle_exact();
     if let Some(cap) = snapshot_pressure_budget() {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         let gone = trim_snapshot_pool(&mut pool, snapshots_kept(), cap, false);
@@ -6151,6 +6152,53 @@ static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::ne
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Nominal buffer widths handed to fenced retirement by the idle sweep.
+pub(crate) static EXACT_IDLE_RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn trim_idle_exact() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_IDLE_TRIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    const RELEASE_AT_ONCE: usize = 32;
+    const IDLE_FRAMES: u64 = 4;
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let gone = {
+        let Ok(mut guard) = EXACT.try_lock() else { return };
+        let map = &mut guard.1;
+        // Like the sweeper on a cache miss, leave copies any list or
+        // descriptor still names. Check and remove under the lookup lock.
+        let cold: Vec<_> = map
+            .iter()
+            .filter(|(_, (shadow, _))| {
+                Arc::strong_count(shadow) == 1
+                    && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::references(&shadow.buffer) == 1
+            })
+            .map(|(&key, _)| key)
+            .take(RELEASE_AT_ONCE)
+            .collect();
+        cold.into_iter().filter_map(|key| map.remove(&key)).collect::<Vec<_>>()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let copies = gone.len();
+    let bytes: u64 = gone.iter().map(|(shadow, _)| shadow.width()).sum();
+    for (shadow, _) in gone {
+        crate::host::retire(shadow);
+    }
+    EXACT_IDLE_RETIRED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    tracing::info!(copies, retired_bytes = bytes, "idle exact-view buffers handed to fenced retirement");
+}
+
+/// Count and title span of exact views still owned by their cache table.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn checkpoint_exact_views() -> Option<(usize, u64)> {
+    let guard = EXACT.try_lock().ok()?;
+    Some((guard.1.len(), guard.1.keys().map(|&(_, len)| len).sum()))
+}
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an

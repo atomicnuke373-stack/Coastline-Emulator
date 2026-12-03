@@ -4,9 +4,26 @@
 //! size. Only in builds with diagnostics.
 
 use std::path::PathBuf;
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::AtomicBool;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+#[cfg(feature = "diagnostics")]
+static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn request() {
+    if folder().is_some() {
+        REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_request() -> bool {
+    REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -144,6 +161,10 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    static ON_DEMAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON_DEMAND.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_ON_DEMAND").is_some_and(|value| value == "1")) {
+        return false;
+    }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;

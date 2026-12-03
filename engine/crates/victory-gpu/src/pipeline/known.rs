@@ -400,12 +400,22 @@ pub const STALL_HINT_FORMAT: &str = "COASTLINE_PIPELINE_STALLS_V2";
 pub const STALL_HINT_MAX: usize = 256;
 pub const STALL_HINT_MIN_MS: u32 = 50;
 pub const STALL_HINT_MAX_MS: u32 = 60_000;
+pub const STALL_COST_FILE: &str = "early-pipeline-costs.txt";
+pub const STALL_COST_FORMAT: &str = "COASTLINE_PIPELINE_COSTS_V1";
+pub const STALL_COST_MAX_MS: u32 = 180_000;
 
 /// Collect actual draw/dispatch waits and let compatible warm-up runs use
 /// them to reorder work that the ordinary catalogue rules already selected.
 pub fn stall_priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_STALL_PRIORITY").is_some_and(|v| v == "1"))
+}
+
+/// Learn and use the cost of pipelines that blocked drawing during startup.
+pub fn stall_cost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| stall_priority_enabled()
+        && std::env::var_os("VICTORY_WARM_STALL_COST").is_some_and(|v| v == "1"))
 }
 
 /// Exact runtime inputs required before a worker can report a reusable

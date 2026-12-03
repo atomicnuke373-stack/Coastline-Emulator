@@ -35,6 +35,15 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    /// A draw or a required scene pass asked for this pipeline. It can have
+    /// been claimed speculatively and still be waiting for commit.
+    requested: AtomicBool,
+    #[cfg(feature = "diagnostics")]
+    requested_at: OnceLock<Instant>,
+    #[cfg(feature = "diagnostics")]
+    claimed_at: OnceLock<Instant>,
+    #[cfg(feature = "diagnostics")]
+    permit_at: OnceLock<Instant>,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
@@ -172,6 +181,13 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            requested: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            requested_at: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            claimed_at: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            permit_at: OnceLock::new(),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -183,17 +199,82 @@ impl Pending {
         &self.key
     }
 
-    fn make(&self) {
+    fn request(&self) {
+        #[cfg(feature = "diagnostics")]
+        if stage_trace() {
+            self.requested_at.get_or_init(Instant::now);
+        }
+        if demand_permits()
+            && !self.requested.load(Ordering::Relaxed)
+            && !self.requested.swap(true, Ordering::AcqRel)
+            && self.queue_state.load(Ordering::Acquire) == MAKING
+        {
+            // Existing waiters are notified with the budget mutex held.
+            // A later entrant reads requested during its first gate check.
+            let _held = PIPELINE_BUDGET.state.lock().unwrap_or_else(|e| e.into_inner());
+            PIPELINE_BUDGET.changed.notify_all();
+        }
+    }
+
+    fn make(self: &Arc<Self>) {
         self.make_with(|| {
+            #[cfg(feature = "diagnostics")]
+            let claimed = stage_trace().then(|| *self.claimed_at.get_or_init(Instant::now));
             // Acquire only inside the once-only initializer. A second
             // caller waiting for this same pipeline must not hold a permit
             // needed by the thread that is actually constructing it.
-            let _turn = CommitGate::enter();
+            let _turn = CommitGate::enter(self);
             let began = Instant::now();
+            #[cfg(feature = "diagnostics")]
+            if claimed.is_some() {
+                self.permit_at.get_or_init(|| began);
+            }
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let compile_elapsed = began.elapsed();
+            drop(_turn);
+            super::library::note_time(&self.key, compile_elapsed.as_millis() as u64);
+            if made.is_some() {
+                super::library::note_compile_cost(&self.key, compile_elapsed.as_millis() as u64);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(claimed) = claimed {
+                self.log_stages(claimed, began, compile_elapsed, made.is_some());
+            }
             made
         });
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn stage(&self) -> &'static str {
+        if self.made.get().is_some() {
+            "finished"
+        } else if self.permit_at.get().is_some() {
+            "compile"
+        } else if self.claimed_at.get().is_some() {
+            "permit"
+        } else {
+            "queued"
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn log_stages(&self, claimed: Instant, permit: Instant, compile: Duration, ready: bool) {
+        let requested = self.requested_at.get().copied();
+        let queue = requested.map(|start| claimed.saturating_duration_since(start));
+        let permit_wait = permit.saturating_duration_since(claimed);
+        let slow = Duration::from_millis(50);
+        if queue.is_some_and(|elapsed| elapsed >= slow) || permit_wait >= slow || compile >= slow {
+            tracing::info!(
+                key = %self.key,
+                requested_before_completion = requested.is_some(),
+                requested_after_claim = requested.is_some_and(|start| start > claimed),
+                request_to_claim_ms = ?queue.map(|elapsed| elapsed.as_secs_f64() * 1000.0),
+                claim_to_permit_ms = permit_wait.as_secs_f64() * 1000.0,
+                compile_ms = compile.as_secs_f64() * 1000.0,
+                ready,
+                "slow pipeline stages"
+            );
+        }
     }
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
@@ -330,6 +411,9 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
+    if p.made.get().is_none() {
+        p.request();
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -443,6 +527,7 @@ fn wait(p: &Pending, frame: u64) {
             budget_ms = left.as_secs_f64() * 1000.0, screen,
             state_before, state_after = p.queue_state.load(Ordering::Relaxed),
             ready = p.made.get().is_some_and(|made| made.is_some()),
+            stage = ?stage_trace().then(|| p.stage()),
             "slow requested pipeline wait (state: 1 early, 2 requested, 3 worker claimed)"
         );
     }
@@ -457,6 +542,17 @@ pub(crate) fn wait_total_us() -> u64 {
 const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
+
+#[cfg(feature = "diagnostics")]
+fn stage_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_STAGE_TRACE").is_some_and(|v| v == "1"))
+}
+
+fn demand_permits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_DEMAND_PERMIT").is_some_and(|v| v == "1"))
+}
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -555,7 +651,11 @@ impl Queue {
             }
         }
         let p = p?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if stage_trace() {
+            p.claimed_at.get_or_init(Instant::now);
+        }
+        p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
     }
 }
@@ -566,6 +666,9 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    if priority == REQUESTED {
+        p.request();
+    }
     if p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -638,7 +741,7 @@ fn workers() -> bool {
         // This costs speculative throughput, so test it on matched scenes.
         let reserve_requested = workers >= 2
             && std::env::var_os("VICTORY_PIPELINE_REQUEST_WORKER").is_some_and(|v| v == "1");
-        tracing::info!(workers, reserve_requested, slow_prewarm_limit = slow_limit(), "pipeline workers");
+        tracing::info!(workers, reserve_requested, slow_prewarm_limit = slow_limit(), demand_permits = demand_permits(), "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let kind = if i >= workers {
@@ -718,31 +821,91 @@ fn commit_left() -> Option<u64> {
 /// Waiters hold neither the pipeline queue nor a compile permit. Timed
 /// rechecks allow other processes freeing commit to increase concurrency.
 struct CompileBudget {
-    active: Mutex<usize>,
+    state: Mutex<CompileState>,
     changed: Condvar,
+}
+
+/// Dispatch in arrival order within each class. This bound prevents a steady
+/// flow of requested draws from starving a speculative job that is already
+/// claimed and waiting here.
+const MAX_DEMAND_BURST: u8 = 4;
+
+struct CompileState {
+    active: usize,
+    waiting: VecDeque<Arc<Pending>>,
+    demand_streak: u8,
+}
+
+impl CompileState {
+    fn next_waiter(&self) -> Option<usize> {
+        let oldest_demand = self.waiting.iter().position(|p| p.requested.load(Ordering::Acquire));
+        if self.demand_streak >= MAX_DEMAND_BURST {
+            if let Some(speculative) = self.waiting.iter().position(|p| !p.requested.load(Ordering::Acquire)) {
+                return Some(speculative);
+            }
+        }
+        oldest_demand.or_else(|| (!self.waiting.is_empty()).then_some(0))
+    }
+
+    fn admit(&mut self, index: usize) {
+        let p = self.waiting.remove(index).expect("selected a compiler waiter");
+        let demand = p.requested.load(Ordering::Acquire);
+        let speculative_waiting = self.waiting.iter().any(|p| !p.requested.load(Ordering::Acquire));
+        if demand && speculative_waiting {
+            self.demand_streak = self.demand_streak.saturating_add(1);
+        } else {
+            self.demand_streak = 0;
+        }
+    }
 }
 
 impl CompileBudget {
     const fn new() -> Self {
-        Self { active: Mutex::new(0), changed: Condvar::new() }
+        Self {
+            state: Mutex::new(CompileState { active: 0, waiting: VecDeque::new(), demand_streak: 0 }),
+            changed: Condvar::new(),
+        }
     }
 
-    fn enter(&self, mut allowed: impl FnMut() -> usize, mut waiting: impl FnMut(usize)) -> CommitGate<'_> {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+    fn enter(
+        &self,
+        priority: Option<&Arc<Pending>>,
+        mut allowed: impl FnMut() -> usize,
+        mut waiting: impl FnMut(usize),
+    ) -> CommitGate<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited = false;
         loop {
             // Even with no available commit, let one compile make progress.
             // This is concurrency control, not an allocation guarantee.
             let limit = allowed().max(1);
-            if *active < limit {
-                *active += 1;
-                return CommitGate { budget: self };
+            let next = priority.and_then(|_| state.next_waiter());
+            if state.active < limit {
+                let eligible = next.is_none_or(|index| priority.is_some_and(|p| Arc::ptr_eq(p, &state.waiting[index])));
+                if eligible {
+                    if let Some(index) = next {
+                        state.admit(index);
+                    }
+                    state.active += 1;
+                    if state.active < limit && !state.waiting.is_empty() {
+                        self.changed.notify_all();
+                    }
+                    return CommitGate { budget: self };
+                }
             }
             if !waited {
                 waited = true;
-                waiting(limit);
+                if state.active >= limit {
+                    waiting(limit);
+                }
+                if let Some(p) = priority {
+                    state.waiting.push_back(Arc::clone(p));
+                    // Joining the line can make us the next eligible waiter
+                    // when headroom is already free.
+                    continue;
+                }
             }
-            active = self.changed.wait_timeout(active, Duration::from_millis(20))
+            state = self.changed.wait_timeout(state, Duration::from_millis(20))
                 .unwrap_or_else(|e| e.into_inner()).0;
         }
     }
@@ -750,7 +913,7 @@ impl CompileBudget {
 
 pub(super) fn with_warm_worker<T>(work: impl FnOnce() -> T) -> T {
     static OFFLINE: CompileBudget = CompileBudget::new();
-    let _permit = OFFLINE.enter(|| commit_left().map_or(1, compiles_allowed), |_| {});
+    let _permit = OFFLINE.enter(None, || commit_left().map_or(1, compiles_allowed), |_| {});
     work()
 }
 
@@ -773,13 +936,14 @@ struct CommitGate<'a> {
 
 /// Compiles that waited for commit since the start.
 static COMMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+static PIPELINE_BUDGET: CompileBudget = CompileBudget::new();
 
 impl CommitGate<'static> {
-    fn enter() -> Self {
-        static BUDGET: CompileBudget = CompileBudget::new();
+    fn enter(pipeline: &Arc<Pending>) -> Self {
         static ON: OnceLock<bool> = OnceLock::new();
         let enabled = *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMMIT_GATE").is_none_or(|v| v != "0"));
-        BUDGET.enter(
+        PIPELINE_BUDGET.enter(
+            (enabled && demand_permits()).then_some(pipeline),
             || if enabled { commit_left().map_or(usize::MAX, compiles_allowed) } else { usize::MAX },
             |allowed| {
                 if COMMIT_WAITS.fetch_add(1, Ordering::Relaxed).wrapping_add(1).is_power_of_two() {
@@ -796,10 +960,10 @@ impl CommitGate<'static> {
 
 impl Drop for CommitGate<'_> {
     fn drop(&mut self) {
-        let mut active = self.budget.active.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert!(*active > 0);
-        *active -= 1;
-        drop(active);
+        let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(state.active > 0);
+        state.active -= 1;
+        drop(state);
         self.budget.changed.notify_all();
     }
 }
@@ -854,14 +1018,14 @@ mod tests {
         use std::sync::mpsc;
         for capacity in [1, 2] {
             let budget = CompileBudget::new();
-            let mut held: Vec<_> = (0..capacity).map(|_| budget.enter(|| capacity, |_| panic!("free slot blocked"))).collect();
+            let mut held: Vec<_> = (0..capacity).map(|_| budget.enter(None, || capacity, |_| panic!("free slot blocked"))).collect();
             std::thread::scope(|scope| {
                 let (waiting_tx, waiting_rx) = mpsc::channel();
                 let (entered_tx, entered_rx) = mpsc::channel();
                 let (release_tx, release_rx) = mpsc::channel();
                 let budget = &budget;
                 let worker = scope.spawn(move || {
-                    let _permit = budget.enter(|| capacity, |_| { waiting_tx.send(()).unwrap(); });
+                    let _permit = budget.enter(None, || capacity, |_| { waiting_tx.send(()).unwrap(); });
                     entered_tx.send(()).unwrap();
                     release_rx.recv_timeout(Duration::from_secs(3)).expect("release admitted compiler");
                 });
@@ -871,7 +1035,7 @@ mod tests {
                 // the failure path, so a broken fixture cannot strand it.
                 drop(held.pop());
                 let resumed = entered_early || entered_rx.recv_timeout(Duration::from_secs(3)).is_ok();
-                let active = *budget.active.lock().unwrap();
+                let active = budget.state.lock().unwrap().active;
                 let _ = release_tx.send(());
                 let joined = worker.join();
                 assert!(waited.is_ok(), "the extra compiler did not wait at capacity {capacity}");
@@ -881,7 +1045,7 @@ mod tests {
                 joined.expect("waiting compiler completed");
             });
             drop(held);
-            assert_eq!(*budget.active.lock().unwrap(), 0);
+            assert_eq!(budget.state.lock().unwrap().active, 0);
         }
     }
 
@@ -891,14 +1055,14 @@ mod tests {
         use std::sync::mpsc;
         let budget = CompileBudget::new();
         let limit = AtomicUsize::new(1);
-        let held = budget.enter(|| 1, |_| panic!("first compiler blocked"));
+        let held = budget.enter(None, || 1, |_| panic!("first compiler blocked"));
         std::thread::scope(|scope| {
             let (waiting_tx, waiting_rx) = mpsc::channel();
             let (entered_tx, entered_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let (budget, limit) = (&budget, &limit);
             let worker = scope.spawn(move || {
-                let _permit = budget.enter(|| limit.load(Ordering::Acquire), |_| { waiting_tx.send(()).unwrap(); });
+                let _permit = budget.enter(None, || limit.load(Ordering::Acquire), |_| { waiting_tx.send(()).unwrap(); });
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(3)).expect("release newly admitted compiler");
             });
@@ -907,7 +1071,7 @@ mod tests {
             // condition-variable signal accompanies this larger allowance.
             limit.store(2, Ordering::Release);
             let resumed = entered_rx.recv_timeout(Duration::from_secs(3));
-            let active = *budget.active.lock().unwrap();
+            let active = budget.state.lock().unwrap().active;
             let _ = release_tx.send(());
             let joined = worker.join();
             assert!(waited.is_ok());
@@ -916,7 +1080,7 @@ mod tests {
             joined.expect("headroom waiter completed");
         });
         drop(held);
-        assert_eq!(*budget.active.lock().unwrap(), 0);
+        assert_eq!(budget.state.lock().unwrap().active, 0);
     }
 
     #[test]
@@ -925,16 +1089,76 @@ mod tests {
         for panics in [false, true] {
             let pipeline = Pending::new(Vec::new(), None);
             pipeline.make_with(|| {
-                let _permit = budget.enter(|| 1, |_| panic!("previous build leaked its permit"));
+                let _permit = budget.enter(None, || 1, |_| panic!("previous build leaked its permit"));
                 if panics { panic!("synthetic driver compiler failure"); }
                 None
             });
             assert!(matches!(pipeline.made.get(), Some(None)));
-            assert_eq!(*budget.active.lock().unwrap(), 0, "a completed refusal retained compiler capacity");
-            let next = budget.enter(|| 1, |_| panic!("failed build blocked the next compiler"));
-            assert_eq!(*budget.active.lock().unwrap(), 1);
+            assert_eq!(budget.state.lock().unwrap().active, 0, "a completed refusal retained compiler capacity");
+            let next = budget.enter(None, || 1, |_| panic!("failed build blocked the next compiler"));
+            assert_eq!(budget.state.lock().unwrap().active, 1);
             drop(next);
         }
+    }
+
+    #[test]
+    fn commit_gate_admits_requested_before_waiting_speculative_work() {
+        use std::sync::mpsc;
+        let budget = CompileBudget::new();
+        let held = budget.enter(None, || 1, |_| panic!("first compiler blocked"));
+        let speculative = Arc::new(Pending::new(Vec::new(), None));
+        let promoted = Arc::new(Pending::new(Vec::new(), None));
+        std::thread::scope(|scope| {
+            let (waiting_tx, waiting_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let spawn = |p: Arc<Pending>, label| {
+                let (waiting_tx, entered_tx, budget) = (waiting_tx.clone(), entered_tx.clone(), &budget);
+                scope.spawn(move || {
+                    let _permit = budget.enter(Some(&p), || 1, |_| { waiting_tx.send(label).unwrap(); });
+                    entered_tx.send(label).unwrap();
+                });
+            };
+            spawn(speculative.clone(), "speculative");
+            let first_wait = waiting_rx.recv_timeout(Duration::from_secs(3));
+            spawn(promoted.clone(), "promoted");
+            let second_wait = waiting_rx.recv_timeout(Duration::from_secs(3));
+            let entered_early = entered_rx.try_recv().is_ok();
+            promoted.requested.store(true, Ordering::Release);
+            drop(held);
+            assert_eq!(first_wait, Ok("speculative"));
+            assert_eq!(second_wait, Ok("promoted"));
+            assert!(!entered_early, "extra compile exceeded capacity");
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(3)), Ok("promoted"));
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(3)), Ok("speculative"));
+        });
+        let state = budget.state.lock().unwrap();
+        assert_eq!(state.active, 0);
+        assert!(state.waiting.is_empty());
+    }
+
+    #[test]
+    fn commit_gate_keeps_fifo_and_bounds_the_requested_burst() {
+        let budget = CompileBudget::new();
+        let mut state = budget.state.lock().unwrap();
+        let speculative = Arc::new(Pending::new(Vec::new(), None));
+        state.waiting.push_back(speculative.clone());
+        let requested: Vec<_> = (0..=MAX_DEMAND_BURST).map(|_| {
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            p.requested.store(true, Ordering::Relaxed);
+            state.waiting.push_back(p.clone());
+            p
+        }).collect();
+
+        for expected in &requested[..usize::from(MAX_DEMAND_BURST)] {
+            let next = state.next_waiter().unwrap();
+            assert!(Arc::ptr_eq(&state.waiting[next], expected));
+            state.admit(next);
+        }
+        let next = state.next_waiter().unwrap();
+        assert!(Arc::ptr_eq(&state.waiting[next], &speculative));
+        state.admit(next);
+        assert_eq!(state.demand_streak, 0);
+        assert!(Arc::ptr_eq(&state.waiting[state.next_waiter().unwrap()], requested.last().unwrap()));
     }
 
     #[test]

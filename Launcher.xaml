@@ -107,7 +107,7 @@
           <TextBlock x:Name="DlssStatus" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,0,0,9" TextWrapping="Wrap"/>
           <StackPanel Orientation="Horizontal"><Button x:Name="DownloadDlss" Content="Download from NVIDIA" Margin="0,0,12,0"/><Button x:Name="BrowseDlss" Content="Use existing files…"/></StackPanel>
           <TextBlock Text="Optional download. Without it, the game uses its own upscaling." Foreground="{StaticResource Muted}" FontSize="12" Margin="0,8,0,18"/>
-          <StackPanel Orientation="Horizontal"><Button x:Name="OpenSaves" Content="Open saves" Padding="13,8" Margin="0,0,12,0"/><Button x:Name="OpenLogs" Content="Open logs" Padding="13,8"/></StackPanel>
+          <StackPanel Orientation="Horizontal"><Button x:Name="OpenSaves" Content="Open saves" Padding="13,8" Margin="0,0,12,0"/><Button x:Name="OpenLogs" Content="Open logs" Padding="13,8" Margin="0,0,12,0"/><Button x:Name="GameTests" Content="Game tests" Padding="13,8"/></StackPanel>
           <TextBlock Text="Coastline keeps its saves and settings in its own folder." Foreground="{StaticResource Muted}" FontSize="12" Margin="0,8,0,0"/>
         </StackPanel></ScrollViewer>
         <Grid Grid.Row="2" Margin="0,20,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

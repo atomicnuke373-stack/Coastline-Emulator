@@ -959,8 +959,11 @@ impl ObservedWait {
 #[derive(Default)]
 struct PipelineStalls {
     keys: HashMap<String, ObservedWait>,
+    compile_ms: HashMap<String, u32>,
     next: u64,
 }
+
+const OPENING_MS: u64 = 4 * 60 * 1000;
 
 impl PipelineStalls {
     const TRACK_MAX: usize = super::known::STALL_HINT_MAX * 16;
@@ -977,31 +980,61 @@ impl PipelineStalls {
         true
     }
 
-    fn encode(&self, compatibility: &str) -> String {
+    /// The first completed build measures translation and host creation,
+    /// after the worker acquired its memory permit. Stalls can be reported
+    /// on another thread either before or after the build returns.
+    fn note_compile_cost(&mut self, key: &str, ms: u64) -> bool {
+        if self.compile_ms.len() >= Self::TRACK_MAX || self.compile_ms.contains_key(key) {
+            return false;
+        }
+        let ms = ms.clamp(1, u64::from(super::known::STALL_COST_MAX_MS)) as u32;
+        self.compile_ms.insert(key.to_owned(), ms);
+        self.keys.contains_key(key)
+    }
+
+    fn encode(&self, compatibility: &str, with_costs: bool) -> (String, Option<String>) {
         let mut text = format!("{} {compatibility}\n", super::known::STALL_HINT_FORMAT);
+        let mut costs = with_costs.then(String::new);
         let mut waits: Vec<_> = self.keys.iter().collect();
         waits.sort_unstable_by_key(|(_, wait)| (Reverse(wait.frames), Reverse(wait.ms), wait.order));
         for (key, wait) in waits.into_iter().take(super::known::STALL_HINT_MAX) {
             let _ = writeln!(&mut text, "{key} {} {} {}", wait.frames, wait.ms, wait.order);
+            if let (Some(costs), Some(ms)) = (&mut costs, self.compile_ms.get(key)) {
+                let _ = writeln!(costs, "{key} {ms}");
+            }
         }
-        text
+        if let Some(costs) = &mut costs {
+            let source = blake3::hash(text.as_bytes());
+            costs.insert_str(0, &format!("{} {compatibility} {}\n", super::known::STALL_COST_FORMAT, source.to_hex()));
+        }
+        (text, costs)
     }
 }
 
 static STALLS: Mutex<Option<PipelineStalls>> = Mutex::new(None);
 static STALLS_CHANGED: AtomicBool = AtomicBool::new(false);
 
+fn opening_pipeline_key(key: &str) -> bool {
+    crate::host::now_ms() <= OPENING_MS && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A successful pipeline build reported its elapsed time after admission.
+pub(crate) fn note_compile_cost(key: &str, ms: u64) {
+    if super::known::stall_cost_enabled() && opening_pipeline_key(key)
+        && STALLS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(PipelineStalls::default)
+            .note_compile_cost(key, ms)
+    {
+        STALLS_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A recording thread actually waited for this requested pipeline.
 pub(crate) fn note_stall(key: &str, frame: u64, waited: std::time::Duration) {
     use super::known::{STALL_HINT_MAX_MS, STALL_HINT_MIN_MS, stall_priority_enabled};
     // The launcher uses this to prepare the opening. Keep later route
     // changes from replacing the opening's priorities.
-    const OPENING_MS: u64 = 4 * 60 * 1000;
     let millis = waited.as_millis();
-    if millis < u128::from(STALL_HINT_MIN_MS) || !stall_priority_enabled()
-        || crate::host::now_ms() > OPENING_MS
-        || key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if millis < u128::from(STALL_HINT_MIN_MS) || !stall_priority_enabled() || !opening_pipeline_key(key) {
         return;
     }
     let millis = millis.min(u128::from(STALL_HINT_MAX_MS)) as u32;
@@ -1023,10 +1056,18 @@ fn save_stalls(dir: &std::path::Path) {
         STALLS_CHANGED.store(true, Ordering::Relaxed);
         return;
     };
-    let Some(snapshot) = STALLS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|stalls| stalls.encode(&fingerprint)) else { return };
+    let Some((snapshot, costs)) = STALLS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .map(|stalls| stalls.encode(&fingerprint, super::known::stall_cost_enabled())) else { return };
     if let Err(error) = write_atomically(&dir.join(super::known::STALL_HINT_FILE), snapshot.as_bytes()) {
         STALLS_CHANGED.store(true, Ordering::Relaxed);
         tracing::warn!(%error, "pipeline stall priority not saved");
+        return;
+    }
+    if let Some(costs) = costs
+        && let Err(error) = write_atomically(&dir.join(super::known::STALL_COST_FILE), costs.as_bytes())
+    {
+        STALLS_CHANGED.store(true, Ordering::Relaxed);
+        tracing::warn!(%error, "pipeline compile costs not saved");
     }
 }
 
@@ -1048,7 +1089,7 @@ mod tests {
         assert!(stalls.note(&recurring, 71, 100));
         assert!(!stalls.note(&recurring, 7, 100));
         assert_eq!(stalls.keys.get(&recurring).map(|w| (w.frames, w.ms)), Some((4, 150)));
-        let text = stalls.encode("same-device");
+        let (text, _) = stalls.encode("same-device", false);
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("COASTLINE_PIPELINE_STALLS_V2 same-device"));
         assert_eq!(lines.next(), Some(format!("{recurring} 4 150 1").as_str()));
@@ -1064,9 +1105,27 @@ mod tests {
         assert!(!stalls.note(&key(PipelineStalls::TRACK_MAX), 1, 50));
         assert!(stalls.note(&key(PipelineStalls::TRACK_MAX - 1), 2, 60));
         assert_eq!(stalls.keys.len(), PipelineStalls::TRACK_MAX);
-        let text = stalls.encode("same-device");
+        let (text, _) = stalls.encode("same-device", false);
         assert_eq!(text.lines().nth(1), Some(format!("{} 2 60 {}", key(PipelineStalls::TRACK_MAX - 1), PipelineStalls::TRACK_MAX - 1).as_str()));
         assert_eq!(text.lines().count(), super::super::known::STALL_HINT_MAX + 1);
+    }
+
+    #[test]
+    fn pipeline_cost_records_successful_builds_for_observed_stall_keys() {
+        let mut stalls = PipelineStalls::default();
+        let early = "00000000000000000000000000000001";
+        let late = "00000000000000000000000000000002";
+        let unrelated = "00000000000000000000000000000003";
+        assert!(!stalls.note_compile_cost(early, 0));
+        assert!(stalls.note(early, 1, 60));
+        assert!(stalls.note(late, 1, 60));
+        assert!(stalls.note_compile_cost(late, 20));
+        assert!(!stalls.note_compile_cost(late, 40));
+        assert!(!stalls.note_compile_cost(unrelated, 100));
+        let (trace, costs) = stalls.encode("device", true);
+        let source = blake3::hash(trace.as_bytes());
+        assert_eq!(costs.unwrap(), format!("COASTLINE_PIPELINE_COSTS_V1 device {}\n{early} 1\n{late} 20\n", source.to_hex()));
+        assert!(stalls.encode("device", false).1.is_none());
     }
 
     #[test]

@@ -1,3 +1,14 @@
+COASTLINE PREVIEW 10 - 3 DECEMBER 2026
+
+- Add a game test profile for individual scheduling, preparation, depth,
+  texture and memory comparisons, plus F10 in-game screenshots.
+- Prioritize draw-blocking jobs at the shared commit gate when enabled.
+  Record request, claim, permit and compile timing separately.
+- Rank short shader preparation passes by observed blocked frames per
+  estimated compile second when compatible timing data is available.
+- Report memory at labeled checkpoints by owner. Add a bounded, opt-in
+  sweep for unused exact resource views and an upload-pool comparison.
+
 COASTLINE PREVIEW 9 - 3 DECEMBER 2026
 
 - Completed upload buffers use nearby size classes and idle limits. The

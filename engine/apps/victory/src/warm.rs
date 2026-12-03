@@ -105,12 +105,15 @@ const FIRST_USE_FORMAT: &str = "COASTLINE_PIPELINE_ORDER_V1";
 const FIRST_USE_MAX: usize = 8192;
 const FIRST_USE_BYTES: u64 = (FIRST_USE_MAX * 34 + 128) as u64;
 const STALL_HINT_BYTES: u64 = (known::STALL_HINT_MAX * 80 + 128) as u64;
+const STALL_COST_BYTES: u64 = (known::STALL_HINT_MAX * 48 + 256) as u64;
 
 #[derive(Default)]
 struct EarlyPipelines<'a> {
     keys: HashSet<&'a str>,
     rank: HashMap<&'a str, usize>,
     stalls: HashMap<&'a str, (Reverse<u32>, Reverse<u32>, u64)>,
+    compile_ms: HashMap<&'a str, u32>,
+    median_compile_ms: Option<u32>,
 }
 
 impl<'a> EarlyPipelines<'a> {
@@ -125,7 +128,7 @@ impl<'a> EarlyPipelines<'a> {
                 }
             }
         }
-        Self { keys, rank, stalls: HashMap::new() }
+        Self { keys, rank, ..Self::default() }
     }
 
     fn with_stalls(mut self, stalls: &'a str, compatibility: Option<&str>) -> Self {
@@ -153,12 +156,50 @@ impl<'a> EarlyPipelines<'a> {
         self
     }
 
-    fn prioritize(&self, keys: &[String], indices: &mut [usize]) {
+    fn with_compile_costs(mut self, costs: &str, stalls: &str, compatibility: Option<&str>) -> Self {
+        let Some(compatibility) = compatibility else { return self };
+        if costs.is_empty() || self.stalls.is_empty() {
+            return self;
+        }
+        let mut lines = costs.lines();
+        let source = blake3::hash(stalls.as_bytes());
+        let header = format!("{} {compatibility} {}", known::STALL_COST_FORMAT, source.to_hex());
+        if lines.next() != Some(header.as_str()) {
+            return self;
+        }
+        for line in lines.take(known::STALL_HINT_MAX) {
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(key), Some(ms), None) = (fields.next(), fields.next(), fields.next()) else { continue };
+            if let Some((&stall_key, _)) = self.stalls.get_key_value(key)
+                && let Ok(ms) = ms.parse::<u32>()
+                && (1..=known::STALL_COST_MAX_MS).contains(&ms)
+            {
+                self.compile_ms.entry(stall_key).or_insert(ms);
+            }
+        }
+        let mut durations: Vec<_> = self.compile_ms.values().copied().collect();
+        durations.sort_unstable();
+        self.median_compile_ms = durations.get(durations.len() / 2)
+            .map(|&upper| (upper + durations[(durations.len() - 1) / 2]) / 2);
+        self
+    }
+
+    fn prioritize(&self, keys: &[String], indices: &mut [usize], estimated: bool) {
         indices.sort_by_cached_key(|&n| {
             let key = keys[n].as_str();
+            let stall = self.stalls.get(key).copied().unwrap_or((Reverse(0), Reverse(0), u64::MAX));
+            let score = if estimated {
+                let ms = self.compile_ms.get(key).copied().or(self.median_compile_ms).unwrap_or(1);
+                let Reverse(frames) = stall.0;
+                // Frames per second of build time, scaled to keep ties rare.
+                u64::from(frames) * 1_000_000 / u64::from(ms)
+            } else {
+                0
+            };
             (
                 !self.keys.contains(key),
-                self.stalls.get(key).copied().unwrap_or((Reverse(0), Reverse(0), u64::MAX)),
+                Reverse(score),
+                stall,
                 self.rank.get(key).copied().unwrap_or(usize::MAX),
                 key,
             )
@@ -196,15 +237,21 @@ fn selected(
         let key = keys[n].as_str();
         (again || !completed.contains(key)) && !bad.contains(key) && (!used || early.keys.contains(key))
     }).collect();
-    if let Some(limit) = limit.filter(|&limit| limit < all.len()) {
-        // The hint changes scheduling only, even for a limited preparation.
+    let estimated = early.median_compile_ms.is_some()
+        && all.iter().any(|&n| early.compile_ms.contains_key(keys[n].as_str()));
+    if !estimated && let Some(limit) = limit.filter(|&limit| limit < all.len()) {
+        // Preserve the old membership and selection when no compatible
+        // estimate applies to any of these candidates.
         all.sort_by_cached_key(|&n| (!early.keys.contains(keys[n].as_str()), &keys[n]));
         all.truncate(limit);
         if early.rank.is_empty() && early.stalls.is_empty() {
             return all;
         }
     }
-    early.prioritize(keys, &mut all);
+    early.prioritize(keys, &mut all, estimated);
+    if estimated && let Some(limit) = limit {
+        all.truncate(limit);
+    }
     all
 }
 
@@ -276,7 +323,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let order = read_first_use(&dir);
     let stalls = read_stall_priority(&dir);
-    let early = EarlyPipelines::read(&early, &order, &compatibility).with_stalls(&stalls, context.as_deref());
+    let costs = if known::stall_cost_enabled() {
+        read_hint(&dir, known::STALL_COST_FILE, STALL_COST_BYTES)
+    } else {
+        String::new()
+    };
+    let early = EarlyPipelines::read(&early, &order, &compatibility)
+        .with_stalls(&stalls, context.as_deref()).with_compile_costs(&costs, &stalls, context.as_deref());
     completed.extend(unsupported.iter().copied());
     let all = selected(&keys, &completed, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -309,6 +362,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     if !early.stalls.is_empty() {
         let prioritized = all.iter().filter(|&&n| early.stalls.contains_key(keys[n].as_str())).count();
         println!("pipeline stall priority: {prioritized} previously blocked pipelines among {} selected", all.len());
+    }
+    if known::stall_cost_enabled() {
+        let measured = all.iter().filter(|&&n| early.compile_ms.contains_key(keys[n].as_str())).count();
+        if let Some(fallback_ms) = early.median_compile_ms {
+            println!("pipeline compile-cost priority: {measured} selected with compatible measurements; {fallback_ms} ms estimate for unmeasured jobs");
+        } else {
+            println!("pipeline compile-cost priority: no compatible measurements, using existing priorities");
+        }
     }
     println!("shader worker launch: executable={:?}; working_directory={:?}; pipeline_cache={:?}",
         launch.executable, launch.working_directory, dir);
@@ -486,7 +547,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             !bad.contains(key) && !unsupported.contains(key) && (early.keys.contains(key) || slow.contains(key))
         })
         .collect();
-    early.prioritize(&keys, &mut all);
+    early.prioritize(&keys, &mut all, false);
     let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
@@ -1127,6 +1188,32 @@ mod tests {
         let early = EarlyPipelines::read(&membership, "", CURRENT).with_stalls(&stalls, Some(CURRENT));
         let empty = HashSet::new();
         assert_eq!(selected(&keys, &empty, &empty, &early, false, false, None), [1, 0, 2]);
+    }
+
+    #[test]
+    fn pipeline_compile_cost_targets_short_warm_pass_after_eligibility() {
+        let keys = [FIRST, SECOND, THIRD, FOURTH].map(str::to_owned);
+        let membership = format!("{FIRST}\n{SECOND}\n{THIRD}\n");
+        let stalls = format!("{} {CURRENT}\n{FIRST} 100 500 0\n{SECOND} 20 60 1\n{THIRD} 40 500 2\n", known::STALL_HINT_FORMAT);
+        let source = blake3::hash(stalls.as_bytes());
+        let costs = format!("{} {CURRENT} {}\n{FIRST} 1000\n{SECOND} 10\n{THIRD} 0\n{FOURTH} 1\n", known::STALL_COST_FORMAT, source.to_hex());
+        let legacy = || EarlyPipelines::read(&membership, "", CURRENT).with_stalls(&stalls, Some(CURRENT));
+        let empty = HashSet::new();
+        assert_eq!(selected(&keys, &empty, &empty, &legacy(), false, true, Some(1)), [0]);
+        let early = legacy().with_compile_costs(&costs, &stalls, Some(CURRENT));
+        assert_eq!(early.compile_ms.len(), 2);
+        assert_eq!(early.median_compile_ms, Some(505));
+        assert_eq!(selected(&keys, &empty, &empty, &early, false, true, Some(1)), [1]);
+        assert_eq!(selected(&keys, &empty, &empty, &early, false, false, None), [1, 0, 2, 3]);
+        assert_eq!(selected(&keys, &HashSet::from([SECOND]), &empty, &early, false, true, Some(1)), [0]);
+        assert_eq!(selected(&keys, &empty, &HashSet::from([SECOND]), &early, true, true, Some(1)), [0]);
+
+        let changed = format!("{stalls}\n");
+        for (trace, context) in [(&changed, Some(CURRENT)), (&stalls, Some(OLD)), (&stalls, None)] {
+            let stale = legacy().with_compile_costs(&costs, trace, context);
+            assert!(stale.compile_ms.is_empty());
+            assert_eq!(selected(&keys, &empty, &empty, &stale, false, true, Some(1)), [0]);
+        }
     }
 
     #[test]

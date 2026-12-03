@@ -1,4 +1,9 @@
-COASTLINE EMULATOR — PREVIEW 9
+COASTLINE EMULATOR — PREVIEW 10
+
+Use Settings > Game tests to open game-tests.ini. The options take effect on
+the next launch. See GAME-TESTS.txt for same-save comparisons for in-game
+shadows, streamed textures, pipeline scheduling and memory. Turn on
+Screenshots=1 and press F10 in the game to save the next rendered frame.
 
 This preview limits idle upload storage and retires queued texture work for
 destroyed descriptor heaps. Shader preparation uses previous opening stalls

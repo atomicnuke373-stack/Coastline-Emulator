@@ -550,6 +550,23 @@ internal static class LauncherTests
                 values=ReadProbe(Engine.BuildStart(probe,p,root,true));
                 Check(values["VICTORY_MNK"] == "0" && !values.ContainsKey("VICTORY_MNK_BINDINGS"), "disabled input profile remained enabled");
                 Check(File.Exists(bindingsFile), "disabling input removed the custom bindings");
+                string testFile = GameTests.CreateOrOpenPath(root);
+                Check(!Engine.BuildStart(probe,p,root,true).EnvironmentVariables.ContainsKey("VICTORY_PIPELINE_DEMAND_PERMIT"), "the sample enables experiments by default");
+                File.WriteAllText(testFile, "PrioritizeDemandPermits=1\nWarmLimit=16\nMemoryCheckpoints=1\nScreenshots=1\nEarlyDepth=0\nPopWatch=60-66\n");
+                var testStart = Engine.BuildStart(probe,p,root,true);
+                Check(GameTests.WarmLimitArgument(testStart) == " --limit 16", "test warm budget not forwarded");
+                values = ReadProbe(testStart);
+                Check(values["VICTORY_PIPELINE_DEMAND_PERMIT"] == "1" && values["VICTORY_DEPTH_PLANE_EARLY"] == "0", "test switches not forwarded");
+                Check(values["VICTORY_MEMORY_CHECKPOINT_FILE"] == Path.Combine(root,"logs","memory-checkpoint.txt"), "memory checkpoint escaped the run folder");
+                Check(Directory.Exists(values["VICTORY_CAPTURE"]) && values["VICTORY_CAPTURE_ON_DEMAND"] == "1", "manual screenshot folder not created");
+                Check(Directory.Exists(values["VICTORY_POP_FOLDER"]) && values["VICTORY_POP_WATCH"] == "60-66", "pop watch not forwarded");
+                File.WriteAllText(testFile,"Tune=1\n");
+                Reject(()=>Engine.BuildStart(probe,p,root,false),"arbitrary test switch accepted");
+                File.WriteAllText(testFile,"PopWatch=60-120\n");
+                Reject(()=>Engine.BuildStart(probe,p,root,false),"unbounded pop capture accepted");
+                File.WriteAllText(testFile,"WarmLimit=16\nWarmLimit=3\n");
+                Reject(()=>Engine.BuildStart(probe,p,root,false),"duplicate test setting accepted");
+                File.Delete(testFile);
             }
             finally
             {

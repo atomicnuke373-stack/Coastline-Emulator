@@ -1,0 +1,73 @@
+COASTLINE PREVIEW 10 | GAME TESTS
+
+Use Settings > Game tests to open game-tests.ini. Uncomment the options for
+one comparison and save. Changes apply at the next launch. A commented or
+absent option uses the release behavior. Use the same resolution, FPS cap,
+save and camera for each run. The package includes a script that copies a
+profile to an isolated folder for each case.
+
+From the extracted package in PowerShell, use
+  .\tools\Start-CoastlineGameTest.ps1 -Case Visual
+The command prints the copied profile folder. Use -FromProfile with the
+same seed for an A/B pair, or use a completed TrainWarm profile to seed
+both RegularWarm and CostWarm. Use -StageOnly to prepare a profile without
+opening the launcher. Existing saves stay in the source profile.
+
+JASON'S HOUSE
+
+1. Set Screenshots=1. Load the same opening and stop by the same kitchen
+   counter. Press F10 on the good view, pan until the shadow or material
+   changes, and press F10 again. Pan back and take a third shot. Open logs
+   for the session's screenshots folder and render-health CSV. The PNG's
+   frame number matches the log. A screenshot adds a GPU readback, so use a
+   separate run for frame timing.
+2. For depth, compare EarlyDepth=1 and EarlyDepth=0. The counter named
+   late_depth_conversions reports observed reads before a depth conversion
+   finished. Compare the same surface at the same camera position.
+3. For streaming, compare DeferTexturePublication=1 and 0, then separately
+   KeepPreviousTexture=1 and 0. TraceFixedTextureSlots=1 shows fixed-slot
+   bindings, including a previous texture held while its replacement is
+   pending. TracePortals=1 tracks scissor and culling when a room disappears.
+   PopWatch=60-66, with times adjusted to the repro, saves texture-pop frame
+   triplets in a separate diagnostic run. The pop watcher supports the
+   uncomposed output path. The F10 capture also supports composed output.
+
+PIPELINES AND LOAD TIME
+
+- Compare ReserveRequestedWorker=0 and 1 with PipelineWorkers=2 in both.
+  Keep PrioritizeDemandPermits=0 for this comparison. Next compare
+  PrioritizeDemandPermits=0 and 1 with the same reservation setting.
+  TracePipelineStages=1 records how long a pipeline spends waiting to be
+  claimed, waiting for commit and compiling. Compare tail frame times and
+  pending draws at the same checkpoint. Both controls retain commit limits.
+- With WarmByCompileCost=1, run the opening until the same slow pipelines
+  have both stalled and finished compiling. This collects timing estimates
+  on the current adapter and driver. Use a copy of that learned profile
+  for two preparation runs with WarmLimit=16. Set WarmByCompileCost=0 in
+  one copy and 1 in the other. Compatible observations can change which
+  jobs make the shortlist. The ordinary order applies if timing is missing
+  or incompatible. Increase or remove WarmLimit after the comparison.
+- PersistentWarmWorkers=1 applies to the manual preparation action.
+  Compare the same cache input, shader count, workers and launch mode.
+  The launcher shader worker setting controls preparation. PipelineWorkers
+  controls the compiler pool while the game is running.
+
+RAM AND LEAK CHECK
+
+Set MemoryCheckpoints=1. At the same settled location after each loop, write
+a new short ASCII label such as house-return-01 into memory-checkpoint.txt
+in the profile's logs folder. Use a distinct label on each visit. The engine
+log records private commit, resident RAM, live textures, guest backing,
+pending and idle upload buffers, and exact resource views. A missing gauge
+can be sampled again under a fresh label. Mapped address spans and owner
+gauges overlap, so use private commit for the process total.
+
+Compare TrimUploadPool=1 and 0 to isolate its moderate-pressure trim. The
+critical limit and GPU fences apply in both cases. Test TrimIdleExactViews=1
+against 0 in a separate run. Compare retained memory and check the frames
+after returning to the area for extra recreations or delayed textures.
+ReusePreludePool=0 is a separate test of the shared prelude allocator.
+
+For GPU-specific comparisons, Adapter=Intel selects a matching Intel
+adapter if one is available. Confirm the adapter name in the engine log.
+The RTX and Intel runs need their own warm caches and comparison records.

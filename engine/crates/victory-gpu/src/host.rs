@@ -4259,6 +4259,8 @@ mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+#[cfg(feature = "diagnostics")]
+mod memory_checkpoint;
 mod menu;
 mod panel;
 mod place;
@@ -9980,6 +9982,8 @@ impl Meter {
     /// Uses the timestamp immediately after a successful DXGI Present.
     fn record_present(&mut self, frame: u64, now: std::time::Instant, present_us: u64) {
         #[cfg(feature = "diagnostics")]
+        memory_checkpoint::presented(frame);
+        #[cfg(feature = "diagnostics")]
         if let Some(log) = &mut self.health
             && let Err(error) = log.present(frame, now, crate::render_health::snapshot())
         {
@@ -10603,7 +10607,9 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let capture_now = crate::capture::take_request() || crate::capture::wanted(frame);
+            #[cfg(feature = "diagnostics")]
+            let read_now = capture_now || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             let slot = if late_free_present() && !read_now {
@@ -10696,7 +10702,7 @@ impl Host {
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = capture_now
                 .then(|| {
                     if composed {
                         list.ResourceBarrier(&[transition(

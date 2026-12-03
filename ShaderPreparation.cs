@@ -53,7 +53,7 @@ namespace Coastline
         public static Task<int> RunAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel, bool allDiscovered = false, int workers = 2, bool launchPreparation = false)
         {
             return RunCommandAsync(start, "warm --jobs " + Preferences.ValidShaderWorkers(workers) + (allDiscovered ? "" : " --used")
-                + (launchPreparation ? " --launch-preparation" : ""), log, progress, cancel);
+                + GameTests.WarmLimitArgument(start) + (launchPreparation ? " --launch-preparation" : ""), log, progress, cancel);
         }
 
         // Scanning can find translations before a pipeline catalogue exists.

@@ -33,6 +33,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
+#[cfg(feature = "diagnostics")]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F10;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
@@ -495,12 +497,23 @@ fn keys() -> &'static Mutex<Vec<u16>> {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
+            #[cfg(feature = "diagnostics")]
+            let mut capture_was_down = false;
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let mut process = 0;
                 // SAFETY: plain queries; room for the answer.
                 unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
                 let ours = process == std::process::id();
+                #[cfg(feature = "diagnostics")]
+                if crate::capture::folder().is_some() {
+                    // SAFETY: same foreground key query as the menu keys below.
+                    let down = ours && unsafe { GetAsyncKeyState(i32::from(VK_F10)) } < 0;
+                    if down && !capture_was_down {
+                        crate::capture::request();
+                    }
+                    capture_was_down = down;
+                }
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
