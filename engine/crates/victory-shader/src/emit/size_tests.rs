@@ -334,28 +334,6 @@ fn packed_particle_atlas_store_preserves_all_bits_in_r32_uint() {
     }
 }
 
-#[test]
-#[ignore]
-fn temporary_packed_atlas_float_uav_warp_comparison() {
-    use super::host::{Dispatch, Host, Root};
-    use super::lower::image_store_tests::packed_atlas_store_shader_with_digest;
-
-    let host = Host::new(true).expect("WARP");
-    let shader = packed_atlas_store_shader_with_digest([0; 16]);
-    let texel = [[0.0; 4]; 1];
-    let mut views: Vec<_> = (0..13).map(|_| View::Texture(1, 1, &texel)).collect();
-    views.push(View::UintTextureUav(1, 1));
-    let output = host.compute_pipeline(&shader).and_then(|(root, pso)| {
-        host.dispatch(&root, &pso, &Dispatch {
-            roots: vec![(0, Root::Constants(vec![0]))],
-            views: &views,
-            samplers: &[],
-            groups: [1, 1, 1],
-        })
-    });
-    eprintln!("old float-declared UAV readback on software D3D12: {output:x?}");
-}
-
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
 /// view is globally coherent on the host, as is every access to it.
 #[test]

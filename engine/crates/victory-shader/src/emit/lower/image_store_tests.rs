@@ -182,8 +182,8 @@ fn packed_atlas_store_lowers_to_uint32_and_keeps_the_other_entry_float() {
     }
 }
 
-pub(in crate::emit) fn packed_atlas_store_shader_with_digest(digest: [u8; 16]) -> crate::emit::HostShader {
-    let shader = atlas_store(1, 104, digest);
+pub(in crate::emit) fn packed_atlas_store_shader() -> crate::emit::HostShader {
+    let shader = atlas_store(1, 104, super::PACKED_PARTICLE_ATLAS_DIGESTS[0]);
     crate::emit::HostShader {
         stage: HwStage::Cs,
         dxil: shader.dxil,
@@ -195,10 +195,6 @@ pub(in crate::emit) fn packed_atlas_store_shader_with_digest(digest: [u8; 16]) -
         root_uavs: shader.root_uavs,
         root_indexed_views: Vec::new(),
     }
-}
-
-pub(in crate::emit) fn packed_atlas_store_shader() -> crate::emit::HostShader {
-    packed_atlas_store_shader_with_digest(super::PACKED_PARTICLE_ATLAS_DIGESTS[0])
 }
 
 #[test]
