@@ -177,9 +177,8 @@ fn depth_matches_stencil(stencil: &View, depth: &View) -> bool {
 }
 
 thread_local! {
-    /// While a draw is prepared (`State::bind`, then its targets' states):
-    /// the depth target the draw only tests (0: none, or one it writes),
-    /// and whether a view its shaders read is of that same texture.
+    /// The read-only depth target of this bind (0: none), and whether
+    /// the bind made a shader view of that same texture readable.
     static TESTED_DEPTH: std::cell::Cell<(usize, bool)> =
         const { std::cell::Cell::new((0, false)) };
     /// While a stage's tables are walked (`State::tables`): whether that
@@ -189,6 +188,35 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+struct TestedDepth((usize, bool));
+
+impl TestedDepth {
+    fn begin(depth: usize, state: u32, compute: bool) -> Self {
+        let tested = if !compute && state == DEPTH_READ { depth } else { 0 };
+        Self(TESTED_DEPTH.replace((tested, false)))
+    }
+
+    fn read_state(resource: usize) -> u32 {
+        let (tested, _) = TESTED_DEPTH.get();
+        if tested != 0 && tested == resource {
+            TESTED_DEPTH.set((tested, true));
+            DEPTH_READ | SHADER_RESOURCE
+        } else {
+            SHADER_RESOURCE
+        }
+    }
+
+    fn sampled(&self) -> bool {
+        TESTED_DEPTH.get().1
+    }
+}
+
+impl Drop for TestedDepth {
+    fn drop(&mut self) {
+        TESTED_DEPTH.set(self.0);
+    }
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -1889,9 +1917,9 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        if !self.bind(list, p, false) {
+        let Some(sampled_depth) = self.bind(list, p, false) else {
             return false;
-        }
+        };
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -1947,8 +1975,7 @@ impl State {
             // put it out of the state those views need, and a move to it
             // and back for every such draw).
             let state = if self.depth_state == DEPTH_READ {
-                let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
+                if sampled_depth {
                     DEPTH_READ | SHADER_RESOURCE
                 } else {
                     DEPTH_READ
@@ -2019,9 +2046,14 @@ impl State {
     /// What draws and dispatches share: heaps, our root signature, the
     /// pipeline, and per stage the user data, root views and the
     /// descriptors its tables hold.
-    /// False if the draw or dispatch must not run: a root SRV it reads
-    /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+    /// Returns whether the read-only depth target was also read as a shader
+    /// resource. `None` drops a draw or dispatch whose resources cannot bind.
+    fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<bool> {
+        // Picked textures and the synchronous bake can read the tested
+        // depth target before the shader tables are bound. Give those
+        // reads the combined state too, on whichever list records them.
+        // Adapted from ProjectLeonida/mandy #2965 (16243cd6e).
+        let tested_depth = TestedDepth::begin(self.depth, self.depth_state, compute);
         let l = &list.list;
         static EARLY_DEPTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *EARLY_DEPTH.get_or_init(|| std::env::var_os("VICTORY_DEPTH_PLANE_EARLY").is_none_or(|v| v != "0")) {
@@ -2086,14 +2118,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -2125,7 +2149,7 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
-                return false;
+                return None;
             }
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
@@ -2146,7 +2170,7 @@ impl State {
                 };
                 let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
-                    return false;
+                    return None;
                 };
                 Some(ready)
             } else {
@@ -2249,7 +2273,7 @@ impl State {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
-                            return false;
+                            return None;
                         }
                         continue;
                     };
@@ -2261,7 +2285,7 @@ impl State {
                         });
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
-                            return false;
+                            return None;
                         }
                         continue;
                     }
@@ -2312,14 +2336,14 @@ impl State {
                     }
                 };
                 if !self.root_uav(list, address, param, compute, writes) {
-                    return false;
+                    return None;
                 }
             }
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
-        true
+        Some(tested_depth.sampled())
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -2661,7 +2685,7 @@ impl State {
             };
             for item in pending {
                 let (origin, index, handle, key) = (item.origin, item.index(), item.handle(), item.key());
-                if !host.slot_still_at(handle, key) {
+                if !host.pending_slot_is_current(&item) {
                     continue;
                 }
                 let Some(view) = crate::descriptor::view(handle) else {
@@ -3919,7 +3943,7 @@ impl State {
             crate::pipeline::note_why("a dispatch with a graphics pipeline".to_owned());
             return;
         }
-        if !self.bind(list, p, true) {
+        if self.bind(list, p, true).is_none() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why("dispatch resources could not be bound".to_owned());
@@ -5628,7 +5652,7 @@ impl State {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
                 MESH => self.prepare_for(list, false, true),
-                DISPATCH => self.bind(list, p, true),
+                DISPATCH => self.bind(list, p, true).is_some(),
                 _ => false,
             };
             if !ran {
@@ -5958,14 +5982,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             list.twin_use(*resource as This, false, false);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
-            let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
-                TESTED_DEPTH.set((tested, true));
-                DEPTH_READ | SHADER_RESOURCE
-            } else {
-                SHADER_RESOURCE
-            };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::ensure_state(list, *resource as This, TestedDepth::read_state(*resource));
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -6240,6 +6257,27 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tested_depth_carries_texture_reads_and_restores_the_previous_bind() {
+        use super::{DEPTH_READ, DEPTH_WRITE, SHADER_RESOURCE, TestedDepth};
+
+        let draw = TestedDepth::begin(17, DEPTH_READ, false);
+        assert_eq!(TestedDepth::read_state(19), SHADER_RESOURCE);
+        assert!(!draw.sampled());
+        assert_eq!(TestedDepth::read_state(17), DEPTH_READ | SHADER_RESOURCE);
+        assert!(draw.sampled());
+
+        for (state, compute, depth) in [(DEPTH_READ, true, 17), (DEPTH_WRITE, false, 17), (DEPTH_READ, false, 0)] {
+            let other = TestedDepth::begin(depth, state, compute);
+            assert_eq!(TestedDepth::read_state(17), SHADER_RESOURCE);
+            assert_eq!(TestedDepth::read_state(0), SHADER_RESOURCE);
+            assert!(!other.sampled());
+        }
+        assert!(draw.sampled());
+        drop(draw);
+        assert_eq!(TestedDepth::read_state(17), SHADER_RESOURCE);
+    }
+
     #[test]
     fn alias_texture_rechecks_are_bounded_and_keep_the_normal_check_due() {
         use super::{ALIAS_RECHECK_LIMIT, AtomicU64, RecheckLook, next_texture_recheck, reserve_alias_recheck};

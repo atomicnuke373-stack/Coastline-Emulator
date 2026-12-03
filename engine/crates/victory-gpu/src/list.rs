@@ -314,6 +314,20 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// `VICTORY_LIST_POOL_MOST` optionally lowers the completed host-list count
+/// ceiling. The byte ceiling and retirement rules still apply.
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| idle_capacity(std::env::var("VICTORY_LIST_POOL_MOST").ok().as_deref()))
+}
+
+#[cfg(windows)]
+fn idle_capacity(asked: Option<&str>) -> usize {
+    asked.and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(IDLE_MOST.0, |count| count.clamp(16, IDLE_MOST.0))
+}
+
 /// Cold lists retain the driver's allocator storage as well as our counted
 /// scratch bytes. Optional expiry leaves a small burst reserve and releases
 /// at most 64 per sweep, so a loading peak need not stay for the whole game.
@@ -494,7 +508,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|host| match host.new_list() {
+            Ok(list) => Some(list),
+            Err(error) => {
+                tracing::warn!(%error, "no host command list");
+                None
+            }
+        }),
     }
 }
 
@@ -512,6 +532,27 @@ fn take_for_submit(list: &mut List) -> Option<crate::host::HostList> {
     }
 }
 
+/// Keeps a closed host list for reuse once its work has finished, or when
+/// a private translator backing is discarded without submission.
+#[cfg(windows)]
+fn return_idle_host(host: crate::host::HostList) {
+    let limit = idle_most();
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit {
+        host.give_prelude();
+        return;
+    }
+    host.reset();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < limit && bytes <= IDLE_MOST.1.saturating_sub(idle.1) {
+        idle.0.push(Idle(host, bytes, crate::host::coarse_ms()));
+        idle.1 += bytes;
+        // Expiry is handled by trim_completed_lists on the cold worker.
+    }
+    // On overflow the guard goes before the parameter's driver objects.
+    drop(idle);
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -525,24 +566,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) {
-            continue;
-        }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude serves another list.
-            host.give_prelude();
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes, crate::host::coarse_ms()));
-            idle.1 += bytes;
-            // Expiry is handled by trim_completed_lists, including upstream's
-            // allocator-trim age, so it respects the bounded background path.
+        if ran.contains(&i) {
+            return_idle_host(host);
         }
     }
 }
@@ -821,17 +846,31 @@ fn new_list(
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
     if thin::on() {
-        let mut list = boxed(kind, pipeline, true);
+        let mut list = boxed(kind, pipeline, ListMode::Thin);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    object::hand_out(LIST, boxed(kind, pipeline, ListMode::Direct), iid, &LIST_IIDS, out)
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
-fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+#[derive(Clone, Copy)]
+enum ListMode {
+    Direct,
+    #[cfg(windows)]
+    Thin,
+    #[cfg(windows)]
+    LazyBack,
+}
+
+/// A list. A thin front never owns D3D12 backing, and a lazy translator
+/// back takes it only when the stream first resets it.
+fn boxed(kind: u32, pipeline: This, mode: ListMode) -> Box<List> {
+    #[cfg(windows)]
+    let thin = matches!(mode, ListMode::Thin);
     #[cfg(not(windows))]
-    let _ = thin;
+    let thin = false;
+    #[cfg(not(windows))]
+    let _ = mode;
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -852,15 +891,19 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: if matches!(mode, ListMode::Direct) {
+            crate::host::host().and_then(|h| match h.new_list() {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host command list");
+                    None
+                }
+            })
+        } else {
+            None
+        },
         #[cfg(windows)]
-        refill_on_reset: false,
+        refill_on_reset: matches!(mode, ListMode::LazyBack),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -915,10 +958,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
+    forget_waits(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -1396,8 +1436,8 @@ extern "system" fn copy_texture_region(
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
-        crate::texture::host_written(dst.resource);
         if same {
+            crate::texture::host_written(dst.resource);
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
@@ -1429,6 +1469,22 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        match copy_block_formats(list, &to_location, [x, y, z], &from, host_box) {
+            Ok(true) => {
+                crate::texture::host_written(dst.resource);
+                return;
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                #[cfg(feature = "diagnostics")]
+                crate::render_health::record(crate::render_health::Event::IncompatibleFormatCopy, 1);
+                static REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if (REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1).is_power_of_two() {
+                    tracing::warn!(reason, "cross-family block texture copy skipped");
+                }
+                return;
+            }
+        }
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -1441,9 +1497,106 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        crate::texture::host_written(dst.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// Carries block bytes through a buffer when the source and destination
+/// formats cannot share a D3D12 copy location. The guest uses the copy to
+/// reinterpret blocks, including BC3 as BC7.
+/// Adapted from HITMAN-V7 b8012aca with destination bounds checks.
+#[cfg(windows)]
+fn copy_block_formats(
+    list: &crate::host::HostList,
+    dst: &CopyLocation,
+    [x, y, z]: [u32; 3],
+    src: &CopyLocation,
+    source_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> Result<bool, &'static str> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+
+    if dst.kind != 0 || src.kind != 0 {
+        return Ok(false);
+    }
+    let to = dst.resource.cast_mut().cast();
+    let from = src.resource.cast_mut().cast();
+    // SAFETY: the caller replaced the guest handles with borrowed host resources.
+    let (Some(to), Some(from)) = (unsafe { ID3D12Resource::from_raw_borrowed(&to) },
+        unsafe { ID3D12Resource::from_raw_borrowed(&from) }) else { return Ok(false) };
+    // SAFETY: both host resources are live.
+    let (dst_desc, src_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
+    let (dst_format, src_format) = (dst_desc.Format.0 as u32, src_desc.Format.0 as u32);
+    let (Some((dst_bytes, 4)), Some((src_bytes, 4))) =
+        (crate::resource::element(dst_format), crate::resource::element(src_format))
+    else { return Ok(false) };
+    if crate::resource::family(dst_format) == crate::resource::family(src_format) {
+        return Ok(false);
+    }
+    if dst_bytes != src_bytes {
+        return Err("different block byte counts");
+    }
+    let mip_size = |desc: D3D12_RESOURCE_DESC, index: u32| {
+        let levels = u32::from(desc.MipLevels);
+        let slices = u32::from(desc.DepthOrArraySize);
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
+            || levels == 0 || index >= levels * slices
+        {
+            return None;
+        }
+        let shift = index % levels;
+        Some((u32::try_from(desc.Width.checked_shr(shift).unwrap_or(0)).ok()?.max(1),
+            desc.Height.checked_shr(shift).unwrap_or(0).max(1)))
+    };
+    let (Some((sw, sh)), Some((dw, dh))) = (mip_size(src_desc, src.footprint.offset as u32),
+        mip_size(dst_desc, dst.footprint.offset as u32)) else { return Err("unsupported texture subresource") };
+    // SAFETY: the optional source box was borrowed for this recording call.
+    let area = source_box.map(|area| unsafe { *area })
+        .unwrap_or(D3D12_BOX { right: sw, bottom: sh, back: 1, ..Default::default() });
+    let width = area.right.saturating_sub(area.left);
+    let height = area.bottom.saturating_sub(area.top);
+    let valid = |start: u32, end: u32, size: u32| {
+        start.is_multiple_of(4) && end > start && end <= size && (end.is_multiple_of(4) || end == size)
+    };
+    if area.front != 0 || area.back != 1 || z != 0
+        || !valid(area.left, area.right, sw) || !valid(area.top, area.bottom, sh)
+        || !valid(x, x.saturating_add(width), dw) || !valid(y, y.saturating_add(height), dh)
+    {
+        return Err("unaligned or out-of-bounds block copy region");
+    }
+
+    let blocks = width.div_ceil(4);
+    let rows = height.div_ceil(4);
+    let pitch = (u64::from(blocks) * src_bytes).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+    let Some(row_pitch) = u32::try_from(pitch).ok() else { return Err("row pitch overflow") };
+    let Some(buffer) = crate::host::host().and_then(|host| host.uav_buffer(pitch * u64::from(rows)))
+        else { return Err("no copy buffer") };
+    list.keep(&buffer);
+    let placed = |format| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: the list retains the resource through execution.
+        pResource: unsafe { std::mem::transmute_copy(&buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format, Width: blocks * 4, Height: rows * 4, Depth: 1, RowPitch: row_pitch,
+                },
+            },
+        },
+    };
+    // SAFETY: the textures already have the copy states. The buffer starts
+    // in COMMON and the first copy promotes it to COPY_DEST.
+    unsafe {
+        list.list.CopyTextureRegion(&placed(src_desc.Format), 0, 0, 0, std::ptr::from_ref(src).cast(), source_box);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.list.CopyTextureRegion(std::ptr::from_ref(dst).cast(), x, y, z, &placed(dst_desc.Format), None);
+    }
+    Ok(true)
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -2309,6 +2462,10 @@ impl ValueWait {
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
+fn forget_waits(this: This) {
+    VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(list, _)| list != this as usize);
+}
+
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
 /// between its queues this way (the title: the compute queue's
@@ -2645,6 +2802,143 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    /// Preserve the source bytes when staging a cross-family copy.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_between_block_formats_goes_through_a_buffer() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            assert!(
+                !std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_some_and(|v| v == "1"),
+                "required compressed copy fixture needs a D3D12 device"
+            );
+            eprintln!("no D3D12 device; block format copy test skipped");
+            return;
+        };
+        const LEVELS: u32 = 5; // 32x32 down to 2x2
+        let desc = |format| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: LEVELS as u16,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let make = |format| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: a valid texture description and a live output pointer.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc(format),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut texture,
+                )
+            }
+            .unwrap();
+            texture.unwrap()
+        };
+        let (bc3, bc7, other_bc3) =
+            (make(DXGI_FORMAT_BC3_TYPELESS), make(DXGI_FORMAT_BC7_TYPELESS), make(DXGI_FORMAT_BC3_UNORM));
+        let mut rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); LEVELS as usize];
+        let mut total = 0;
+        // SAFETY: a plain query writing LEVELS footprints.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &desc(DXGI_FORMAT_BC3_TYPELESS),
+                0,
+                LEVELS,
+                0,
+                Some(rows.as_mut_ptr()),
+                None,
+                None,
+                Some(&mut total),
+            );
+        }
+        let (upload, data) = host.upload_buffer(total).unwrap();
+        // SAFETY: `total` mapped bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, total as usize) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i * 7 + 3) as u8;
+        }
+        let sub = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        };
+        let placed = |buffer: &ID3D12Resource, row: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: row },
+        };
+        let ours = |texture: &ID3D12Resource, index: u32| {
+            // SAFETY: zeros are a valid location; the fields are set below.
+            let mut l: CopyLocation = unsafe { std::mem::zeroed() };
+            l.resource = windows::core::Interface::as_raw(texture).cast_const().cast();
+            l.footprint.offset = u64::from(index);
+            l
+        };
+        let list = host.new_list().unwrap();
+        let readback = host.read_back_buffer(total).unwrap();
+        // SAFETY: an open list; live textures and buffers in the states named.
+        unsafe {
+            for (i, row) in rows.iter().enumerate() {
+                list.list.CopyTextureRegion(&sub(&bc3, i as u32), 0, 0, 0, &placed(&upload, *row), None);
+            }
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &bc3,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let invalid = D3D12_BOX { left: 1, right: 8, bottom: 8, back: 1, ..Default::default() };
+            assert!(copy_block_formats(&list, &ours(&bc7, 0), [0; 3], &ours(&bc3, 0), Some(&invalid)).is_err());
+            for i in 0..LEVELS {
+                assert_eq!(copy_block_formats(&list, &ours(&bc7, i), [0; 3], &ours(&bc3, i), None), Ok(true), "level {i}");
+                // One family: not taken.
+                assert_eq!(copy_block_formats(&list, &ours(&other_bc3, i), [0; 3], &ours(&bc3, i), None), Ok(false));
+            }
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &bc7,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            for (i, row) in rows.iter().enumerate() {
+                // (Read back in the BC7 texture's own format.)
+                let mut row = *row;
+                row.Footprint.Format = DXGI_FORMAT_BC7_TYPELESS;
+                list.list.CopyTextureRegion(&placed(&readback, row), 0, 0, 0, &sub(&bc7, i as u32), None);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "the debug layer found an error");
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the card finished writing the read-back buffer.
+        let back = unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut mapped)).unwrap();
+            let back = std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize).to_vec();
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            back
+        };
+        for row in &rows {
+            let f = row.Footprint;
+            let line = (f.Width as usize).div_ceil(4) * 16;
+            for r in 0..(f.Height as usize).div_ceil(4) {
+                let at = row.Offset as usize + r * f.RowPitch as usize;
+                assert_eq!(&back[at..at + line], &bytes[at..at + line], "level {}x{} row {r}", f.Width, f.Height);
+            }
+        }
+        eprintln!("cross-family compressed copy verified {LEVELS} mip levels");
+    }
+
     #[cfg(windows)]
     #[test]
     fn translator_backs_refill_on_reset_and_keep_detached_work_alive() {
@@ -2652,10 +2946,10 @@ mod tests {
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
-        let mut back = boxed(0, null, false);
-        assert!(back.host.is_some());
-        back.refill_on_reset = true;
+        let back = boxed(0, null, ListMode::LazyBack);
+        assert!(back.host.is_none());
         let this: This = Box::into_raw(back).cast_const().cast();
+        assert_eq!(reset(this, allocator, null), S_OK);
         assert_eq!(close(this), S_OK);
         let (taken, order) = detach(&[this, this]);
         assert_eq!(taken.len(), 1);
@@ -2685,7 +2979,7 @@ mod tests {
     #[test]
     fn public_lists_still_get_an_immediate_empty_replacement() {
         if crate::host::host().is_none() { return; }
-        let this: This = Box::into_raw(boxed(0, std::ptr::null(), false)).cast_const().cast();
+        let this: This = Box::into_raw(boxed(0, std::ptr::null(), ListMode::Direct)).cast_const().cast();
         assert_eq!(close(this), S_OK);
         let (taken, _) = detach(&[this]);
         assert_eq!(taken.len(), 1);
@@ -2696,6 +2990,16 @@ mod tests {
         drop((taken, empty));
         // SAFETY: the private test Box was never handed out to COM.
         drop(unsafe { Box::from_raw(this.cast_mut().cast::<List>()) });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn completed_list_pool_accepts_a_lower_limit() {
+        assert_eq!(idle_capacity(None), 512);
+        assert_eq!(idle_capacity(Some("bad")), 512);
+        assert_eq!(idle_capacity(Some(" 192 ")), 192);
+        assert_eq!(idle_capacity(Some("0")), 16);
+        assert_eq!(idle_capacity(Some("4096")), 512);
     }
 
     #[cfg(windows)]

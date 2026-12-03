@@ -1,3 +1,19 @@
+COASTLINE PREVIEW 8 - 3 DECEMBER 2026
+
+- Prime a draw's read-only depth before reading shader-selected textures.
+  Restore the previous depth context on all exit paths.
+- Keep a newer texture visible when an older upload completes after
+  another view was published to its slot.
+- Stage same-size compressed blocks through a buffer for supported
+  cross-family texture copies, with bounds and layout checks.
+- Emit a separate DXIL signature name entry for each semantic element.
+  Large divergent shaders can use a graph-based post-dominator analysis.
+- Allocate the backing list for a lazy translator shell on its first reset.
+  Cap idle shells and allow tuning the completed host-list pool.
+- Remember stable unsupported shader translations in a matching context.
+  Throttle speculative texture staging under pressure without applying a
+  driver-error delay to required uploads.
+
 COASTLINE PREVIEW 7 - 2 DECEMBER 2026
 
 - Eligible same-list depth reads see the updated plane before the draw or

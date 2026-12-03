@@ -1,6 +1,7 @@
-COASTLINE EMULATOR — PREVIEW 7
+COASTLINE EMULATOR — PREVIEW 8
 
-This branch adds texture-refresh and shader-translation correctness fixes.
+This preview adds depth ordering, texture publication and shader-translation
+fixes. The translator source changed, so shader translations rebuild once.
 BUILD-INFO.txt and package-manifest.json identify the exact source and binaries
 in a generated experimental package. The validation/ directory contains the
 Windows test results. Hardware gameplay and visual parity still need testing.

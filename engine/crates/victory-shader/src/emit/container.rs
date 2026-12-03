@@ -230,20 +230,18 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             );
         }
     }
-    // Names of arbitrary semantics (system values use ""), then indices.
+    // The validator regenerates one name per arbitrary semantic element,
+    // even when several elements have the same name. System values use "".
+    // Adapted from ProjectLeonida/mandy #3178 (ef35d683e).
     let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
         let name = if e.kind == 0 {
-            let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
-            match find(&strings, &needle) {
-                Some(at) => at,
-                None => {
-                    strings.extend(&needle);
-                    strings.len() - needle.len()
-                }
-            }
+            let offset = strings.len();
+            strings.extend_from_slice(e.name.as_bytes());
+            strings.push(0);
+            offset
         } else {
             0
         };
@@ -300,10 +298,6 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     out
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The container: parts in order, hashed.
@@ -471,6 +465,51 @@ mod tests {
         assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
         assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
             .is_err());
+    }
+
+    #[test]
+    fn psv_repeats_a_semantic_name_for_each_element() {
+        let texcoord = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let next = SigElement { index: 1, row: Some(1), ..texcoord.clone() };
+        let position = SigElement { name: "SV_Position".into(), kind: 3, row: Some(2), ..texcoord.clone() };
+        let bytes = psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &[texcoord, next, position],
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let bindings = 4 + word(0);
+        assert_eq!(word(bindings), 0);
+        let strings = bindings + 4;
+        let names = &bytes[strings + 4..strings + 4 + word(strings)];
+        let indices = strings + 4 + names.len();
+        let elements = indices + 4 + 4 * word(indices);
+        assert_eq!(word(elements), 16);
+        let offset = |n: usize| word(elements + 4 + n * 16);
+        assert_eq!(offset(0), 1);
+        assert_eq!(offset(1), 1 + b"TEXCOORD\0".len());
+        for n in 0..2 {
+            assert_eq!(&names[offset(n)..offset(n) + b"TEXCOORD\0".len()], b"TEXCOORD\0");
+        }
+        assert_eq!(offset(2), 0);
     }
 
     #[test]

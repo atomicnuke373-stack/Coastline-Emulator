@@ -168,6 +168,8 @@ static WORK: Condvar = Condvar::new();
 /// Queued/translated recordings retain their own list until their last Arc
 /// goes. Submitted GPU work has already moved into Detached before that.
 static BACKS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// A burst reserve of private shells when the lazy backing path is active.
+const BACKS_CAP: usize = 512;
 
 /// Release a loading peak of unused translator lists. These are a separate
 /// pool from the completed host lists in list::IDLE and otherwise stay for
@@ -187,12 +189,9 @@ pub(crate) fn trim_idle() {
         tracing::info!(lists = gone.len(), idle_ms = age, "released cold unused translator lists");
     }
     for (back, _) in gone {
-        // SAFETY: the pool owned this private Box<List>. It is
-        // removed under the same lock back_list takes; no translator can
-        // acquire it now. Submitted host work has independent ownership.
-        // back_list uses Box::into_raw, not object::hand_out: this private
-        // object's COM reference count is zero, so Release would leak it.
-        drop(unsafe { Box::from_raw(back as *mut List) });
+        // SAFETY: removed under the same lock back_list takes. The pool
+        // transferred unique ownership, and submitted work is detached.
+        unsafe { reclaim_back(back, false) };
     }
 }
 
@@ -200,6 +199,34 @@ fn take_cold_backs(backs: &mut Vec<(usize, u64)>, now: u64, age: u64) -> Vec<(us
     let count = super::idle_trim_count(backs.len(), backs.iter().map(|v| v.1), now, age);
     backs.drain(..count).collect()
 }
+
+/// `back` is the unique pointer to a closed private shell from `back_list`.
+/// Recorded GPU work that reached a queue was taken out by detach.
+unsafe fn reclaim_back(back: usize, reuse_hosts: bool) {
+    // SAFETY: the caller owns this Box::into_raw pointer. Private backs
+    // never take a COM reference; Release does not destroy them.
+    let mut shell = unsafe { Box::from_raw(back as *mut List) };
+    super::forget_waits(back as This);
+    if reuse_hosts && super::pools() {
+        let host = shell.host.take();
+        let earlier = std::mem::take(&mut shell.earlier);
+        // Drop the never-submitted recording's state and uploads before
+        // making any of its host lists available to other recorders.
+        drop(shell);
+        for host in host.into_iter().chain(earlier.into_iter().map(|part| part.host)) {
+            super::return_idle_host(host);
+        }
+    }
+}
+
+fn keep_back(backs: &mut Vec<(usize, u64)>, back: usize, entered: u64, limit: usize) -> bool {
+    if backs.len() >= limit {
+        return false;
+    }
+    backs.push((back, entered));
+    true
+}
+
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -306,7 +333,13 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push((inner.back, crate::host::coarse_ms()));
+            let limit = if lazy_back() { BACKS_CAP } else { usize::MAX };
+            let kept = keep_back(&mut held(&BACKS), inner.back, crate::host::coarse_ms(), limit);
+            if !kept {
+                // SAFETY: the final Recording owner has its closed shell.
+                // Neither a queue nor another translator can still use it.
+                unsafe { reclaim_back(inner.back, true) };
+            }
         }
     }
 }
@@ -321,6 +354,11 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+fn lazy_back() -> bool {
+    static LAZY: OnceLock<bool> = OnceLock::new();
+    *LAZY.get_or_init(|| std::env::var_os("VICTORY_LAZY_BACK").is_some_and(|v| v == "1"))
+}
+
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
     if let Some((back, _)) = held(&BACKS).pop() {
@@ -328,12 +366,11 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    static LAZY: OnceLock<bool> = OnceLock::new();
-    let mut back = super::boxed(kind, std::ptr::null(), false);
     // Private backs only: every stream begins with Front::begin's RESET.
     // An old recording can be submitted again; with no new recording that
     // has no work, as with the previous empty replacement list.
-    back.refill_on_reset = *LAZY.get_or_init(|| std::env::var_os("VICTORY_LAZY_BACK").is_some_and(|v| v == "1"));
+    let mode = if lazy_back() { super::ListMode::LazyBack } else { super::ListMode::Direct };
+    let back = super::boxed(kind, std::ptr::null(), mode);
     let list: This = Box::into_raw(back).cast_const().cast();
     super::close(list);
     list
@@ -938,6 +975,34 @@ mod tests {
         assert_eq!(take_cold_backs(&mut backs, 20_000, 5_000).len(), 55);
         assert_eq!(backs.len(), 64);
         assert!(take_cold_backs(&mut backs, 30_000, 5_000).is_empty());
+    }
+
+    #[test]
+    fn overflow_backs_stay_out_of_the_shell_pool() {
+        let mut backs = Vec::new();
+        assert!(keep_back(&mut backs, 1, 100, 2));
+        assert!(keep_back(&mut backs, 2, 200, 2));
+        assert!(!keep_back(&mut backs, 3, 300, 2));
+        assert_eq!(backs.pop(), Some((2, 200)));
+        assert!(keep_back(&mut backs, 3, 400, 2));
+        assert_eq!(backs, [(1, 100), (3, 400)]);
+    }
+
+    #[test]
+    fn reclaimed_back_clears_waits_at_its_address() {
+        let shell = || Box::into_raw(boxed(0, std::ptr::null(), ListMode::LazyBack)) as usize;
+        let (retired, other) = (shell(), shell());
+        let wait = ValueWait { address: u64::MAX, comparison: 8, reference: 0, wide: false };
+        held(&VALUE_WAITS).extend([(retired, wait), (other, wait)]);
+        // SAFETY: both pointers are uniquely owned private boxes with no host work.
+        unsafe { reclaim_back(retired, false) };
+        {
+            let waits = held(&VALUE_WAITS);
+            let listed = |back| waits.iter().any(|&(list, recorded)| list == back && recorded.address == wait.address);
+            assert!(!listed(retired));
+            assert!(listed(other));
+        }
+        unsafe { reclaim_back(other, false) };
     }
 
     /// Every method of the tables that records is written down too: what is

@@ -92,6 +92,7 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
+    revisions: Vec<std::sync::atomic::AtomicU32>,
     locks: [Mutex<()>; Self::LOCKS],
 }
 
@@ -101,7 +102,8 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        let revisions = (0..count).map(|_| Default::default()).collect();
+        Made { keys, revisions, locks: [const { Mutex::new(()) }; Self::LOCKS] }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
@@ -116,8 +118,18 @@ impl Made {
     /// Under the slot's lock.
     fn set(&self, index: u32, key: u64) {
         if let Some(k) = self.keys.get(index as usize) {
+            use std::sync::atomic::Ordering::Relaxed;
+            if k.load(Relaxed) != key {
+                let revision = &self.revisions[index as usize];
+                revision.store(revision.load(Relaxed).wrapping_add(1), Relaxed);
+            }
             k.store(key, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Under the slot's lock. Identical keys can be published more than once.
+    fn revision(&self, index: u32) -> u32 {
+        self.revisions[index as usize].load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -323,6 +335,9 @@ struct Flip {
     index: u32,
     handle: u64,
     key: u64,
+    /// The visible slot revision at scheduling. A newer publication can have
+    /// won by the time this upload arrives even if the guest reused this key.
+    revision: u32,
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
@@ -365,7 +380,7 @@ pub(crate) fn show_new_later() -> bool {
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record. (A slot
 /// held back is held once, not again at each draw that reads it.)
-static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
+static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64, u32)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Slots held back by [`show_new_later`] since the start.
@@ -2978,33 +2993,37 @@ impl HostHeap {
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
     pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
-        self.flip(list, index, handle, key, None);
+        if index < self.count {
+            let revision = {
+                let _held = self.made.lock(index);
+                self.made.revision(index)
+            };
+            self.flip(list, index, handle, key, revision, None);
+        }
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
-        if self.show_later(index, handle, key) {
-            self.flip(list, index, handle, key, Some(crate::frame::current()));
+        if let Some(revision) = self.show_later(index, handle, key) {
+            self.flip(list, index, handle, key, revision, Some(crate::frame::current()));
         }
     }
 
     /// What slot `index` shows until the uploaded record `key` is shown.
     /// A changed record leaves the slot and its pending work alone.
-    fn show_later(&self, index: u32, handle: u64, key: u64) -> bool {
+    fn show_later(&self, index: u32, handle: u64, key: u64) -> Option<u32> {
         use std::sync::atomic::Ordering::Relaxed;
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
-            return false;
+            return None;
         };
-        let stale = {
+        let (stale, revision) = {
             let _made = self.made.lock(index);
-            let Some(shown) = self.made.get(index) else {
-                return false;
-            };
+            let shown = self.made.get(index)?;
             if shown == key || record_key(handle) != key {
-                return false;
+                return None;
             }
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
@@ -3024,22 +3043,22 @@ impl HostHeap {
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.keep(index, kept);
             }
-            stale
+            (stale, self.made.revision(index))
         };
         self.unmake_stale(index, stale);
-        true
+        Some(revision)
     }
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
     pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
-        if !self.show_later(index, handle, key) {
+        let Some(revision) = self.show_later(index, handle, key) else {
             return;
-        }
+        };
         let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
+            let flip = Flip { after: 0, heap, index, handle, key, revision, late };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -3063,7 +3082,7 @@ impl HostHeap {
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, revision: u32, late: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let heap = std::ptr::from_ref(self) as usize;
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
@@ -3073,7 +3092,7 @@ impl HostHeap {
             pending.push(PendingListFlip {
                 id,
                 origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
+                flip: Flip { after: 0, heap, index, handle, key, revision, late },
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
@@ -3150,8 +3169,13 @@ impl HostHeap {
     }
 
     /// Whether title descriptor slot `handle` still holds record `key`.
-    pub(crate) fn slot_still_at(&self, handle: u64, key: u64) -> bool {
-        key != 0 && record_key(handle) == key
+    pub(crate) fn pending_slot_is_current(&self, item: &PendingListFlip) -> bool {
+        let f = &item.flip;
+        if f.index >= self.count || f.key == 0 {
+            return false;
+        }
+        let _made = self.made.lock(f.index);
+        self.made.revision(f.index) == f.revision && record_key(f.handle) == f.key
     }
 
     /// Reads one record for both preparing an upload and publishing its view.
@@ -3220,7 +3244,7 @@ impl HostHeap {
             let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.is_empty() {
                 for f in &ready {
-                    pending.remove(&(f.heap, f.index, f.key));
+                    pending.remove(&(f.heap, f.index, f.key, f.revision));
                 }
             }
         }
@@ -3233,6 +3257,17 @@ impl HostHeap {
                 continue;
             };
             if shown == f.key {
+                continue;
+            }
+            if self.made.revision(f.index) != f.revision {
+                // Another publication overtook this one. If its key matches
+                // the guest again, let a new upload resolve the current write.
+                if f.key != 0 && record_key(f.handle) == f.key {
+                    let frame = crate::frame::current();
+                    self.queue(super::queue_site::MADE_DUE).changed(f.index, frame, frame.saturating_add(1));
+                }
+                FLIPPED[1].fetch_add(1, Relaxed);
+                LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
@@ -4269,19 +4304,20 @@ impl HostHeap {
                 && is_texture_view(&view)
                 && let Some(after) = texture_publication_after(&view)
             {
-                // Asked again (each draw that reads the slot, each pass)
-                // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
-                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
-                }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
                     kin => kin.kept(keep_shown()),
                 });
+                // Deduplicate only a request for the same visible revision.
+                // Replacing a visible view with neutral advances it once.
+                let revision = self.made.revision(index).wrapping_add(u32::from(shown != 0 && !kept));
+                let own = (std::ptr::from_ref(self) as usize, index, key, revision);
+                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
+                }
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -4293,7 +4329,7 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
+                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, revision, late };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
@@ -7592,6 +7628,119 @@ mod bake_flip_tests {
     }
 
     #[test]
+    #[ignore = "requires a D3D12 device, VICTORY_TEXTURE_POOL=1 and VICTORY_SHOW_NEW_LATER=1"]
+    fn stale_texture_publication_rejects_a_to_b_to_a_rewrite() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, release};
+        use crate::object::{S_OK, This};
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+
+        assert!(crate::pool::on() && show_new_later());
+        let device = host().expect("required D3D12 device");
+        let heap = HostHeap::new(false, 1).expect("host view heap");
+        let extended = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let title = TitleHeap(raw);
+        // Leave the title heap's host cell unset. Only the explicit test
+        // calls can publish its guest records into the independent heap.
+        let index = 0;
+        let handle = crate::descriptor::heap(title.0).handle(index).expect("registered title slot");
+
+        const TEXTURE_BYTES: usize = 64 * 64 * 4;
+        // SAFETY: private mapped storage for two textures. Retain the memory
+        // for the placed-resource cache until this isolated process exits.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), 2 * TEXTURE_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!memory.is_null());
+        // SAFETY: both complete texture spans are committed and private.
+        unsafe {
+            std::ptr::write_bytes(memory, 0x2d, TEXTURE_BYTES);
+            std::ptr::write_bytes(memory.add(TEXTURE_BYTES), 0xab, TEXTURE_BYTES);
+        }
+        let placed = |address: u64| {
+            let mut desc = [0; 16];
+            (desc[0], desc[1], desc[2], desc[5]) = (28, 4, 5768, 1);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 1, 0, 0], desc)
+        };
+        let a = placed(memory as u64);
+        let b = placed(memory.wrapping_add(TEXTURE_BYTES) as u64);
+        let (a_resource, a_copy) = shader_copy(&a, true).expect("host texture A");
+        let (b_resource, b_copy) = shader_copy(&b, true).expect("host texture B");
+        assert!(a_copy.pooled && b_copy.pooled);
+        assert_ne!(a_copy.texture.as_raw(), b_copy.texture.as_raw());
+
+        crate::descriptor::record(handle, a.clone());
+        let (_, key_a1) = heap.prepare_texture_slot(index, handle).expect("first A request");
+        let upload_a1 = device.new_list().expect("A1 upload list");
+        crate::texture::upload_from(&upload_a1, a_resource, 0);
+        heap.texture_slot_flip(&upload_a1, index, handle, key_a1);
+        let delayed_id = {
+            let origin = (std::ptr::from_ref(&upload_a1) as usize, upload_a1.epoch());
+            let owner = std::ptr::from_ref(&heap) as usize;
+            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.iter().find(|p| p.origin == origin && p.flip.heap == owner && p.flip.index == index)
+                .expect("A1 publication ticket").id
+        };
+        // Hold only the publication. Its real GPU upload still runs.
+        let delayed = take_pending_list_flip(delayed_id).expect("take A1 publication ticket");
+        assert_eq!(delayed.key, key_a1);
+        upload_a1.close();
+        device.execute_sync_internal(&upload_a1);
+        assert_eq!(a_copy.upload_wait(crate::host::submissions().1), None);
+
+        crate::descriptor::record(handle, b);
+        let (_, key_b) = heap.prepare_texture_slot(index, handle).expect("B request");
+        assert_ne!(key_a1, key_b);
+        let upload_b = device.new_list().expect("B upload list");
+        crate::texture::upload_from(&upload_b, b_resource, 0);
+        upload_b.close();
+        device.execute_sync_internal(&upload_b);
+        assert_eq!(b_copy.upload_wait(crate::host::submissions().1), None);
+        assert!(heap.publish_uploaded_slot(index, handle, key_b));
+        assert_eq!(heap.made.get(index), Some(key_b));
+        assert!(heap.kept_in(index).is_some_and(|r| r.as_raw() == b_copy.texture.as_raw()));
+
+        // SAFETY: this is our committed A span. Its first GPU copy completed.
+        unsafe { std::ptr::write_bytes(memory, 0x5c, TEXTURE_BYTES) };
+        crate::descriptor::record(handle, a);
+        let (_, key_a2) = heap.prepare_texture_slot(index, handle).expect("second A request");
+        assert_eq!(key_a2, key_a1, "the same view reuses A's encoded key");
+        // A2 was requested after B, but has yet to upload. Deliver the
+        // completed A1 publication behind B to force the stale ordering.
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(delayed);
+        let published = heap.texture_slots_flip();
+        assert_eq!(
+            (published, heap.made.get(index)),
+            (0, Some(key_b)),
+            "A1 publication displaced B before A2 uploaded (A key {key_a1:#x}, B key {key_b:#x})",
+        );
+        assert!(heap.kept_in(index).is_some_and(|r| r.as_raw() == b_copy.texture.as_raw()));
+
+        let upload_a2 = device.new_list().expect("A2 upload list");
+        crate::texture::upload_from(&upload_a2, a_resource, 0);
+        heap.texture_slot_flip(&upload_a2, index, handle, key_a2);
+        upload_a2.close();
+        device.execute_sync_internal(&upload_a2);
+        assert_eq!(heap.texture_slots_flip(), 1);
+        assert_eq!(heap.made.get(index), Some(key_a2));
+        assert!(heap.kept_in(index).is_some_and(|r| r.as_raw() == a_copy.texture.as_raw()));
+    }
+
+    #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
         let heap = 0xdead_beefusize;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7601,12 +7750,12 @@ mod bake_flip_tests {
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, revision: 0, late: Some(1) },
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, revision: 0, late: Some(1) },
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -7628,7 +7777,7 @@ mod bake_flip_tests {
                 pending.push(PendingListFlip {
                     id,
                     origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, revision: 0, late: Some(1) },
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);

@@ -508,7 +508,35 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (bitsets; a virtual exit after every End)
+    let branches: Vec<_> = st.exits.iter().enumerate().filter_map(|(d, exit)| {
+        let LaneExit::Branch { when, .. } = *exit else { return None };
+        // A branch each host wave takes for itself separates the halves of a console wave.
+        let uniform = st.wide.contains(&d) && !st.host_wide.contains(&d) && !group
+            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
+        (!uniform).then_some(d)
+    }).collect();
+    if branches.is_empty() {
+        return Some(Vec::new());
+    }
+
+    // The bitsets are inexpensive on small graphs. In large shaders, they
+    // allocate a row per block and intersect whole rows on every pass.
+    const GRAPH_POSTDOM_MIN: usize = 128;
+    if n < GRAPH_POSTDOM_MIN {
+        let pdom = post_dominators_bits(&succ);
+        Some(branch_regions(&succ, &branches, loops, |candidate, node| {
+            pdom[node][candidate / 64] >> (candidate % 64) & 1 == 1
+        }))
+    } else {
+        let pdom = PostDominators::new(&succ);
+        Some(branch_regions(&succ, &branches, loops, |candidate, node| {
+            pdom.contains(candidate, node)
+        }))
+    }
+}
+
+fn post_dominators_bits(succ: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    let n = succ.len();
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
     let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
@@ -532,20 +560,125 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
             }
         }
     }
-    let mut regions = Vec::new();
-    for (d, e) in st.exits.iter().enumerate() {
-        let LaneExit::Branch { when, .. } = *e else { continue };
-        // (a branch each host wave takes for itself separates the halves of a console wave)
-        if st.wide.contains(&d) && !st.host_wide.contains(&d) && !group
-            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
-        {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
+    pdom
+}
+
+/// Immediate post-dominators using the Cooper-Harvey-Kennedy dominator
+/// algorithm on the reversed graph, as in MiniVI #372. Euler intervals
+/// answer the same queries as [`post_dominators_bits`] with linear storage.
+struct PostDominators(Vec<std::ops::Range<usize>>);
+
+impl PostDominators {
+    const UNREACHABLE: usize = usize::MAX;
+
+    fn new(succ: &[Vec<usize>]) -> Self {
+        let exit = succ.len();
+        let mut incoming = vec![Vec::new(); exit + 1];
+        for (node, edges) in succ.iter().enumerate() {
+            if edges.is_empty() {
+                incoming[exit].push(node);
+            }
+            for &target in edges {
+                incoming[target].push(node);
+            }
         }
+
+        let mut order = Vec::with_capacity(exit + 1);
+        let mut rank = vec![Self::UNREACHABLE; exit + 1];
+        let mut stack = vec![(exit, 0)];
+        rank[exit] = 0;
+        while let Some((node, next)) = stack.last_mut() {
+            let node = *node;
+            if let Some(&pred) = incoming[node].get(*next) {
+                *next += 1;
+                if rank[pred] == Self::UNREACHABLE {
+                    rank[pred] = 0;
+                    stack.push((pred, 0));
+                }
+            } else {
+                order.push(node);
+                stack.pop();
+            }
+        }
+        for (index, &node) in order.iter().enumerate() {
+            rank[node] = index;
+        }
+
+        let mut parent = vec![Self::UNREACHABLE; exit + 1];
+        parent[exit] = exit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &node in order.iter().rev().skip(1) {
+                let next = if succ[node].is_empty() {
+                    exit
+                } else {
+                    let mut known = succ[node].iter().copied().filter(|&s| parent[s] != Self::UNREACHABLE);
+                    let Some(first) = known.next() else { continue };
+                    known.fold(first, |mut a, mut b| {
+                        while a != b {
+                            if rank[a] < rank[b] {
+                                a = parent[a];
+                            } else {
+                                b = parent[b];
+                            }
+                        }
+                        a
+                    })
+                };
+                if parent[node] != next {
+                    parent[node] = next;
+                    changed = true;
+                }
+            }
+        }
+
+        // Reuse the reverse edges' vectors for the post-dominator tree.
+        for edges in &mut incoming {
+            edges.clear();
+        }
+        for &node in order.iter().rev().skip(1) {
+            incoming[parent[node]].push(node);
+        }
+        let mut intervals = vec![Self::UNREACHABLE..Self::UNREACHABLE; exit + 1];
+        intervals[exit].start = 0;
+        let mut time = 1;
+        stack.push((exit, 0));
+        while let Some((node, next)) = stack.last_mut() {
+            let node = *node;
+            if let Some(&child) = incoming[node].get(*next) {
+                *next += 1;
+                intervals[child].start = time;
+                time += 1;
+                stack.push((child, 0));
+            } else {
+                intervals[node].end = time;
+                stack.pop();
+            }
+        }
+        intervals.pop();
+        Self(intervals)
+    }
+
+    fn contains(&self, candidate: usize, node: usize) -> bool {
+        let start = self.0[node].start;
+        // Blocks with no terminating path have the full bitset in the old
+        // calculation. Preserve that even if other blocks have an exit.
+        start == Self::UNREACHABLE || self.0[candidate].contains(&start)
+    }
+}
+
+fn branch_regions(
+    succ: &[Vec<usize>], branches: &[usize], loops: bool, post_dominates: impl Fn(usize, usize) -> bool,
+) -> Vec<(usize, Vec<bool>)> {
+    let mut regions = Vec::with_capacity(branches.len());
+    let mut stack = Vec::new();
+    for &d in branches {
         // blocks reachable from the lane branch that do not post-dominate it
-        let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
+        let mut seen = vec![false; succ.len()];
+        stack.extend(&succ[d]);
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
+            if seen[b] || post_dominates(b, d) && !(loops && b == d) {
                 continue;
             }
             seen[b] = true;
@@ -553,7 +686,7 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
         }
         regions.push((d, seen));
     }
-    Some(regions)
+    regions
 }
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
@@ -13710,6 +13843,70 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn check_post_dominators(succ: &[Vec<usize>]) {
+        let bits = super::post_dominators_bits(succ);
+        let in_bits = |candidate: usize, node: usize| bits[node][candidate / 64] >> (candidate % 64) & 1 == 1;
+        let graph = super::PostDominators::new(succ);
+        for node in 0..succ.len() {
+            for candidate in 0..succ.len() {
+                assert_eq!(graph.contains(candidate, node), in_bits(candidate, node), "{candidate} post-dominates {node} in {succ:?}");
+            }
+        }
+        let branches: Vec<_> = (0..succ.len()).filter(|&node| succ[node].len() == 2).collect();
+        for loops in [false, true] {
+            assert_eq!(
+                super::branch_regions(succ, &branches, loops, |candidate, node| graph.contains(candidate, node)),
+                super::branch_regions(succ, &branches, loops, in_bits),
+            );
+        }
+    }
+
+    #[test]
+    fn lane_post_dominators_match_bitsets_on_every_small_graph() {
+        check_post_dominators(&[]);
+        for n in 1..=3 {
+            let mut edges = vec![Vec::new()];
+            for a in 0..n {
+                edges.push(vec![a]);
+                edges.extend((0..n).map(|b| vec![a, b]));
+            }
+            // Includes duplicate branch edges, loops with and without exits,
+            // multiple exits, irreducible cycles and disconnected blocks.
+            for mut code in 0..edges.len().pow(n as u32) {
+                let succ: Vec<_> = (0..n).map(|_| {
+                    let i = code % edges.len();
+                    code /= edges.len();
+                    edges[i].clone()
+                }).collect();
+                check_post_dominators(&succ);
+            }
+        }
+    }
+
+    #[test]
+    fn lane_post_dominators_match_bitsets_on_large_graph() {
+        let mut succ = vec![Vec::new(); 388];
+        for node in (0..384).step_by(4) {
+            succ[node] = vec![node + 1, node + 2];
+            succ[node + 1] = vec![node + 3];
+            succ[node + 2] = vec![node + 3, node];
+            succ[node + 3] = if node == 380 { vec![384, 385] } else { vec![node + 4] };
+        }
+        succ[382].push(386);
+        succ[386].push(387);
+        succ[387].push(386);
+        check_post_dominators(&succ);
+    }
+
+    #[test]
+    fn lane_post_dominators_keep_pair_meetings_loop_exception() {
+        let succ = vec![vec![0, 1], vec![]];
+        let graph = super::PostDominators::new(&succ);
+        let region = |loops| super::branch_regions(&succ, &[0], loops, |candidate, node| graph.contains(candidate, node));
+        assert_eq!(region(false), [(0, vec![false, false])]);
+        assert_eq!(region(true), [(0, vec![true, false])]);
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
