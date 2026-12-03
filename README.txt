@@ -1,4 +1,8 @@
-COASTLINE EMULATOR — PREVIEW 13
+COASTLINE EMULATOR — PREVIEW 14
+
+The renderer preserves packed lighting writes across the audited passes.
+First-time texture uploads keep moving during retries, and draws waiting
+on a new pipeline take priority over speculative preparation.
 
 FinalGather uses two bounded dispatches on NVIDIA and Intel when a 1440p
 tile list exceeds the host dispatch limit. The first gather pass initializes

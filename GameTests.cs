@@ -119,6 +119,7 @@ namespace Coastline
                         if (createDirectories) Directory.CreateDirectory(pictures);
                         env["VICTORY_CAPTURE"] = pictures;
                         env["VICTORY_CAPTURE_ON_DEMAND"] = "1";
+                        env["COASTLINE_CAPTURE_NATIVE"] = "1";
                     }
                 }
                 else if (key == "PopWatch")

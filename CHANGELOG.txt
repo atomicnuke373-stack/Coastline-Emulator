@@ -1,3 +1,14 @@
+COASTLINE PREVIEW 14 - 3 DECEMBER 2026
+
+- Preserve packed RGB9E5 writes in the audited lighting, reflection, sky,
+  water, and frame-history shaders. When a shader selects between a packed
+  and a floating-point target, the translated write follows that choice.
+- Give first-time texture uploads regular turns during a backlog of retries.
+- At the pipeline compile gate, give work requested by draws precedence over
+  speculative preparation. Substantial repeated waits qualify for promotion
+  when a previous draw already used part of the frame's wait budget.
+- Save full-size F10 screenshots when screenshots are enabled in Game tests.
+
 COASTLINE PREVIEW 13 - 3 DECEMBER 2026
 
 - Preserve packed particle lighting in both particle atlas shaders. The
