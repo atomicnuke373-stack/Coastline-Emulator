@@ -14,9 +14,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "diagnostics")]
-pub(crate) fn request() {
+pub(crate) fn request() -> bool {
     if folder().is_some() {
         REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
     }
 }
 

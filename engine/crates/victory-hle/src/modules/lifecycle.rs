@@ -364,6 +364,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN)
+        && wparam == usize::from(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F10)
+        && lparam & (1 << 30) == 0
+        && victory_gpu::request_screenshot()
+    {
+        return 0;
+    }
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && super::gameinput::mnk::enabled()

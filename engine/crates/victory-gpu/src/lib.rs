@@ -52,6 +52,14 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Requests one frame when the game window receives its screenshot hotkey.
+#[cfg(windows)]
+pub fn request_screenshot() -> bool {
+    #[cfg(feature = "diagnostics")]
+    { capture::request() }
+    #[cfg(not(feature = "diagnostics"))]
+    { false }
+}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

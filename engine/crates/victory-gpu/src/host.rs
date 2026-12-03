@@ -11536,6 +11536,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
+        && wparam.0 == usize::from(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F10)
+        && lparam.0 & (1 << 30) == 0
+        && crate::request_screenshot()
+    {
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
