@@ -136,10 +136,9 @@ impl Made {
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) struct HostHeap {
-    /// Identity of this host heap instance, checked by [`release`] so a stale
-    /// list resetting after a title heap was replaced at the same address does
-    /// not free slots belonging to the new heap.
-    id: u64,
+    /// The identity shared by dynamic-slot releases and upload publications.
+    /// Neither can act on a replacement heap at the old address.
+    publications: std::sync::Arc<PublicationOwner>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -329,9 +328,9 @@ static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 struct Flip {
     /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
+    /// The heap's instance ID, the slot, where its record is and which
     /// record it was.
-    heap: usize,
+    heap: u64,
     index: u32,
     handle: u64,
     key: u64,
@@ -380,7 +379,7 @@ pub(crate) fn show_new_later() -> bool {
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record. (A slot
 /// held back is held once, not again at each draw that reads it.)
-static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64, u32)>>> =
+static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u32, u64, u32)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Slots held back by [`show_new_later`] since the start.
@@ -585,6 +584,68 @@ impl PendingListFlip {
 static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A callback may outlive its heap. Hold this small token rather than the
+/// heap or any upload resource retained by the list or copy worker.
+pub(super) struct PublicationOwner {
+    id: u64,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl PublicationOwner {
+    fn new() -> Self {
+        Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), retired: Default::default() }
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn live(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, flip: Flip) -> bool {
+        debug_assert_eq!(flip.heap, self.id);
+        let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.live() {
+            return false;
+        }
+        flips.push(flip);
+        true
+    }
+
+    fn retire(&self) {
+        if !self.live() {
+            return;
+        }
+        // Serialize retirement with a callback that already took its
+        // deferred flip. It either queues before this purge or observes a
+        // retired heap. The upload's fence ownership is independent.
+        {
+            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            if self.retired.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            flips.retain(|f| f.heap != self.id);
+        }
+        {
+            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|p| p.flip.heap != self.id);
+            PENDING_LIST_COUNT.store(pending.len(), Ordering::Release);
+        }
+        NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|entry| entry.0 != self.id);
+        super::forget_waiting_heap(self.id);
+    }
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        // Adapted from Androtim/MiniVI 3c0d9247. On retire, only heap-local
+        // publication work is cancelled. Copy submissions are untouched.
+        self.retire_publications();
+    }
+}
 
 fn take_pending_list_flip(id: u64) -> Option<Flip> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -2251,7 +2312,7 @@ impl HostHeap {
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            publications: std::sync::Arc::new(PublicationOwner::new()),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -3055,11 +3116,12 @@ impl HostHeap {
         let Some(revision) = self.show_later(index, handle, key) else {
             return;
         };
-        let heap = std::ptr::from_ref(self) as usize;
+        let owner = self.publications.clone();
+        let heap = owner.id();
         let late = Some(crate::frame::current());
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, revision, late };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            owner.enqueue(flip);
         });
     }
 
@@ -3084,7 +3146,8 @@ impl HostHeap {
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, revision: u32, late: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let heap = std::ptr::from_ref(self) as usize;
+        let owner = self.publications.clone();
+        let heap = owner.id();
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -3116,7 +3179,7 @@ impl HostHeap {
                 return;
             };
             flip.after = crate::host::submissions().0;
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            owner.enqueue(flip);
         });
     }
 
@@ -3124,7 +3187,7 @@ impl HostHeap {
     /// settling in-flight GPU submissions before exposing real textures to a
     /// one-shot decoration bake draw.
     pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
-        let own = std::ptr::from_ref(self) as usize;
+        let own = self.id();
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3150,7 +3213,7 @@ impl HostHeap {
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let own = std::ptr::from_ref(self) as usize;
+        let own = self.id();
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
             pending.drain(..).partition(|p| p.flip.heap == own);
@@ -3163,6 +3226,9 @@ impl HostHeap {
     /// [`HostHeap::take_pending_list_flips`] so its originating command list
     /// still flips it out of `neutral()` once submitted.
     pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
+        if item.flip.heap != self.id() {
+            return;
+        }
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         pending.push(item);
         PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -3171,7 +3237,7 @@ impl HostHeap {
     /// Whether title descriptor slot `handle` still holds record `key`.
     pub(crate) fn pending_slot_is_current(&self, item: &PendingListFlip) -> bool {
         let f = &item.flip;
-        if f.index >= self.count || f.key == 0 {
+        if f.heap != self.id() || f.index >= self.count || f.key == 0 {
             return false;
         }
         let _made = self.made.lock(f.index);
@@ -3233,7 +3299,7 @@ impl HostHeap {
             if flips.is_empty() {
                 return 0;
             }
-            let own = std::ptr::from_ref(self) as usize;
+            let own = self.id();
             let (ready, wait): (Vec<Flip>, Vec<Flip>) =
                 flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
             *flips = wait;
@@ -3714,7 +3780,15 @@ impl HostHeap {
 
     /// Identity of this host heap instance (see [`release`]).
     pub(crate) fn id(&self) -> u64 {
-        self.id
+        self.publications.id()
+    }
+
+    pub(super) fn publication_owner(&self) -> &std::sync::Arc<PublicationOwner> {
+        &self.publications
+    }
+
+    pub(super) fn retire_publications(&self) {
+        self.publications.retire();
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -3722,7 +3796,7 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        if id != self.id {
+        if id != self.id() {
             return;
         }
         let Some(at) = first.checked_sub(self.count) else {
@@ -4286,7 +4360,7 @@ impl HostHeap {
             // here when a draw reads the slot through a table.
             let waiting = if for_draw { None } else { view.waiting_texture() };
             if let Some(texture) = waiting {
-                super::wait_for(texture, handle);
+                super::wait_for(texture, &self.publications, handle);
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
@@ -4339,7 +4413,7 @@ impl HostHeap {
                 // Deduplicate only a request for the same visible revision.
                 // Replacing a visible view with neutral advances it once.
                 let revision = self.made.revision(index).wrapping_add(u32::from(shown != 0 && !kept));
-                let own = (std::ptr::from_ref(self) as usize, index, key, revision);
+                let own = (self.id(), index, key, revision);
                 if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
@@ -4356,8 +4430,8 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, revision, late };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                let flip = Flip { after, heap: self.id(), index, handle, key, revision, late };
+                self.publications.enqueue(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
@@ -7624,6 +7698,142 @@ mod bake_flip_tests {
     use super::*;
 
     #[test]
+    fn retiring_heap_rejects_late_callbacks_and_preserves_replacement_work() {
+        let old = PublicationOwner::new();
+        let new = PublicationOwner::new();
+        assert_ne!(old.id(), new.id());
+        // The same guest address, slot, record and revision for two heap
+        // instances. Only the instance ID can identify the old work.
+        let (handle, key, revision) = (0x10_0000, 77, 4);
+        let resource = usize::MAX - old.id() as usize;
+        let flip = |owner: &PublicationOwner| Flip {
+            after: 50, heap: owner.id(), index: 0, handle, key, revision, late: Some(30),
+        };
+        let ticket = |owner: &PublicationOwner| PendingListFlip {
+            id: NEXT_PENDING_FLIP.fetch_add(1, Ordering::Relaxed),
+            origin: (1, 2),
+            flip: flip(owner),
+        };
+        let (taken, queued, replacement) = (ticket(&old), ticket(&old), ticket(&new));
+        let (taken_id, queued_id, replacement_id) = (taken.id, queued.id, replacement.id);
+        {
+            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend([taken, queued, replacement]);
+            PENDING_LIST_COUNT.store(pending.len(), Ordering::Release);
+        }
+        assert!(old.enqueue(flip(&old)));
+        assert!(new.enqueue(flip(&new)));
+        let old_mark = (old.id(), 0, key, revision);
+        let new_mark = (new.id(), 0, key, revision);
+        {
+            let mut marks = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            marks.extend([old_mark, new_mark]);
+        }
+        assert_eq!(super::super::note_waiting(resource, &old, handle), Some(1));
+        assert_eq!(super::super::note_waiting(resource, &new, handle), Some(2));
+
+        // The list callback has taken its entry but has not yet acquired
+        // the publication queue. Force retirement in that race window.
+        let late = take_pending_list_flip(taken_id).expect("callback took its ticket");
+        old.retire();
+        assert!(!old.enqueue(late));
+        // The background-copy callback follows the same enqueue path.
+        assert!(!old.enqueue(flip(&old)));
+        assert_eq!(super::super::note_waiting(resource, &old, handle), None);
+        assert!(take_pending_list_flip(queued_id).is_none());
+        assert_eq!(take_pending_list_flip(replacement_id).expect("replacement ticket").heap, new.id());
+        {
+            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!flips.iter().any(|f| f.heap == old.id()));
+            assert_eq!(flips.iter().filter(|f| f.heap == new.id()).count(), 1);
+        }
+        {
+            let marks = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!marks.contains(&old_mark));
+            assert!(marks.contains(&new_mark));
+        }
+        assert_eq!(super::super::note_waiting(resource, &new, handle), Some(1));
+        new.retire();
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and VICTORY_TEXTURE_POOL=1"]
+    fn retired_descriptor_heap_does_not_cancel_its_texture_upload() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, release};
+        use crate::object::{S_OK, This};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+
+        assert!(crate::pool::on());
+        let device = host().expect("required D3D12 device");
+        const BYTES: usize = 64 * 64 * 4;
+        // SAFETY: private mapped texture and descriptor storage. The placed
+        // resource cache keeps this texture for the isolated test process.
+        let source = unsafe { VirtualAlloc(std::ptr::null(), BYTES + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!source.is_null());
+        // SAFETY: the texture's complete private span was committed above.
+        unsafe { std::ptr::write_bytes(source, 0x5a, BYTES) };
+        let handle = source.wrapping_add(BYTES) as u64;
+        let extended = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: handle, size: 32 },
+        );
+        let title_heap = || {
+            let mut raw = std::ptr::null();
+            assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut raw), S_OK);
+            TitleHeap(raw)
+        };
+
+        let old = title_heap();
+        let old_heap = crate::descriptor::heap(old.0).host().expect("initial host heap");
+        let old_id = old_heap.id();
+        let mut desc = [0; 16];
+        (desc[0], desc[1], desc[2], desc[5]) = (28, 4, 5768, 1);
+        (desc[10], desc[11]) = (source as usize as u32, (source as u64 >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 1, 0, 0], desc);
+        let (resource, copy) = shader_copy(&view, true).expect("texture host allocation");
+        assert!(copy.pooled);
+        assert_eq!(copy.upload_wait(crate::host::submissions().1), Some(0));
+        crate::descriptor::record(handle, view);
+        let key = record_key(handle);
+        assert_ne!(key, 0);
+        let upload = device.new_list().expect("upload list");
+        crate::texture::upload_from(&upload, resource, 0);
+        old_heap.texture_slot_flip(&upload, 0, handle, key);
+        assert!(old_heap.needs_gpu_settle_for_bake());
+        drop(old);
+        assert!(!PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.flip.heap == old_id));
+
+        // The same descriptor address and bytes now belong to a new heap.
+        let new = title_heap();
+        let guest = crate::descriptor::heap(new.0);
+        let new_heap = guest.host().expect("replacement host heap");
+        assert_ne!(new_heap.id(), old_id);
+        assert_eq!(guest.handle(0), Some(handle));
+        assert_eq!(record_key(handle), key);
+        assert_eq!(new_heap.made.get(0), Some(0));
+
+        // The old descriptor target is retired. The real upload is still
+        // recorded and finishes normally on its original list.
+        upload.close();
+        device.execute_sync_internal(&upload);
+        assert_eq!(copy.upload_wait(crate::host::submissions().1), None);
+        assert!(copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert_eq!(new_heap.texture_slots_flip(), 0);
+        assert_eq!(new_heap.made.get(0), Some(0));
+        assert!(new_heap.publish_uploaded_slot(0, handle, key));
+    }
+
+    #[test]
     fn bake_retains_write_coverage_across_streaming_batches() {
         let mut kept = Vec::new();
         let mut written = Vec::new();
@@ -7768,7 +7978,7 @@ mod bake_flip_tests {
         assert!(guest.host.set(Some(host_heap)).is_ok());
         let heap = guest.host().expect("test host heap");
         let list = device.new_list().expect("host list for a deferred flip");
-        let owner = std::ptr::from_ref(heap) as usize;
+        let owner = heap.id();
         let list_address = std::ptr::from_ref(&list) as usize;
         let pending_flip = || {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -7940,7 +8150,7 @@ mod bake_flip_tests {
         heap.texture_slot_flip(&upload_a1, index, handle, key_a1);
         let delayed_id = {
             let origin = (std::ptr::from_ref(&upload_a1) as usize, upload_a1.epoch());
-            let owner = std::ptr::from_ref(&heap) as usize;
+            let owner = heap.id();
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
             pending.iter().find(|p| p.origin == origin && p.flip.heap == owner && p.flip.index == index)
                 .expect("A1 publication ticket").id
@@ -7992,7 +8202,7 @@ mod bake_flip_tests {
 
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
-        let heap = 0xdead_beefusize;
+        let heap = 0xdead_beefu64;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
@@ -8018,7 +8228,7 @@ mod bake_flip_tests {
 
     #[test]
     fn deferred_flip_closure_keeps_pending_entry_alive_until_called_or_dropped() {
-        let heap = 0xcafe_babeusize;
+        let heap = 0xcafe_babeu64;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {

@@ -903,6 +903,11 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        drop(heaps);
+        if let Some(Some(host)) = self.host.get() {
+            // Cancel publication before the guest descriptor storage is freed.
+            host.retire_publications();
+        }
     }
 }
 
@@ -1480,8 +1485,37 @@ impl View {
 /// They are made when the texture is: translated shaders index the heap
 /// directly, so a slot is not always made again by the draw that reads it.
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<WaitingSlot>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WaitingSlot {
+    heap: u64,
+    handle: u64,
+}
+
+#[cfg(windows)]
+fn note_waiting(resource: usize, owner: &host::PublicationOwner, handle: u64) -> Option<usize> {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if !owner.live() {
+        return None;
+    }
+    let slots = waiting.entry(resource).or_default();
+    let slot = WaitingSlot { heap: owner.id(), handle };
+    if !slots.contains(&slot) {
+        slots.push(slot);
+    }
+    Some(slots.len())
+}
+
+#[cfg(windows)]
+fn forget_waiting_heap(id: u64) {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, slots| {
+        slots.retain(|slot| slot.heap != id);
+        !slots.is_empty()
+    });
+}
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
@@ -1500,19 +1534,12 @@ pub(crate) fn texture_made(resource: usize) {
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 #[cfg(windows)]
-fn wait_for(resource: usize, handle: u64) {
+fn wait_for(resource: usize, owner: &host::PublicationOwner, handle: u64) {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
-    let many = {
-        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
-            slots.push(handle);
-        }
-        slots.len() > MOST
-    };
-    if many {
+    let Some(count) = note_waiting(resource, owner, handle) else { return };
+    if count > MOST {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1533,7 +1560,7 @@ pub(crate) fn make_waiting() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+        for WaitingSlot { heap: id, handle } in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -1541,11 +1568,17 @@ pub(crate) fn make_waiting() {
             // there.)
             // (The heap stays while the lock is held: `mirror`.)
             let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+            let Some((heap, host)) = heaps.iter().find_map(|&(start, end, at)| {
+                if !(start..end).contains(&handle) {
+                    return None;
+                }
+                // SAFETY: a registered heap, live while the lock is held.
+                let heap = unsafe { &*(at as *const Heap) };
+                let host = heap.host.get()?.as_ref()?;
+                (host.id() == id).then_some((heap, host))
+            }) else {
                 continue;
             };
-            // SAFETY: a registered heap, live while the lock is held.
-            let heap = unsafe { &*(at as *const Heap) };
             let Some(index) = heap.index(handle) else {
                 continue;
             };
@@ -1553,7 +1586,7 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same {
                 host.mirror(index, handle, true);
             }
         }
@@ -1630,12 +1663,9 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
             continue;
         };
         if host.texture_slot_evicted(index) {
+            let owner = host.publication_owner().clone();
             drop(heaps);
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            let handles = waiting.entry(resource).or_default();
-            if !handles.contains(&handle) {
-                handles.push(handle);
-            }
+            let _ = note_waiting(resource, &owner, handle);
             n += 1;
         }
     }

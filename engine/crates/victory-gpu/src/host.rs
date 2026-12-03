@@ -2412,7 +2412,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 }
 
 /// Upstream's ten-second spare-chunk trim, on the same cleanup path as
-/// cold lists so the experimental worker also handles this driver work.
+/// cold lists so the worker also handles driver releases of scratch chunks
+/// and idle submission uploads.
 pub(crate) fn trim_cold_scratch_chunks() {
     let mut freed = Vec::new();
     // With `VICTORY_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
@@ -2436,6 +2437,7 @@ pub(crate) fn trim_cold_scratch_chunks() {
     }
     // Freed outside the lock.
     drop(freed);
+    send::trim_idle();
 }
 
 /// Bytes of spare scratch chunks freed by the trim ([`allocator_trim`])

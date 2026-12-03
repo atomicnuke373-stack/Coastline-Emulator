@@ -429,7 +429,7 @@ fn wait(p: &Pending, frame: u64) {
         }
     }
     if blocked {
-        super::library::note_stall(&p.key, waited);
+        super::library::note_stall(&p.key, frame, waited);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(

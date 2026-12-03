@@ -3529,16 +3529,46 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
-/// only: nothing outside `copystat` (itself diagnostics-only) consumes
-/// [`placed_filler_twins`], so a build without that feature carries
-/// neither this set nor its own mutex, nor the per-call tracking in
-/// [`texture_at`] that would otherwise take it on every placed-texture
-/// lookup, hit or not.
+/// Diagnostic sample per normalized description. A changing stack word
+/// must not increase retained metadata or the lookup cost indefinitely.
 #[cfg(all(windows, feature = "diagnostics"))]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+#[derive(Default)]
+struct PlacedFillerSamples {
+    groups: std::collections::HashMap<(u64, [u32; 14]), [Option<[u32; 2]>; 4]>,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+impl PlacedFillerSamples {
+    const MAX_GROUPS: usize = 16_384;
+
+    /// Returns true when we retain another distinct filler pair for a
+    /// description already seen. Counts are lower bounds after saturation.
+    fn note(&mut self, address: u64, desc: [u32; 14], filler: [u32; 2]) -> bool {
+        use std::collections::hash_map::Entry;
+        let has_room = self.groups.len() < Self::MAX_GROUPS;
+        match self.groups.entry((address, desc)) {
+            Entry::Occupied(mut entry) => {
+                let pairs = entry.get_mut();
+                if pairs.contains(&Some(filler)) {
+                    return false;
+                }
+                if let Some(next) = pairs.iter_mut().find(|pair| pair.is_none()) {
+                    *next = Some(filler);
+                    return true;
+                }
+            }
+            Entry::Vacant(entry) if has_room => {
+                entry.insert([Some(filler), None, None, None]);
+            }
+            Entry::Vacant(_) => {}
+        }
+        false
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static PLACED_RAW: std::sync::LazyLock<std::sync::Mutex<PlacedFillerSamples>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PlacedFillerSamples::default()));
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
@@ -3647,27 +3677,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`). Diagnostics builds only: without
-    // that feature this whole block -- its mutex, its set, and its O(seen
-    // so far at this address) scan on every new raw description -- does
-    // not exist, not just "does nothing"; see `PLACED_RAW`.
     #[cfg(feature = "diagnostics")]
-    if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
-            });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+    if raw != key && PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner()).note(address, key, [raw[1], raw[13]]) {
+        PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -3912,6 +3926,27 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn placed_filler_samples_are_bounded_per_description_and_globally() {
+        let mut samples = PlacedFillerSamples::default();
+        let desc = [0; 14];
+        assert!(!samples.note(0, desc, [1, 0]));
+        assert!(!samples.note(0, desc, [1, 0]));
+        assert_eq!((2..10_000).filter(|&n| samples.note(0, desc, [n, 0])).count(), 3);
+        let mut other = desc;
+        other[5] = 1;
+        assert!(!samples.note(0, other, [1, 0]));
+        assert!(samples.note(0, other, [2, 0]));
+        for n in 1..PlacedFillerSamples::MAX_GROUPS - 1 {
+            assert!(!samples.note(n as u64, desc, [1, 0]));
+        }
+        assert_eq!(samples.groups.len(), PlacedFillerSamples::MAX_GROUPS);
+        assert!(!samples.note(u64::MAX, desc, [1, 0]));
+        assert!(samples.note(1, desc, [2, 0]));
+        assert_eq!(samples.groups.len(), PlacedFillerSamples::MAX_GROUPS);
+    }
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).

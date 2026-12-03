@@ -100,13 +100,13 @@ const FIRST_USE_FILE: &str = "early-pipeline-order.txt";
 const FIRST_USE_FORMAT: &str = "COASTLINE_PIPELINE_ORDER_V1";
 const FIRST_USE_MAX: usize = 8192;
 const FIRST_USE_BYTES: u64 = (FIRST_USE_MAX * 34 + 128) as u64;
-const STALL_HINT_BYTES: u64 = (known::STALL_HINT_MAX * 60 + 128) as u64;
+const STALL_HINT_BYTES: u64 = (known::STALL_HINT_MAX * 80 + 128) as u64;
 
 #[derive(Default)]
 struct EarlyPipelines<'a> {
     keys: HashSet<&'a str>,
     rank: HashMap<&'a str, usize>,
-    stalls: HashMap<&'a str, (Reverse<u32>, u64)>,
+    stalls: HashMap<&'a str, (Reverse<u32>, Reverse<u32>, u64)>,
 }
 
 impl<'a> EarlyPipelines<'a> {
@@ -127,17 +127,23 @@ impl<'a> EarlyPipelines<'a> {
     fn with_stalls(mut self, stalls: &'a str, compatibility: Option<&str>) -> Self {
         let Some(compatibility) = compatibility else { return self };
         let mut lines = stalls.lines();
-        if lines.next().and_then(|header| header.split_once(' ')) != Some((known::STALL_HINT_FORMAT, compatibility)) {
-            return self;
-        }
+        let legacy = match lines.next().and_then(|header| header.split_once(' ')) {
+            Some((known::STALL_HINT_FORMAT, actual)) if actual == compatibility => false,
+            Some((known::STALL_HINT_LEGACY_FORMAT, actual)) if actual == compatibility => true,
+            _ => return self,
+        };
         for line in lines.take(known::STALL_HINT_MAX) {
             let mut fields = line.split_ascii_whitespace();
-            let (Some(key), Some(ms), Some(order), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
+            let Some(key) = fields.next() else { continue };
+            let frames = if legacy { Some(1) } else { fields.next().and_then(|s| s.parse::<u32>().ok()) };
+            let (Some(frames), Some(ms), Some(order), None) =
+                (frames, fields.next(), fields.next(), fields.next()) else { continue };
             if is_hex(key, 32) && self.keys.contains(key)
+                && frames != 0
                 && let (Ok(ms), Ok(order)) = (ms.parse::<u32>(), order.parse::<u64>())
                 && (known::STALL_HINT_MIN_MS..=known::STALL_HINT_MAX_MS).contains(&ms)
             {
-                self.stalls.entry(key).or_insert((Reverse(ms), order));
+                self.stalls.entry(key).or_insert((Reverse(frames), Reverse(ms), order));
             }
         }
         self
@@ -148,7 +154,7 @@ impl<'a> EarlyPipelines<'a> {
             let key = keys[n].as_str();
             (
                 !self.keys.contains(key),
-                self.stalls.get(key).copied().unwrap_or((Reverse(0), u64::MAX)),
+                self.stalls.get(key).copied().unwrap_or((Reverse(0), Reverse(0), u64::MAX)),
                 self.rank.get(key).copied().unwrap_or(usize::MAX),
                 key,
             )
@@ -952,7 +958,7 @@ mod tests {
         let order = format!("{FIRST_USE_FORMAT} {CURRENT}\n{FIRST}\n{THIRD}\n{SECOND}\n");
         let stalls = format!(
             "{} {CURRENT}\n{FIRST} 75 0\n{SECOND} 800 2\n{THIRD} 800 1\n{FOURTH} 9000 0\n{SECOND} 500 0\n{FIRST} 60001 0\n",
-            known::STALL_HINT_FORMAT,
+            known::STALL_HINT_LEGACY_FORMAT,
         );
         let make = |stamp| EarlyPipelines::read(&membership, &order, CURRENT).with_stalls(&stalls, stamp);
         let empty = HashSet::new();
@@ -982,12 +988,25 @@ mod tests {
         assert!(read().is_empty());
         std::fs::write(&path, b"\xff").unwrap();
         assert!(read().is_empty());
-        let text = format!("{} {CURRENT}\n{FIRST} 0 0\n{FIRST} 40 0\n{FIRST} NaN 0\n{FIRST} 70 extra\n{FIRST} 100 1 trailing\n{SECOND} 100 2\n", known::STALL_HINT_FORMAT);
+        let text = format!("{} {CURRENT}\n{FIRST} 0 50 0\n{FIRST} 1 40 0\n{FIRST} 1 NaN 0\n{FIRST} 1 70 extra\n{FIRST} 2 100 1 trailing\n{SECOND} 1 100 2\n", known::STALL_HINT_FORMAT);
         std::fs::write(&path, text).unwrap();
         let content = read();
         let member = format!("{FIRST}\n{SECOND}\n");
         let early = EarlyPipelines::read(&member, "", CURRENT).with_stalls(&content, Some(CURRENT));
         assert_eq!(early.stalls.keys().copied().collect::<Vec<_>>(), [SECOND]);
+    }
+
+    #[test]
+    fn pipeline_stall_priority_prefers_repeated_frames_to_one_long_wait() {
+        let keys = [FIRST, SECOND, THIRD].map(str::to_owned);
+        let membership = format!("{FIRST}\n{SECOND}\n");
+        let stalls = format!(
+            "{} {CURRENT}\n{FIRST} 1 3000 0\n{SECOND} 12 120 1\n{THIRD} 44 999 2\n",
+            known::STALL_HINT_FORMAT,
+        );
+        let early = EarlyPipelines::read(&membership, "", CURRENT).with_stalls(&stalls, Some(CURRENT));
+        let empty = HashSet::new();
+        assert_eq!(selected(&keys, &empty, &empty, &early, false, false, None), [1, 0, 2]);
     }
 
     #[test]

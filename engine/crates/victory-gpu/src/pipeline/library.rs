@@ -925,6 +925,35 @@ fn save_first_use(dir: &std::path::Path) {
 struct ObservedWait {
     ms: u32,
     order: u64,
+    frames: u32,
+    latest: u64,
+    recent: u64,
+}
+
+impl ObservedWait {
+    /// Different recorders can stall on the same pipeline. Keep one vote
+    /// per frame, tolerating reports that finish after later frames.
+    fn note(&mut self, frame: u64, ms: u32) -> bool {
+        let peak_changed = ms > self.ms;
+        self.ms = self.ms.max(ms);
+        if frame > self.latest {
+            self.recent = self.recent.checked_shl(
+                u32::try_from(frame - self.latest).unwrap_or(u32::MAX)
+            ).unwrap_or(0);
+            self.latest = frame;
+        }
+        let age = self.latest - frame;
+        if age >= u64::from(u64::BITS) {
+            return peak_changed;
+        }
+        let bit = 1_u64 << age;
+        if self.recent & bit != 0 {
+            return peak_changed;
+        }
+        self.recent |= bit;
+        self.frames = self.frames.saturating_add(1);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -934,23 +963,16 @@ struct PipelineStalls {
 }
 
 impl PipelineStalls {
-    fn note(&mut self, key: &str, ms: u32) -> bool {
+    const TRACK_MAX: usize = super::known::STALL_HINT_MAX * 16;
+
+    fn note(&mut self, key: &str, frame: u64, ms: u32) -> bool {
         if let Some(wait) = self.keys.get_mut(key) {
-            if ms <= wait.ms {
-                return false;
-            }
-            wait.ms = ms;
-            return true;
+            return wait.note(frame, ms);
         }
-        if self.keys.len() == super::known::STALL_HINT_MAX {
-            let (key, wait) = self.keys.iter().min_by_key(|(_, wait)| (wait.ms, Reverse(wait.order))).unwrap();
-            if ms <= wait.ms {
-                return false;
-            }
-            let discarded = key.clone();
-            self.keys.remove(&discarded);
+        if self.keys.len() >= Self::TRACK_MAX {
+            return false;
         }
-        self.keys.insert(key.to_owned(), ObservedWait { ms, order: self.next });
+        self.keys.insert(key.to_owned(), ObservedWait { ms, order: self.next, frames: 1, latest: frame, recent: 1 });
         self.next = self.next.saturating_add(1);
         true
     }
@@ -958,9 +980,9 @@ impl PipelineStalls {
     fn encode(&self, compatibility: &str) -> String {
         let mut text = format!("{} {compatibility}\n", super::known::STALL_HINT_FORMAT);
         let mut waits: Vec<_> = self.keys.iter().collect();
-        waits.sort_by_key(|(_, wait)| wait.order);
-        for (key, wait) in waits {
-            let _ = writeln!(&mut text, "{key} {} {}", wait.ms, wait.order);
+        waits.sort_unstable_by_key(|(_, wait)| (Reverse(wait.frames), Reverse(wait.ms), wait.order));
+        for (key, wait) in waits.into_iter().take(super::known::STALL_HINT_MAX) {
+            let _ = writeln!(&mut text, "{key} {} {} {}", wait.frames, wait.ms, wait.order);
         }
         text
     }
@@ -970,16 +992,20 @@ static STALLS: Mutex<Option<PipelineStalls>> = Mutex::new(None);
 static STALLS_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// A recording thread actually waited for this requested pipeline.
-pub(crate) fn note_stall(key: &str, waited: std::time::Duration) {
+pub(crate) fn note_stall(key: &str, frame: u64, waited: std::time::Duration) {
     use super::known::{STALL_HINT_MAX_MS, STALL_HINT_MIN_MS, stall_priority_enabled};
+    // The launcher uses this to prepare the opening. Keep later route
+    // changes from replacing the opening's priorities.
+    const OPENING_MS: u64 = 4 * 60 * 1000;
     let millis = waited.as_millis();
     if millis < u128::from(STALL_HINT_MIN_MS) || !stall_priority_enabled()
+        || crate::host::now_ms() > OPENING_MS
         || key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return;
     }
     let millis = millis.min(u128::from(STALL_HINT_MAX_MS)) as u32;
-    if STALLS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(PipelineStalls::default).note(key, millis) {
+    if STALLS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(PipelineStalls::default).note(key, frame, millis) {
         STALLS_CHANGED.store(true, Ordering::Relaxed);
     }
 }
@@ -1009,23 +1035,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pipeline_stall_priority_keeps_peak_waits_in_a_bounded_set() {
+    fn pipeline_stall_priority_counts_unique_recent_frames() {
         let mut stalls = PipelineStalls::default();
-        let key = |n: usize| format!("{n:032x}");
-        for n in 0..super::super::known::STALL_HINT_MAX {
-            assert!(stalls.note(&key(n), 100 + (n / 2) as u32));
-        }
-        assert!(!stalls.note(&key(1000), 100));
-        assert!(stalls.note(&key(1000), 500));
-        assert!(!stalls.keys.contains_key(&key(1)));
-        assert!(stalls.note(&key(0), 301));
-        assert!(!stalls.note(&key(0), 150));
-        assert_eq!(stalls.keys.get(&key(0)).map(|w| (w.ms, w.order)), Some((301, 0)));
-        assert_eq!(stalls.keys.len(), super::super::known::STALL_HINT_MAX);
+        let recurring = format!("{:032x}", 1);
+        let spike = format!("{:032x}", 2);
+        assert!(stalls.note(&spike, 1, 3_000));
+        assert!(stalls.note(&recurring, 5, 100));
+        assert!(stalls.note(&recurring, 5, 150));
+        assert!(stalls.note(&recurring, 7, 100));
+        assert!(stalls.note(&recurring, 6, 100));
+        assert!(!stalls.note(&recurring, 6, 100));
+        assert!(stalls.note(&recurring, 71, 100));
+        assert!(!stalls.note(&recurring, 7, 100));
+        assert_eq!(stalls.keys.get(&recurring).map(|w| (w.frames, w.ms)), Some((4, 150)));
         let text = stalls.encode("same-device");
         let mut lines = text.lines();
-        assert_eq!(lines.next(), Some("COASTLINE_PIPELINE_STALLS_V1 same-device"));
-        assert_eq!(lines.next(), Some(format!("{} 301 0", key(0)).as_str()));
+        assert_eq!(lines.next(), Some("COASTLINE_PIPELINE_STALLS_V2 same-device"));
+        assert_eq!(lines.next(), Some(format!("{recurring} 4 150 1").as_str()));
+    }
+
+    #[test]
+    fn pipeline_stall_priority_bounds_collection_and_persistence() {
+        let mut stalls = PipelineStalls::default();
+        let key = |n: usize| format!("{n:032x}");
+        for n in 0..PipelineStalls::TRACK_MAX {
+            assert!(stalls.note(&key(n), 1, 60));
+        }
+        assert!(!stalls.note(&key(PipelineStalls::TRACK_MAX), 1, 50));
+        assert!(stalls.note(&key(PipelineStalls::TRACK_MAX - 1), 2, 60));
+        assert_eq!(stalls.keys.len(), PipelineStalls::TRACK_MAX);
+        let text = stalls.encode("same-device");
+        assert_eq!(text.lines().nth(1), Some(format!("{} 2 60 {}", key(PipelineStalls::TRACK_MAX - 1), PipelineStalls::TRACK_MAX - 1).as_str()));
         assert_eq!(text.lines().count(), super::super::known::STALL_HINT_MAX + 1);
     }
 

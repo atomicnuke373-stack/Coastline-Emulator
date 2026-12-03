@@ -395,7 +395,8 @@ pub fn fingerprint() -> String {
 }
 
 pub const STALL_HINT_FILE: &str = "early-pipeline-stalls.txt";
-pub const STALL_HINT_FORMAT: &str = "COASTLINE_PIPELINE_STALLS_V1";
+pub const STALL_HINT_LEGACY_FORMAT: &str = "COASTLINE_PIPELINE_STALLS_V1";
+pub const STALL_HINT_FORMAT: &str = "COASTLINE_PIPELINE_STALLS_V2";
 pub const STALL_HINT_MAX: usize = 256;
 pub const STALL_HINT_MIN_MS: u32 = 50;
 pub const STALL_HINT_MAX_MS: u32 = 60_000;

@@ -19,6 +19,8 @@
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
 
+use std::sync::atomic::AtomicU64;
+
 use super::*;
 use crate::shadow::Shadow;
 
@@ -110,17 +112,207 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    placement: Placement,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+const MIB: u64 = 1 << 20;
+const MIN_SIZE: u64 = 8 * MIB;
+const LARGE: u64 = 128 * MIB;
+const SHARED_LIMIT: u64 = 768 * MIB;
+const MAPPED_LIMIT: u64 = 256 * MIB;
+const IDLE_MS: u64 = 15_000;
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
-fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+#[derive(Clone, Copy)]
+enum Placement {
+    Shared,
+    MappedCard,
+}
+
+struct Idle<T> {
+    memory: T,
+    size: u64,
+    entered: u64,
+}
+
+struct Spare<T> {
+    idle: Vec<Idle<T>>,
+    bytes: u64,
+    limit: u64,
+}
+
+impl<T> Spare<T> {
+    const fn new(limit: u64) -> Self {
+        Self { idle: Vec::new(), bytes: 0, limit }
+    }
+
+    fn take(&mut self, index: usize) -> Idle<T> {
+        let idle = self.idle.swap_remove(index);
+        self.bytes -= idle.size;
+        idle
+    }
+
+    fn give(&mut self, idle: Idle<T>, room: u64) -> Vec<Idle<T>> {
+        let limit = self.limit.min(room);
+        if idle.size > limit {
+            return vec![idle];
+        }
+        self.bytes += idle.size;
+        self.idle.push(idle);
+        let mut released = Vec::new();
+        self.shrink(limit, &mut released);
+        released
+    }
+
+    fn trim(&mut self, now: u64, limit: u64, age: u64) -> Vec<Idle<T>> {
+        self.limit = limit;
+        let mut released = Vec::new();
+        for i in (0..self.idle.len()).rev() {
+            let idle = &self.idle[i];
+            if idle.size >= LARGE && now.saturating_sub(idle.entered) >= age {
+                released.push(self.take(i));
+            }
+        }
+        self.shrink(limit, &mut released);
+        released
+    }
+
+    fn shrink(&mut self, limit: u64, released: &mut Vec<Idle<T>>) {
+        if self.bytes <= limit {
+            return;
+        }
+        self.idle.sort_unstable_by_key(|idle| (idle.size, std::cmp::Reverse(idle.entered)));
+        while self.bytes > limit {
+            let idle = self.idle.pop().expect("counted idle upload bytes");
+            self.bytes -= idle.size;
+            released.push(idle);
+        }
+    }
+}
+
+/// Only allocations returned after their submission completed enter here.
+static SPARE: Mutex<[Spare<Memory>; 2]> = Mutex::new([Spare::new(SHARED_LIMIT), Spare::new(MAPPED_LIMIT)]);
+static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn checkout<T>(spares: &mut [Spare<T>; 2], size: u64) -> Option<T> {
+    // Prefer the smallest eligible size class. Small requests leave a large
+    // loading buffer idle so it can age out even while new flights complete.
+    let ceiling = size.saturating_mul(2);
+    let (kind, index, _) = spares.iter().enumerate()
+        .flat_map(|(kind, spare)| spare.idle.iter().enumerate().map(move |(index, idle)| (kind, index, idle.size)))
+        .filter(|&(_, _, capacity)| (size..=ceiling).contains(&capacity))
+        .min_by_key(|&(_, _, capacity)| capacity)?;
+    Some(spares[kind].take(index).memory)
+}
+
+fn shared_retention(limited_ram: bool, pressured: bool, critical: bool) -> (u64, u64) {
+    if critical {
+        (32 * MIB, 1_000)
+    } else if pressured {
+        (128 * MIB, 5_000)
+    } else if limited_ram {
+        (256 * MIB, 10_000)
+    } else {
+        (SHARED_LIMIT, IDLE_MS)
+    }
+}
+
+fn release_spares(placement: Placement, released: Vec<Idle<Memory>>) {
+    let bytes = released.iter().map(|idle| idle.size).sum::<u64>();
+    drop(released);
+    if bytes > 0 {
+        RELEASED[placement as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn trim_idle() {
+    let _stage = crate::timeline::span("cleanup: submission upload buffers");
+    let (limit, age) = shared_retention(
+        crate::residency::limited_host_ram(),
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+    );
+    let now = coarse_ms();
+    let (shared, mapped, shared_spare, mapped_spare) = {
+        let mut spare = match SPARE.try_lock() {
+            Ok(spare) => spare,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let [shared, mapped] = &mut *spare;
+        let shared_released = shared.trim(now, limit, age);
+        let mapped_released = mapped.trim(now, MAPPED_LIMIT, IDLE_MS);
+        (shared_released, mapped_released, shared.bytes, mapped.bytes)
+    };
+    release_spares(Placement::Shared, shared);
+    release_spares(Placement::MappedCard, mapped);
+    let [shared_released, mapped_released] = RELEASED.each_ref().map(|bytes| bytes.swap(0, Ordering::Relaxed));
+    if shared_released > 0 || mapped_released > 0 {
+        tracing::info!(
+            shared_spare_bytes = shared_spare,
+            mapped_spare_bytes = mapped_spare,
+            shared_released_bytes = shared_released,
+            mapped_released_bytes = mapped_released,
+            "released completed submission upload buffers"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle(memory: u64, mib: u64, entered: u64) -> Idle<u64> {
+        Idle { memory, size: mib * MIB, entered }
+    }
+
+    #[test]
+    fn small_submissions_leave_the_large_loading_buffer_to_expire() {
+        let mut pool = [Spare::new(SHARED_LIMIT), Spare::new(MAPPED_LIMIT)];
+        assert!(pool[0].give(idle(1, 512, 0), SHARED_LIMIT).is_empty());
+        assert!(checkout(&mut pool, 16 * MIB).is_none());
+        assert!(pool[0].give(idle(2, 32, 0), SHARED_LIMIT).is_empty());
+        assert!(pool[0].give(idle(3, 16, 0), SHARED_LIMIT).is_empty());
+        for time in (1_000..IDLE_MS).step_by(1_000) {
+            let ready = checkout(&mut pool, 16 * MIB).unwrap();
+            assert_eq!(ready, 3);
+            assert!(pool[0].give(idle(ready, 16, time), SHARED_LIMIT).is_empty());
+        }
+        assert!(pool[0].trim(IDLE_MS - 1, SHARED_LIMIT, IDLE_MS).is_empty());
+        let released = pool[0].trim(IDLE_MS, SHARED_LIMIT, IDLE_MS);
+        assert_eq!(released.iter().map(|one| one.memory).collect::<Vec<_>>(), [1]);
+        assert_eq!(pool[0].bytes, 48 * MIB);
+        assert_eq!(checkout(&mut pool, 16 * MIB), Some(3));
+    }
+
+    #[test]
+    fn pressure_reduces_completed_shared_spares_and_preserves_mapped_and_checked_out_buffers() {
+        let mut pool = [Spare::new(SHARED_LIMIT), Spare::new(MAPPED_LIMIT)];
+        assert!(pool[0].give(idle(1, 512, 0), SHARED_LIMIT).is_empty());
+        assert!(pool[0].give(idle(2, 64, 0), SHARED_LIMIT).is_empty());
+        assert!(pool[0].give(idle(3, 32, 0), SHARED_LIMIT).is_empty());
+        assert!(pool[1].give(idle(4, 128, 0), MAPPED_LIMIT).is_empty());
+        let checked_out = checkout(&mut pool, 64 * MIB).unwrap();
+        assert_eq!(checked_out, 2);
+
+        let (limit, age) = shared_retention(true, true, false);
+        let released = pool[0].trim(250, limit, age);
+        assert_eq!(released.iter().map(|one| one.memory).collect::<Vec<_>>(), [1]);
+        assert!(pool[0].give(idle(5, 64, 250), SHARED_LIMIT).is_empty());
+        let (limit, age) = shared_retention(true, true, true);
+        let released = pool[0].trim(2000, limit, age);
+        assert_eq!(released.iter().map(|one| one.memory).collect::<Vec<_>>(), [5]);
+        assert!(pool[1].trim(2000, MAPPED_LIMIT, IDLE_MS).is_empty());
+        assert_eq!([pool[0].bytes, pool[1].bytes], [32 * MIB, 128 * MIB]);
+        assert_eq!(pool[0].give(idle(checked_out, 64, 2000), SHARED_LIMIT)[0].memory, checked_out);
+
+        let (limit, age) = shared_retention(true, false, false);
+        assert!(pool[0].trim(3000, limit, age).is_empty());
+        assert!(pool[0].give(idle(6, 64, 3000), SHARED_LIMIT).is_empty());
+        assert_eq!(pool[0].bytes, 96 * MIB);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -136,37 +328,41 @@ fn on_card() -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
-    }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = size.max(MIN_SIZE).next_power_of_two();
+    let reused = checkout(&mut SPARE.lock().unwrap_or_else(|e| e.into_inner()), size);
+    if let Some(memory) = reused {
+        return Some(memory);
+    }
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+    let ((buffer, data), placement) = match mapped {
+        Some(made) => (made, Placement::MappedCard),
+        None => (host.upload_buffer(size)?, Placement::Shared),
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        placement,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    let placement = memory.placement;
+    let idle = Idle { size: memory.size, entered: coarse_ms(), memory };
+    let kept = if on_card() { MAPPED_LIMIT } else { SHARED_LIMIT };
+    let released = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let kind = placement as usize;
+        // Keep the original total ceiling when mapped requests sometimes
+        // fall back to system memory. Pressure only changes the shared cap.
+        let room = kept.saturating_sub(spare[1 - kind].bytes);
+        spare[kind].give(idle, room)
+    };
+    release_spares(placement, released);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
