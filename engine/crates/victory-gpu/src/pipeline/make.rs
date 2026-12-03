@@ -430,6 +430,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        p.request();
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
@@ -463,6 +464,8 @@ pub(crate) fn early(p: &Arc<Pending>) {
     let list = *LIST.get_or_init(|| std::env::var_os("VICTORY_EARLY_LIST").is_none_or(|v| v != "0"));
     if !p.shaders.is_empty() && (p.scene_input || list && super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        // Prioritize scene producers in the worker queue. At the commit
+        // gate they still count as prewarm work until a draw asks for them.
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
 }
@@ -546,7 +549,7 @@ fn wait(p: &Arc<Pending>, frame: u64) {
     if blocked {
         super::library::note_stall(&p.key, frame, waited);
     }
-    if blocked && !screen && left == budget && elapsed >= left && urgent_enabled()
+    if blocked && !screen && exhausted_substantial_budget(left, budget, elapsed) && urgent_enabled()
         && p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) == REQUESTED
         && p.second_timeout_frame(frame)
     {
@@ -573,6 +576,12 @@ fn wait(p: &Arc<Pending>, frame: u64) {
             "slow requested pipeline wait (state: 1 early, 2 requested, 3 worker claimed)"
         );
     }
+}
+
+/// Allow a queued pipeline to earn urgency even if an earlier draw spent
+/// some of the same frame's budget. A short remainder does not count.
+fn exhausted_substantial_budget(left: Duration, budget: Duration, elapsed: Duration) -> bool {
+    left >= budget / 2 && elapsed >= left
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -801,12 +810,9 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 static CACHE_WORKER: AtomicBool = AtomicBool::new(false);
 
-/// Start or promote work for a draw without waiting behind the entire early
-/// list. Queue changes and worker claims happen under the same lock.
+/// Queue or promote a pipeline. Queue changes and worker claims happen
+/// under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if priority == REQUESTED {
-        p.request();
-    }
     if p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -1485,6 +1491,17 @@ mod tests {
             assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), p));
         }
         assert!(queue.pop(WorkerKind::General, 1).is_none());
+    }
+
+    #[test]
+    fn urgent_promotion_counts_a_substantial_shared_budget_timeout() {
+        let budget = Duration::from_millis(500);
+        let left = Duration::from_millis(438);
+        // The Snake replay recorded this unclaimed wait after an earlier
+        // draw had already used 62 ms of the same frame.
+        assert!(exhausted_substantial_budget(left, budget, Duration::from_millis(439)));
+        assert!(!exhausted_substantial_budget(left, budget, Duration::from_millis(437)));
+        assert!(!exhausted_substantial_budget(Duration::from_millis(249), budget, budget));
     }
 
     #[test]

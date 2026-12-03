@@ -1484,11 +1484,11 @@ impl TextureQueue {
 
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
+    /// - prefer the ones looked at before (their memory was not mapped, or
     ///   only part of it): the look is a query, and memory that has
     ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
-    ///   turns: slot order served the low slots of a backlog of
+    /// - give first-time views a regular turn, alternating between the
+    ///   newest and oldest writes. Slot order served the low slots of a backlog of
     ///   25,000-40,000 while the textures of the shot on screen waited
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
@@ -1588,19 +1588,31 @@ impl Due {
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
-        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let count = max.min(again.len() + fresh.len());
+        let mut order = Vec::with_capacity(count);
+        let mut known = Vec::with_capacity(count);
+        let mut again = again.into_iter();
+        let mut fresh = fresh.into_iter();
+        let mut newest = true;
+        const RETRIES_PER_FRESH: usize = 3;
+        for position in 0..count {
+            // The pass may spend its upload budget before the end of the
+            // batch. Give new views a turn throughout the batch so a stream
+            // of retries cannot keep first-time uploads from being attempted.
+            if again.len() != 0
+                && (position % (RETRIES_PER_FRESH + 1) != RETRIES_PER_FRESH || fresh.len() == 0)
+            {
+                let (_, index, write, checked) = again.next().expect("a due retry");
+                order.push((index, write));
+                known.push(checked);
+            } else {
+                let entry = if newest { fresh.next() } else { fresh.next_back() };
+                let (_, index, write) = entry.expect("a due first-time view");
+                order.push((index, write));
+                known.push(None);
+                newest = !newest;
             }
         }
-        order.truncate(max);
-        known.resize(order.len(), None);
         (order, known)
     }
 }
@@ -6706,6 +6718,25 @@ mod tests {
         for at in [0, 12, 20] {
             assert_eq!(q.due_and_census(at).1, q.census(at));
         }
+    }
+
+    #[test]
+    fn retries_leave_room_for_new_and_old_first_uploads() {
+        let mut queue = TextureQueue::default();
+        queue.written(1, 0, 0, false);
+        for slot in 2..=13 {
+            queue.written(slot, 1, 1, false);
+            let write = queue.slots[&slot].write;
+            queue.recheck(slot, write, 2, (u64::from(slot) << 16, 4096), 1, RecheckLook::First, 1);
+        }
+        queue.written(14, 2, 2, false);
+        queue.written(15, 2, 2, false);
+
+        let (due, _) = queue.due_and_census(2);
+        let (order, checked) = due.ordered(8);
+        let indices: Vec<_> = order.into_iter().map(|(index, _)| index).collect();
+        assert_eq!(indices, [13, 12, 11, 15, 10, 9, 8, 1]);
+        assert!(checked.iter().enumerate().all(|(i, info)| info.is_none() == (i % 4 == 3)));
     }
 
     /// Slots held back for lack of room on the card are not handed out
