@@ -29,6 +29,7 @@ pub(super) mod intersect;
 pub(super) mod image_store_tests;
 #[cfg(test)]
 mod loop_tests;
+mod packed_stores;
 mod trips;
 
 type Why = &'static str;
@@ -97,19 +98,16 @@ enum Stop {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_options(parts, counted_in_threads(parts), false)
+    lower_with_options(parts, counted_in_threads(parts), &[])
 }
 
-// ptfx_CS_lightAtlas_NonLocalLights_Sprite and ptfx_CS_lightAtlas_Sprite.
-const PACKED_PARTICLE_ATLAS_DIGESTS: [[u8; 16]; 2] = [
-    [0xfc, 0xd2, 0x32, 0x00, 0x7a, 0x61, 0xd7, 0x57, 0xb0, 0x52, 0x63, 0x2e, 0xdd, 0x2b, 0xde, 0xbd],
-    [0x92, 0x32, 0x87, 0x56, 0x09, 0x1f, 0x4d, 0xd7, 0x62, 0x49, 0x4d, 0xc0, 0x7e, 0x8d, 0x80, 0xac],
-];
-
 pub(super) fn lower_native(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
-    let packed_particle_atlas =
-        parts.native.stage == HwStage::Cs && PACKED_PARTICLE_ATLAS_DIGESTS.contains(&digest);
-    lower_with_options(parts, counted_in_threads(parts), packed_particle_atlas)
+    let stores = if parts.native.stage == HwStage::Cs {
+        packed_stores::for_digest(digest)
+    } else {
+        &[]
+    };
+    lower_with_options(parts, counted_in_threads(parts), stores)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -134,17 +132,17 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_with_options(parts, counted, false)
+    lower_with_options(parts, counted, &[])
 }
 
 fn lower_with_options(
     parts: &Parts,
     counted: bool,
-    packed_particle_atlas: bool,
+    packed_stores: &[packed_stores::Site],
 ) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad, packed_particle_atlas).run(counted) {
+        match Lower::new(parts, &bad, packed_stores).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -290,11 +288,17 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+enum PackedStore {
+    Float,
+    Uint,
+    Mixed { index: V, is_uint: V },
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
-    packed_particle_atlas: bool,
+    packed_stores: &'a [packed_stores::Site],
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -1905,7 +1909,11 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, packed_particle_atlas: bool) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        packed_stores: &'a [packed_stores::Site],
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -2188,7 +2196,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
-            packed_particle_atlas,
+            packed_stores,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -3575,26 +3583,40 @@ impl<'a> Lower<'a> {
         Some((a.param, a.offset + 4 * u32::from(*first)))
     }
 
-    /// The two atlas kernels pack RGB9E5 into one word for the R32_UINT
-    /// UAV at s1+104. Their alternate s1+96 UAV takes float color.
-    fn is_packed_particle_atlas(&self, src: &Source) -> bool {
-        const ATLAS_DWORD: u32 = 104;
-        if !self.packed_particle_atlas {
-            return false;
-        }
+    /// Match the whole descriptor load at the audited UAV entry.
+    fn is_packed_store_source(&self, src: &Source, dword: u32) -> bool {
         let Some((param, offset)) = self.entry(src) else {
             return false;
         };
         let root = &self.x.native.layout[param];
-        offset == 4 * ATLAS_DWORD
+        offset == 4 * dword
             && root.root == RootType::Table
             && root.slot == 1
             && self.used_kind(src).is_some_and(|u| {
                 u.kind == ResourceType::Uav
                     && u.slot == 1
-                    && u.table_offset_dwords == ATLAS_DWORD
+                    && u.table_offset_dwords == dword
                     && u.dwords == 8
             })
+    }
+
+    fn packed_store_at(&mut self, pc: usize, src: &Source) -> Result<PackedStore, Why> {
+        let Some(&(_, dword)) = self.packed_stores.iter().find(|&&(offset, _)| offset == pc) else {
+            return Ok(PackedStore::Float);
+        };
+        let is_packed = |src| self.is_packed_store_source(src, dword);
+        let leaves = src.leaves();
+        if !leaves.is_empty() && leaves.iter().all(|src| is_packed(src)) {
+            return Ok(PackedStore::Uint);
+        }
+        if let Source::Phi { block, args } = src
+            && leaves.iter().any(|src| is_packed(src))
+        {
+            let (index, is_uint) = self.descriptor_phi(*block, args, false, Some(dword), 8)?;
+            let is_uint = is_uint.ok_or("a packed store without a descriptor origin")?;
+            return Ok(PackedStore::Mixed { index, is_uint });
+        }
+        Ok(PackedStore::Float)
     }
 
     /// See [`Lower::coherent`].
@@ -8293,7 +8315,7 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let (phi, _) = self.descriptor_phi(*block, args, sampler, None, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
@@ -8372,40 +8394,55 @@ impl<'a> Lower<'a> {
     /// predecessor whose descriptor is itself chosen by control flow (a
     /// phi of an earlier join, which dominates it) gives that join's phi,
     /// at most `depth` joins deep.
+    /// For a mixed store, the same edges also choose the component type.
     fn descriptor_phi(
         &mut self,
         block: usize,
         args: &[Source],
         sampler: bool,
+        packed_dword: Option<u32>,
         depth: u32,
-    ) -> Result<V, Why> {
+    ) -> Result<(V, Option<V>), Why> {
         const WHY: Why = "a descriptor chosen by control flow";
         let p = self.x.p;
         let mut incoming = Vec::new();
+        let mut packed_incoming = Vec::new();
         for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
             if self.block[q].is_none() {
                 continue;
             }
             let tail = self.tail[q].ok_or(WHY)?;
             let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
-            let index = match arg {
+            let (index, packed) = match arg {
                 Source::Loaded { load, first } => {
                     let here = std::mem::replace(&mut self.cur, at);
                     let index = self.heap_index(*load, *first, sampler);
                     self.cur = here;
-                    index?
+                    let packed = packed_dword.map(|dword| {
+                        let is_packed = self.is_packed_store_source(arg, dword);
+                        self.s.m.bool(is_packed)
+                    });
+                    (index?, packed)
                 }
                 Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
+                    self.descriptor_phi(*inner, inner_args, sampler, packed_dword, depth - 1)?
                 }
                 _ => return Err(WHY),
             };
             incoming.push((index, at));
+            if let Some(packed) = packed {
+                packed_incoming.push((packed, at));
+            }
         }
         let join = self.block[block].ok_or(WHY)?;
         let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
-        Ok(phi)
+        let packed = packed_dword.map(|_| {
+            let phi = self.s.m.phi(join, self.s.t.i1);
+            self.s.m.set_phi(phi, packed_incoming);
+            phi
+        });
+        Ok((phi, packed))
     }
 
     /// Registers an immediate sampler constant and returns its slot index: a
@@ -11766,6 +11803,21 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    fn write_image_store(&mut self, h: V, coords: &[V], values: [V; 4], uint: bool) {
+        let mut args = vec![h];
+        args.extend_from_slice(coords);
+        args.extend(values);
+        args.push(self.s.m.i8(0xF));
+        self.s.op(
+            self.cur,
+            if uint { "textureStore.i32" } else { "textureStore.f32" },
+            Attr::NoUnwind,
+            self.s.t.void,
+            67,
+            &args,
+        );
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -11974,8 +12026,14 @@ impl<'a> Lower<'a> {
             if is_counter && raw_dmask != 1 && *d16 {
                 return Err("a 16-bit image store of some channels");
             }
+            let packed_store = if raw_dmask == 15 && !*d16 {
+                self.packed_store_at(inst.machine.offset, src)?
+            } else {
+                PackedStore::Float
+            };
             let single_uint = (raw_dmask == 1 && is_counter)
-                || (raw_dmask == 15 && !*d16 && self.is_packed_particle_atlas(src));
+                || matches!(packed_store, PackedStore::Uint);
+            let uint_props = (kind | 0x1000 | rov, 0x105);
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11992,23 +12050,11 @@ impl<'a> Lower<'a> {
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
-                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
+                let h = self.handle(site, src, false, uint_props)?;
                 let at = self.begin_guarded(guard);
                 // All four channels are written (the validator wants them
                 // all): the view has the first alone.
-                let mut args = vec![h];
-                args.extend(cs);
-                args.extend([x; 4]);
-                args.push(self.s.m.i8(0xF));
-                let void = self.s.t.void;
-                self.s.op(
-                    self.cur,
-                    "textureStore.i32",
-                    Attr::NoUnwind,
-                    void,
-                    67,
-                    &args,
-                );
+                self.write_image_store(h, &cs, [x; 4], true);
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
@@ -12050,22 +12096,31 @@ impl<'a> Lower<'a> {
                 };
                 packed += 1;
             }
-            let props = if is_counter { (kind | 0x1000 | rov, 0x105) } else { props };
-            let h = self.handle(site, src, false, props)?;
+            if let PackedStore::Mixed { index, is_uint } = packed_store {
+                let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
+                let uint = self.i32_of(v)?;
+                let at = self.begin_guarded(guard);
+                let uint_block = self.s.m.new_block();
+                let float_block = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(self.cur, Term::CondBr(is_uint, uint_block, float_block));
+                self.cur = uint_block;
+                let h = self.s.heap_handle_at(self.cur, index, false, false, uint_props, false);
+                self.write_image_store(h, &cs, [uint; 4], true);
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.cur = float_block;
+                let h = self.s.heap_handle_at(self.cur, index, false, false, props, false);
+                self.write_image_store(h, &cs, vals, false);
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.cur = join;
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            let h = self.handle(site, src, false, if is_counter { uint_props } else { props })?;
             let at = self.begin_guarded(guard);
-            let mut args = vec![h];
-            args.extend(cs);
-            args.extend(vals);
-            args.push(self.s.m.i8(0xF));
-            let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                if is_counter { "textureStore.i32" } else { "textureStore.f32" },
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            self.write_image_store(h, &cs, vals, is_counter);
             self.end_guarded(at, &[]);
             return Ok(());
         }

@@ -20,14 +20,14 @@ fn lower_store(words: &[u32]) -> Result<Lowered, ShaderError> {
 }
 
 fn lower_store_with_lds(words: &[u32], lds: bool) -> Result<Lowered, ShaderError> {
-    lower_store_at(words, lds, 0, 0, [0; 16])
+    lower_store_at(words, lds, 0, &[0], [0; 16])
 }
 
 fn lower_store_at(
     words: &[u32],
     lds: bool,
     slot: u8,
-    table_offset_dwords: u32,
+    offsets: &[u32],
     digest: [u8; 16],
 ) -> Result<Lowered, ShaderError> {
     let native = NativeProgram {
@@ -42,16 +42,19 @@ fn lower_store_at(
             user_data: 0,
             slot,
         }],
-        used: vec![UsedResource {
-            kind: ResourceType::Uav,
-            root: RootType::Table,
-            table_offset_dwords,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 8,
-            user_data: 0,
-            slot,
-        }],
+        used: offsets
+            .iter()
+            .map(|&table_offset_dwords| UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot,
+            })
+            .collect(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: (u32::from(lds) << 15) | (2 << 1),
             threads: [1, 1, 1],
@@ -145,35 +148,67 @@ fn partial_store_program(mask: u32, d16: bool) -> Vec<u32> {
 // This is a valid RGB9E5 word. Interpreted as an f32 it is a signaling NaN.
 pub(in crate::emit) const PACKED_ATLAS_TEXEL: u32 = 0x7f80_c001;
 
-fn atlas_store(slot: u8, offset: u32, digest: [u8; 16]) -> Lowered {
+const PACKED_ATLAS_SITES: [([u8; 16], usize); 2] = [
+    (
+        0xfcd23200_7a61d757_b052632e_dd2bdebd_u128.to_be_bytes(),
+        0x43c0,
+    ),
+    (
+        0x92328756_091f4dd7_62494dc0_7e8d80ac_u128.to_be_bytes(),
+        0x709c,
+    ),
+];
+
+fn position_store(words: &mut Vec<u32>, pc: usize) {
+    let inst = words.len() - 3;
+    words.splice(inst..inst, std::iter::repeat_n(0xBF80_0000, pc / 4 - inst)); // s_nop
+}
+
+fn atlas_store(slot: u8, offset: u32, digest: [u8; 16], pc: usize) -> Lowered {
     let mut words = program(
         STORE_2D,
         15,
         false,
-        &[PACKED_ATLAS_TEXEL, 1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits()],
+        &[
+            PACKED_ATLAS_TEXEL,
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+        ],
     );
     words[3] |= 4 * offset; // Load the eight dwords of this UAV.
-    lower_store_at(&words, false, slot, offset, digest).expect("atlas store lowers")
+    position_store(&mut words, pc);
+    lower_store_at(&words, false, slot, &[offset], digest).expect("atlas store lowers")
 }
 
 #[test]
 fn packed_atlas_store_changes_only_the_identified_shader_and_table_entry() {
-    for digest in super::PACKED_PARTICLE_ATLAS_DIGESTS {
+    for (digest, pc) in PACKED_ATLAS_SITES {
         let mut other_digest = digest;
         other_digest[15] ^= 1;
-        assert_ne!(atlas_store(1, 104, digest).dxil, atlas_store(1, 104, other_digest).dxil);
+        assert_ne!(
+            atlas_store(1, 104, digest, pc).dxil,
+            atlas_store(1, 104, other_digest, pc).dxil
+        );
+        assert_eq!(
+            atlas_store(1, 104, digest, pc + 4).dxil,
+            atlas_store(1, 104, other_digest, pc).dxil
+        );
         for (slot, offset) in [(1, 96), (0, 104)] {
-            assert_eq!(atlas_store(slot, offset, digest).dxil, atlas_store(slot, offset, other_digest).dxil);
+            assert_eq!(
+                atlas_store(slot, offset, digest, pc).dxil,
+                atlas_store(slot, offset, other_digest, pc).dxil
+            );
         }
     }
 }
 
 #[test]
-#[ignore = "requires VICTORY_TEST_DXC and VICTORY_TEST_DXV executable paths"]
+#[ignore = "requires VICTORY_TEST_DXC and a DXIL validator"]
 fn packed_atlas_store_lowers_to_uint32_and_keeps_the_other_entry_float() {
-    for digest in super::PACKED_PARTICLE_ATLAS_DIGESTS {
-        let packed = validate_and_dump(&atlas_store(1, 104, digest).dxil);
-        let ordinary = validate_and_dump(&atlas_store(1, 96, digest).dxil);
+    for (digest, pc) in PACKED_ATLAS_SITES {
+        let packed = validate_and_dump(&atlas_store(1, 104, digest, pc).dxil);
+        let ordinary = validate_and_dump(&atlas_store(1, 96, digest, pc).dxil);
         assert!(packed.contains("call void @dx.op.textureStore.i32("));
         assert!(packed.contains("%dx.types.ResourceProperties { i32 4098, i32 261 }"));
         assert!(!packed.contains("call void @dx.op.textureStore.f32("));
@@ -183,7 +218,8 @@ fn packed_atlas_store_lowers_to_uint32_and_keeps_the_other_entry_float() {
 }
 
 pub(in crate::emit) fn packed_atlas_store_shader() -> crate::emit::HostShader {
-    let shader = atlas_store(1, 104, super::PACKED_PARTICLE_ATLAS_DIGESTS[0]);
+    let (digest, pc) = PACKED_ATLAS_SITES[0];
+    let shader = atlas_store(1, 104, digest, pc);
     crate::emit::HostShader {
         stage: HwStage::Cs,
         dxil: shader.dxil,
@@ -194,6 +230,128 @@ pub(in crate::emit) fn packed_atlas_store_shader() -> crate::emit::HostShader {
         root_srvs: shader.root_srvs,
         root_uavs: shader.root_uavs,
         root_indexed_views: Vec::new(),
+    }
+}
+
+fn joined_store(float_offset: u32, digest: [u8; 16]) -> Lowered {
+    const JOINED_STORE_PC: usize = 0x2c8;
+    const UINT_OFFSET: u32 = 24;
+    let mut words = vec![
+        0xBE84_0300,
+        0xBE85_0380, // descriptor table s[4:5]
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0: a runtime input
+        0xBF85_0000, // s_cbranch_scc1 to the packed path
+    ];
+    let branch = words.len() - 1;
+    let float_channels = [1.0f32, -2.0, 4.0, 0.5].map(f32::to_bits);
+    let first_path = if float_offset == UINT_OFFSET {
+        [PACKED_ATLAS_TEXEL ^ 1; 4]
+    } else {
+        float_channels
+    };
+    fn load_and_write(words: &mut Vec<u32>, offset: u32, data: [u32; 4]) {
+        words.extend([0xF40C_0202, 0xFA00_0000 | 4 * offset]); // UAV -> s[8:15]
+        for (n, value) in data.into_iter().enumerate() {
+            words.extend([0x7E00_02FF | ((3 + n as u32) << 17), value]);
+        }
+    }
+    load_and_write(&mut words, float_offset, first_path);
+    let skip = words.len();
+    words.push(0xBF82_0000); // s_branch past the packed path
+    let packed = words.len();
+    load_and_write(&mut words, UINT_OFFSET, [PACKED_ATLAS_TEXEL; 4]);
+    let join = words.len();
+    words[branch] |= (packed - branch - 1) as u32;
+    words[skip] |= (join - skip - 1) as u32;
+    words.extend([
+        0x7E00_0280,
+        0x7E02_0280, // x = y = 0
+        STORE_2D | 15 << 8,
+        0x0002_0300,
+        S_ENDPGM,
+    ]);
+    position_store(&mut words, JOINED_STORE_PC);
+    lower_store_at(&words, false, 1, &[float_offset, UINT_OFFSET], digest)
+        .expect("joined store lowers")
+}
+
+const JOINED_STORE_DIGEST: [u8; 16] = 0x3cd0c3e6_9a110678_367a804c_183ffebd_u128.to_be_bytes();
+
+#[test]
+fn packed_stores_follow_the_descriptor_origin_at_a_join() {
+    for alternate in [16, 24] {
+        assert_ne!(
+            joined_store(alternate, JOINED_STORE_DIGEST).dxil,
+            joined_store(alternate, [0; 16]).dxil,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires VICTORY_TEST_DXC and a DXIL validator"]
+fn joined_store_keeps_the_native_uint_and_float_successors() {
+    let homogeneous = validate_and_dump(&joined_store(24, JOINED_STORE_DIGEST).dxil);
+    assert_eq!(
+        homogeneous
+            .matches("call void @dx.op.textureStore.i32(")
+            .count(),
+        1
+    );
+    assert!(!homogeneous.contains("call void @dx.op.textureStore.f32("));
+    assert!(!homogeneous.contains("phi i1"));
+
+    let mixed = validate_and_dump(&joined_store(16, JOINED_STORE_DIGEST).dxil);
+    assert_eq!(
+        mixed.matches("call void @dx.op.textureStore.i32(").count(),
+        1
+    );
+    assert_eq!(
+        mixed.matches("call void @dx.op.textureStore.f32(").count(),
+        1
+    );
+    let origin = mixed
+        .lines()
+        .find(|line| line.contains("phi i1"))
+        .expect("origin phi");
+    assert!(
+        origin.contains("true") && origin.contains("false"),
+        "{origin}"
+    );
+    let (pred, _) = origin.trim().split_once(" = ").unwrap();
+    let dispatch = mixed
+        .lines()
+        .find(|line| line.contains(&format!("br i1 {pred},")))
+        .expect("typed branch follows that exact origin phi");
+    let labels: Vec<_> = dispatch
+        .split("label %")
+        .skip(1)
+        .map(|s| s.trim().trim_end_matches(','))
+        .collect();
+    assert_eq!(labels.len(), 2, "{dispatch}");
+    let branch = |label: &str| {
+        let start = mixed
+            .lines()
+            .position(|line| {
+                line.starts_with(&format!("{label}:"))
+                    || line
+                        .trim_start()
+                        .starts_with(&format!("; <label>:{label} "))
+            })
+            .unwrap_or_else(|| panic!("typed successor {label} missing\n{mixed}"));
+        mixed
+            .lines()
+            .skip(start + 1)
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(branch(labels[0]).contains("@dx.op.textureStore.i32("));
+    assert!(branch(labels[1]).contains("@dx.op.textureStore.f32("));
+    for value in [1.0f32, -2.0, 4.0, 0.5] {
+        assert!(
+            mixed.contains(&value.to_bits().cast_signed().to_string()),
+            "{mixed}"
+        );
     }
 }
 
@@ -295,7 +453,7 @@ fn partial_d16_stores_consume_only_packed_source_registers() {
 /// instructions agree. Compare the official disassembler's result for
 /// explicit half conversion versus a d16 store, and validate both.
 #[test]
-#[ignore = "requires VICTORY_TEST_DXC and VICTORY_TEST_DXV executable paths"]
+#[ignore = "requires VICTORY_TEST_DXC and a DXIL validator"]
 fn partial_d16_stores_match_explicit_conversions_and_whole_texel_stores() {
     let packed = [0xC000_3C00u32, 0x4400_3800]; // 1, -2, 0.5, 4
     for (index, channels) in EXPECTED.into_iter().enumerate() {
@@ -341,7 +499,6 @@ fn partial_d16_stores_match_explicit_conversions_and_whole_texel_stores() {
 
 pub(super) fn validate_and_dump(dxil: &[u8]) -> String {
     let dxc = std::env::var_os("VICTORY_TEST_DXC").expect("set VICTORY_TEST_DXC to dxc");
-    let dxv = std::env::var_os("VICTORY_TEST_DXV").expect("set VICTORY_TEST_DXV to dxv");
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -362,16 +519,30 @@ pub(super) fn validate_and_dump(dxil: &[u8]) -> String {
     let scratch = Scratch(path);
     let file = scratch.0.join("shader.dxil");
     std::fs::write(&file, dxil).unwrap();
-    let validation = std::process::Command::new(dxv)
-        .arg(&file)
-        .output()
-        .expect("run dxv");
-    assert!(
-        validation.status.success(),
-        "DXIL validation failed: {}{}",
-        String::from_utf8_lossy(&validation.stdout),
-        String::from_utf8_lossy(&validation.stderr)
-    );
+    if let Some(dxv) = std::env::var_os("VICTORY_TEST_DXV") {
+        let validation = std::process::Command::new(dxv)
+            .arg(&file)
+            .output()
+            .expect("run dxv");
+        assert!(
+            validation.status.success(),
+            "DXIL validation failed: {}{}",
+            String::from_utf8_lossy(&validation.stdout),
+            String::from_utf8_lossy(&validation.stderr)
+        );
+    } else {
+        #[cfg(windows)]
+        {
+            use crate::emit::validator::Validator;
+            let mut validator = Validator::load(Validator::default_path().as_deref())
+                .expect("load the Windows SDK DXIL validator");
+            validator
+                .validate(&mut dxil.to_vec())
+                .expect("DXIL validation failed");
+        }
+        #[cfg(not(windows))]
+        panic!("set VICTORY_TEST_DXV to dxv");
+    }
     let dump = std::process::Command::new(dxc)
         .arg("-dumpbin")
         .arg(&file)
