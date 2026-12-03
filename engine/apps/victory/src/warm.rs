@@ -113,6 +113,7 @@ const STALL_COST_BYTES: u64 = (known::STALL_HINT_MAX * 48 + 256) as u64;
 struct EarlyPipelines<'a> {
     keys: HashSet<&'a str>,
     rank: HashMap<&'a str, usize>,
+    previous_rank: HashMap<&'a str, usize>,
     stalls: HashMap<&'a str, (Reverse<u32>, Reverse<u32>, u64)>,
     compile_ms: HashMap<&'a str, u32>,
     median_compile_ms: Option<u32>,
@@ -122,15 +123,22 @@ impl<'a> EarlyPipelines<'a> {
     fn read(early: &'a str, order: &'a str, compatibility: &str) -> Self {
         let keys: HashSet<_> = early.lines().collect();
         let mut rank = HashMap::new();
+        let mut previous_rank = HashMap::new();
         let mut lines = order.lines();
-        if lines.next().and_then(|header| header.split_once(' ')) == Some((FIRST_USE_FORMAT, compatibility)) {
+        let header = lines.next().and_then(|header| header.split_once(' '));
+        let first_use = match header {
+            Some((FIRST_USE_FORMAT, actual)) if actual == compatibility => Some(&mut rank),
+            Some((FIRST_USE_FORMAT, actual)) if is_hex(actual, 16) => Some(&mut previous_rank),
+            _ => None,
+        };
+        if let Some(first_use) = first_use {
             for (position, key) in lines.take(FIRST_USE_MAX).enumerate() {
-                if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) && keys.contains(key) {
-                    rank.entry(key).or_insert(position);
+                if is_hex(key, 32) && keys.contains(key) {
+                    first_use.entry(key).or_insert(position);
                 }
             }
         }
-        Self { keys, rank, ..Self::default() }
+        Self { keys, rank, previous_rank, ..Self::default() }
     }
 
     fn with_stalls(mut self, stalls: &'a str, compatibility: Option<&str>) -> Self {
@@ -257,17 +265,24 @@ fn selected(
     all
 }
 
-/// Automatic preflight only spends its deadline on compatible observations.
-/// Rank the learned set before applying the cap, even without cost history.
+/// Prefer compatible observations. After an update, the previous first-use
+/// order can still tell us which exact title pipelines to prepare.
 fn selected_critical(
     keys: &[String], completed: &HashSet<&str>, bad: &HashSet<&str>, early: &EarlyPipelines<'_>, limit: usize,
 ) -> Vec<usize> {
+    let eligible = |key: &str| !completed.contains(key) && !bad.contains(key);
     let mut all: Vec<usize> = keys.iter().enumerate().filter_map(|(n, key)| {
         let key = key.as_str();
-        (!completed.contains(key) && !bad.contains(key)
-            && (early.stalls.contains_key(key) || early.rank.contains_key(key))).then_some(n)
+        (eligible(key) && (early.stalls.contains_key(key) || early.rank.contains_key(key))).then_some(n)
     }).collect();
-    early.prioritize(keys, &mut all, early.median_compile_ms.is_some());
+    if all.is_empty() && !early.previous_rank.is_empty() {
+        all.extend(keys.iter().enumerate().filter_map(|(n, key)| {
+            (eligible(key) && early.previous_rank.contains_key(key.as_str())).then_some(n)
+        }));
+        all.sort_by_key(|&n| early.previous_rank[keys[n].as_str()]);
+    } else {
+        early.prioritize(keys, &mut all, early.median_compile_ms.is_some());
+    }
     all.truncate(limit);
     all
 }
@@ -1785,5 +1800,32 @@ mod tests {
         assert_eq!(selected_critical(&keys, &HashSet::from([refused]), &HashSet::new(), &early, 3), vec![2, 0]);
         let stale = EarlyPipelines::read(&used, &order, "stale").with_stalls(&stalls, Some("stale"));
         assert!(selected_critical(&keys, &HashSet::new(), &HashSet::new(), &stale, 3).is_empty());
+    }
+
+    #[test]
+    fn critical_library_falls_back_to_exact_catalogue_keys_in_previous_first_use_order() {
+        const PREVIOUS: &str = "5322250efbb44307";
+        const CURRENT: &str = "fc03ff17b00d62e1";
+        const FIRST: &str = "1b1a66a9f74087d3e80be848d64cb94e";
+        const SECOND: &str = "5b7031706e37cbabfbef9ecdbd714a07";
+        const TIMING_ONLY: &str = "423a5be9561a236428bf3b20a9fb6ad5";
+        const MISSING: &str = "00000000000000000000000000000001";
+        const UNOBSERVED: &str = "00000000000000000000000000000002";
+        const REFUSED: &str = "00000000000000000000000000000003";
+        const BAD: &str = "00000000000000000000000000000004";
+
+        let keys = [SECOND, FIRST, TIMING_ONLY, UNOBSERVED, REFUSED, BAD].map(str::to_owned);
+        let used = [MISSING, FIRST, SECOND, TIMING_ONLY, REFUSED, BAD].join("\n");
+        let order = format!("{FIRST_USE_FORMAT} {PREVIOUS}\n{MISSING}\n{UNOBSERVED}\n{REFUSED}\n{BAD}\n{FIRST}\n{SECOND}\n");
+        let stalls = format!("{} previous-context\n{TIMING_ONLY} 4 500 11\n", known::STALL_HINT_FORMAT);
+        let early = EarlyPipelines::read(&used, &order, CURRENT).with_stalls(&stalls, Some("current-context"));
+        let completed = HashSet::from([REFUSED]);
+        let bad = HashSet::from([BAD]);
+        assert_eq!(selected_critical(&keys, &completed, &bad, &early, 1), vec![1]);
+        assert_eq!(selected_critical(&keys, &completed, &bad, &early, 12), vec![1, 0]);
+
+        let current_stalls = format!("{} current-context\n{TIMING_ONLY} 4 500 11\n", known::STALL_HINT_FORMAT);
+        let early = early.with_stalls(&current_stalls, Some("current-context"));
+        assert_eq!(selected_critical(&keys, &completed, &bad, &early, 12), vec![2]);
     }
 }

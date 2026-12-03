@@ -7,6 +7,8 @@ COASTLINE PREVIEW 14 - 3 DECEMBER 2026
 - At the pipeline compile gate, give work requested by draws precedence over
   speculative preparation. Substantial repeated waits qualify for promotion
   when a previous draw already used part of the frame's wait budget.
+- Keep the previous launch's first-use priority for exact pipeline matches
+  when a shader update invalidates newer startup hints.
 - Save full-size F10 screenshots when screenshots are enabled in Game tests.
 
 COASTLINE PREVIEW 13 - 3 DECEMBER 2026
