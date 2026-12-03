@@ -162,7 +162,12 @@ fn specular() -> Option<Specular> {
         return None;
     }
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
-    *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
+    let specular = (*SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default())))?;
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_AMBIENT_SPECULAR_DIM") == Some(true) {
+        return Some(Specular { share: 0.0, sky: 0.0 });
+    }
+    Some(specular)
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the

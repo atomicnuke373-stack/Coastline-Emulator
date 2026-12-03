@@ -2780,6 +2780,9 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// Reflection-stage snapshots are saved once this list's fence lands.
+    #[cfg(feature = "diagnostics")]
+    reflection_backs: Vec<crate::capture::ReflectionReadback>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -4456,6 +4459,13 @@ fn read_backs(list: &HostList) {
                 }
                 buffer.Unmap(0, None);
             }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let captures = std::mem::take(&mut list.deferred().reflection_backs);
+        for capture in captures {
+            capture.save();
         }
     }
 }
@@ -7874,6 +7884,55 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// Copies the reflection UAV at this point in its producing list and
+    /// returns it to the tracked UAV state before the next use.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn snapshot_reflection(&self, resource: crate::object::This, label: &'static str) {
+        if !crate::capture::reflection_capture_due() {
+            return;
+        }
+        let Some(copy) = crate::resource::host_copy(resource) else { return };
+        let texture = &copy.texture;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
+        // Do not insert a copy barrier for a resource the current binding
+        // did not actually schedule as a UAV.
+        let tracked = self.states.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key).is_some_and(|(_, last, _)| *last == uav.0 as u32);
+        if !tracked {
+            return;
+        }
+        // SAFETY: the host copy holds this texture.
+        let desc = unsafe { texture.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.Format != DXGI_FORMAT_R11G11B10_FLOAT
+            || desc.MipLevels != 1
+            || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1
+            || desc.Width > 2560
+            || desc.Height > 1440
+        {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let Some((frame, sequence)) = crate::capture::claim_reflection_capture() else { return };
+        let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        self.keep(texture);
+        // SAFETY: this list tracks the texture as UAV and is open. The
+        // round-trip leaves that state intact even if allocation fails.
+        let readback = unsafe {
+            self.list.ResourceBarrier(&[transition(texture, uav, source)]);
+            let readback = crate::capture::read_back(&host.device, &self.list, texture);
+            self.list.ResourceBarrier(&[transition(texture, source, uav)]);
+            readback
+        };
+        if let Some((buffer, footprint)) = readback {
+            self.deferred().reflection_backs.push(crate::capture::ReflectionReadback {
+                frame, sequence, label, resource: resource as usize, buffer, footprint,
+            });
+        }
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

@@ -33,6 +33,9 @@ mod heap_sweep;
 const FINAL_GATHER_FIRST: &str = "2dc364df5d3278b8";
 const FINAL_GATHER_TABLE: u8 = 1;
 const FINAL_GATHER_CONTRIBUTIONS: [u32; 2] = [96, 104];
+const REFLECTION_RAY_MISS: &str = "06bb6e728c7c99bf";
+const REFLECTION_FRAME_STENCIL: u32 = 448;
+const REFLECTION_FRAME_DEPTH: u32 = 752;
 
 fn final_gather_contribution(
     view: &View,
@@ -211,6 +214,36 @@ fn depth_matches_stencil(stencil: &View, depth: &View) -> bool {
         && d[2] == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
         && s[4..6] == d[4..6]
         && s[7] == d[7]
+}
+
+/// The reflection pass shares a frame table with its screen-space resolve.
+/// The depth plane paired with the frame stencil is of the same view. Its
+/// depth must cover the twice-resolution frame, not a smaller surface or mip.
+fn reflection_frame_depth_valid(
+    stencil: &View,
+    depth: &View,
+    scene: &D3D12_RESOURCE_DESC,
+    reflection: &D3D12_RESOURCE_DESC,
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+    };
+    let View::Shader(_, Some(words)) = depth else { return false };
+    depth_matches_stencil(stencil, depth)
+        && crate::resource::pc_format(words[0]) == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS.0 as u32
+        && words[4] == 0
+        && words[5] != 0
+        && scene.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && matches!(scene.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+        && scene.DepthOrArraySize == 1
+        && scene.SampleDesc.Count == 1
+        && reflection.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && reflection.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && reflection.DepthOrArraySize == 1
+        && reflection.SampleDesc.Count == 1
+        && scene.Width.abs_diff(reflection.Width * 2) <= 1
+        && scene.Height.abs_diff(reflection.Height * 2) <= 1
 }
 
 thread_local! {
@@ -4117,9 +4150,10 @@ impl State {
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
-        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+        let Some(stage) = p.stages.first() else {
             return false;
         };
+        let t = stage.translated();
         // Which surfaces the miss program's rays are of (its first root
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
@@ -4253,6 +4287,48 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        let reflection_frame_depth = || {
+            if stage.shader.hash != REFLECTION_RAY_MISS {
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            if crate::ab::pick("VICTORY_REFLECTION_SCENE_DEPTH") == Some(false) {
+                return None;
+            }
+            let (reflected, _) = image.as_ref()?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).first() else { return None };
+            let source_heap = self.heap_of(table)?;
+            if !std::ptr::eq(source_heap.host()?, heap) {
+                return None;
+            }
+            let handle = table.checked_add(u64::from(REFLECTION_FRAME_DEPTH) * 4)?;
+            let slot = source_heap.index(handle)?;
+            let depth = view_at((0, REFLECTION_FRAME_DEPTH))?;
+            let stencil = view_at((0, REFLECTION_FRAME_STENCIL))?;
+            let View::Shader(resource, _) = depth else { return None };
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: this view holds a live texture.
+            let desc = unsafe { host.GetDesc() };
+            if !reflection_frame_depth_valid(&stencil, &depth, &desc, reflected) {
+                return None;
+            }
+            let index = if let Some(&(_, start)) = self.ambient_tables.iter().find(|&&(slot, _)| slot == 0) {
+                // The exact miss shader reads s0+1000, so its snapshot
+                // includes the frame depth's earlier slot.
+                start / 32 + REFLECTION_FRAME_DEPTH / 8
+            } else {
+                if heap.mirror(slot, handle, true).as_ref() != Some(&depth) {
+                    return None;
+                }
+                slot
+            };
+            // The title's miss shader does not read this slot. Arrange the
+            // depth-plane transfer and shader-resource state for our read.
+            readable(list, ResourceType::Srv, &depth);
+            #[cfg(feature = "diagnostics")]
+            once!(layer, "reflection estimate uses the verified scene depth plane");
+            Some((desc, heap.gpu_handle(index)))
+        };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 let (output, _) = image.as_ref()?;
@@ -4272,12 +4348,12 @@ impl State {
                 });
                 companion.or_else(|| scan(ResourceType::Srv, &fits))
             }),
-            Role::Miss => usual_depth(MISS_DEPTH)
+            Role::Miss => reflection_frame_depth().or_else(|| usual_depth(MISS_DEPTH)
                 .filter(|(d, _)| {
                     image.as_ref().is_some_and(|(i, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
                     })
-                })
+                }))
                 .or_else(|| {
                 let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 // The picture's depth: twice the rays' image each way (run
@@ -5865,6 +5941,20 @@ impl State {
         } else {
             self.drew(Some(p));
         }
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH && !joined && crate::capture::reflection_capture_due() {
+            match p.stages.first().map(|stage| stage.shader.hash.as_str()) {
+                Some("06bb6e728c7c99bf") => {
+                    unsettle_indirect(list);
+                    self.snapshot_reflection(list, 104, "ray-miss");
+                }
+                Some("130d3d04172e5456" | "4be59685cba35bdf") => {
+                    unsettle_indirect(list);
+                    self.snapshot_reflection(list, 128, "screen-resolve");
+                }
+                _ => {}
+            }
+        }
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
         // execution held back is recorded first. (Not after one joined to
@@ -5876,6 +5966,10 @@ impl State {
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
+                #[cfg(feature = "diagnostics")]
+                if crate::capture::reflection_capture_due() {
+                    self.snapshot_reflection(list, 104, "miss-estimate");
+                }
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
@@ -5889,6 +5983,14 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn snapshot_reflection(&self, list: &HostList, offset: u32, label: &'static str) {
+        let Some(Root::Table(table)) = self.roots_ref(true).get(1) else { return };
+        let Some(view) = table.checked_add(u64::from(offset) * 4).and_then(crate::descriptor::view) else { return };
+        let View::Unordered(resource, ..) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else { return };
+        list.snapshot_reflection(resource as This, label);
     }
 }
 
@@ -6518,6 +6620,56 @@ mod tests {
             desc[2] = 0;
             assert!(!depth_matches_stencil(&stencil, &View::Shader(resource, Some(desc))));
         }
+    }
+
+    #[test]
+    fn reflection_estimate_selects_the_full_scene_depth_plane() {
+        use super::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, DXGI_SAMPLE_DESC,
+        };
+        let view = |resource, format: DXGI_FORMAT, plane, mip| {
+            let mut words = [0; 10];
+            words[0] = format.0 as u32;
+            words[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+            words[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            words[4] = mip;
+            words[5] = 1;
+            words[6] = plane;
+            View::Shader(resource, Some(words))
+        };
+        let scene = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+            Width: 2560,
+            Height: 1440,
+            DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let reflection = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Width: 1280,
+            Height: 720,
+            ..scene
+        };
+        let stencil = view(7, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1, 0);
+        let depth = view(7, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0, 0);
+        assert!(reflection_frame_depth_valid(&stencil, &depth, &scene, &reflection));
+        for incompatible in [
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ..scene },
+            D3D12_RESOURCE_DESC { Width: 1280, ..scene },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..scene },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..scene },
+        ] {
+            assert!(!reflection_frame_depth_valid(&stencil, &depth, &incompatible, &reflection));
+        }
+        let different_resource = view(8, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0, 0);
+        assert!(!reflection_frame_depth_valid(&stencil, &different_resource, &scene, &reflection));
+        let stencil_mip = view(7, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1, 1);
+        let depth_mip = view(7, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0, 1);
+        assert!(!reflection_frame_depth_valid(&stencil_mip, &depth_mip, &scene, &reflection));
     }
 
     #[test]

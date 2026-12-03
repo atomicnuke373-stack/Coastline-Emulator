@@ -28,6 +28,118 @@ pub(crate) fn take_request() -> bool {
     REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "diagnostics")]
+static REFLECTION_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Polls an opt-in text file containing a future present number. Arm the
+/// stage copies ahead of that frame and request the matching final screenshot.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reflection_capture_present(frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| {
+        folder()?;
+        std::env::var_os("COASTLINE_REFLECTION_CAPTURE_FRAME_FILE").map(PathBuf::from)
+    }) else {
+        return;
+    };
+    if let Some(future) = std::fs::read_to_string(file).ok().and_then(|s| s.trim().parse::<u64>().ok())
+        && future > frame
+    {
+        let previous = REFLECTION_FRAME.swap(future, Relaxed);
+        if previous != future {
+            tracing::info!(frame = future, "reflection pass capture armed");
+        }
+    }
+    if REFLECTION_FRAME.load(Relaxed) == frame {
+        request();
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reflection_capture_due() -> bool {
+    REFLECTION_FRAME.load(std::sync::atomic::Ordering::Relaxed) == crate::queue::presented() + 1
+}
+
+/// Each stage in the three screen-space reflection layers can supply a
+/// copy, with a fixed limit for the selected recording frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn claim_reflection_capture() -> Option<(u64, u32)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static CLAIMED: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
+    let frame = crate::queue::presented() + 1;
+    if REFLECTION_FRAME.load(Relaxed) != frame {
+        return None;
+    }
+    let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    if claimed.0 != frame {
+        *claimed = (frame, 0);
+    }
+    if claimed.1 >= 12 {
+        return None;
+    }
+    claimed.1 += 1;
+    Some(*claimed)
+}
+
+/// The readback buffer belongs to the list that copied the reflection UAV.
+#[cfg(feature = "diagnostics")]
+pub(crate) struct ReflectionReadback {
+    pub frame: u64,
+    pub sequence: u32,
+    pub label: &'static str,
+    pub resource: usize,
+    pub buffer: ID3D12Resource,
+    pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+}
+
+#[cfg(feature = "diagnostics")]
+impl ReflectionReadback {
+    /// Called after the producer list's fence lands. Keep the exact HDR
+    /// values, with a fixed exposure for comparable preview images.
+    pub(crate) fn save(self) {
+        let Some(folder) = folder() else { return };
+        let f = self.footprint.Footprint;
+        let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+        let name = format!("reflection-{}-{:02}-{}-{:#x}-{}x{}", self.frame, self.sequence, self.label, self.resource, w, h);
+        let mut data = std::ptr::null_mut();
+        let mut raw = Vec::with_capacity(w * h * 4);
+        // SAFETY: the list's fence completed, and each row of the footprint
+        // contains at least w packed RGB texels.
+        unsafe {
+            if self.buffer.Map(0, None, Some(&mut data)).is_err() {
+                return;
+            }
+            if !data.is_null() {
+                for y in 0..h {
+                    raw.extend_from_slice(std::slice::from_raw_parts(data.cast::<u8>().add(y * pitch), w * 4));
+                }
+            }
+            self.buffer.Unmap(0, None);
+        }
+        if raw.is_empty() {
+            return;
+        }
+        let path = folder.join(format!("{name}.r11g11b10"));
+        if let Err(error) = std::fs::write(&path, &raw) {
+            tracing::warn!(%error, path = %path.display(), "reflection pass capture not saved");
+            return;
+        }
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for p in raw.chunks_exact(4) {
+            let v = u32::from_le_bytes(p.try_into().unwrap());
+            for c in [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5)] {
+                rgb.push((c.max(0.0).min(1.0).sqrt() * 255.0).round() as u8);
+            }
+        }
+        let preview = folder.join(format!("{name}.png"));
+        if let Err(error) = std::fs::write(&preview, png(f.Width, f.Height, &rgb)) {
+            tracing::warn!(%error, path = %preview.display(), "reflection pass preview not saved");
+        }
+        tracing::info!(path = %path.display(), "reflection pass capture saved");
+    }
+}
+
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();

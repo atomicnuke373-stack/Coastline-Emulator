@@ -624,7 +624,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if hashes.is_empty() || crate::ab::pick("VICTORY_SKIP_PIPELINES") == Some(false) {
         return None;
     }
     p.shaders

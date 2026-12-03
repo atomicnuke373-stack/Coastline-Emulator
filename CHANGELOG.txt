@@ -1,3 +1,9 @@
+COASTLINE PREVIEW 12 - 3 DECEMBER 2026
+
+- Use the verified scene depth plane for reflected rays in place of the
+  discarded placeholder. This prevents bright outdoor sky from washing
+  out the indoor floor and nearby reflective surfaces when the camera turns.
+
 COASTLINE PREVIEW 11 - 3 DECEMBER 2026
 
 - Split wide FinalGather tile lists into valid prefix and tail dispatches
