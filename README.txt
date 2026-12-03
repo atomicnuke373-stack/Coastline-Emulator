@@ -1,4 +1,8 @@
-COASTLINE EMULATOR — PREVIEW 14
+COASTLINE EMULATOR — PREVIEW 15
+
+The reflection fallback verifies its scene-depth descriptor before reading
+it and preserves the luminance limit of an existing reflection sample.
+Startup pipeline preparation saves completed work before its deadline.
 
 The renderer preserves packed lighting writes across the audited passes.
 First-time texture uploads keep moving during retries, and draws waiting

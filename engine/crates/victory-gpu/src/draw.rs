@@ -246,6 +246,23 @@ fn reflection_frame_depth_valid(
         && scene.Height.abs_diff(reflection.Height * 2) <= 1
 }
 
+/// Frame depth is an extra SRV the miss shader does not bind. Use the
+/// list's private copy if it contains the view, or verify the title slot.
+fn reflection_depth_descriptor_index(
+    dword_offset: u32,
+    title_slot: u32,
+    snapshot: Option<(u32, u32)>,
+    mirror_matches: impl FnOnce() -> bool,
+) -> Option<u32> {
+    let offset = dword_offset / 8;
+    if let Some((first, count)) = snapshot
+        && offset < count
+    {
+        return first.checked_add(offset);
+    }
+    mirror_matches().then_some(title_slot)
+}
+
 thread_local! {
     /// The read-only depth target of this bind (0: none), and whether
     /// the bind made a shader view of that same texture readable.
@@ -4287,6 +4304,31 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        let frame_depth_table = || {
+            let Some(&Root::Table(table)) = self.roots_ref(true).first() else { return None };
+            let source = self.heap_of(table)?;
+            if !std::ptr::eq(source.host()?, heap) {
+                return None;
+            }
+            let snapshot = if let Some(&(_, start)) = self.ambient_tables.iter().find(|&&(slot, _)| slot == 0) {
+                let first = start / 32;
+                let owner = std::ptr::from_ref(source) as usize;
+                let id = heap.id();
+                let &(_, _, _, count) = self.dynamic.iter().rev().find(|&&(h, i, f, _)| {
+                    h == owner && i == id && f == first
+                })?;
+                Some((first, count))
+            } else {
+                None
+            };
+            Some((table, source, snapshot))
+        };
+        let frame_depth_index = |offset, slot, handle, snapshot, depth: &View| {
+            reflection_depth_descriptor_index(offset, slot, snapshot, || {
+                let Some(view) = heap.mirror(slot, handle, true) else { return false };
+                crate::descriptor::host::placed_texture(&view).as_ref().unwrap_or(&view) == depth
+            })
+        };
         let reflection_frame_depth = || {
             if stage.shader.hash != REFLECTION_RAY_MISS {
                 return None;
@@ -4296,13 +4338,9 @@ impl State {
                 return None;
             }
             let (reflected, _) = image.as_ref()?;
-            let Some(&Root::Table(table)) = self.roots_ref(true).first() else { return None };
-            let source_heap = self.heap_of(table)?;
-            if !std::ptr::eq(source_heap.host()?, heap) {
-                return None;
-            }
+            let (table, source, snapshot) = frame_depth_table()?;
             let handle = table.checked_add(u64::from(REFLECTION_FRAME_DEPTH) * 4)?;
-            let slot = source_heap.index(handle)?;
+            let slot = source.index(handle)?;
             let depth = view_at((0, REFLECTION_FRAME_DEPTH))?;
             let stencil = view_at((0, REFLECTION_FRAME_STENCIL))?;
             let View::Shader(resource, _) = depth else { return None };
@@ -4312,16 +4350,7 @@ impl State {
             if !reflection_frame_depth_valid(&stencil, &depth, &desc, reflected) {
                 return None;
             }
-            let index = if let Some(&(_, start)) = self.ambient_tables.iter().find(|&&(slot, _)| slot == 0) {
-                // The exact miss shader reads s0+1000, so its snapshot
-                // includes the frame depth's earlier slot.
-                start / 32 + REFLECTION_FRAME_DEPTH / 8
-            } else {
-                if heap.mirror(slot, handle, true).as_ref() != Some(&depth) {
-                    return None;
-                }
-                slot
-            };
+            let index = frame_depth_index(REFLECTION_FRAME_DEPTH, slot, handle, snapshot, &depth)?;
             // The title's miss shader does not read this slot. Arrange the
             // depth-plane transfer and shader-resource state for our read.
             readable(list, ResourceType::Srv, &depth);
@@ -4390,14 +4419,12 @@ impl State {
                     DXGI_FORMAT_R32G8X24_TYPELESS,
                 };
                 let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
-                let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
-                let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
-                    Some(m) => m.1,
-                    None => self.user_value(true, 0, RootType::Table, 0),
-                };
-                let mut plain = None;
+                let (table, source, snapshot) = frame_depth_table()?;
+                let mut chosen = None;
                 for offset in (0..1600u32).step_by(8) {
-                    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
+                    let handle = table.checked_add(u64::from(offset) * 4)?;
+                    let Some(slot) = source.index(handle) else { break };
+                    let Some(view) = crate::descriptor::view(handle) else { continue };
                     let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
                     if stencil_view(&view) {
                         continue;
@@ -4412,20 +4439,27 @@ impl State {
                     if !fits {
                         continue;
                     }
-                    let found = (d, heap.gpu_handle((start + offset * 4) / 32));
-                    match d.Format {
-                        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
-                            static WIDE: AtomicU64 = AtomicU64::new(0);
-                            if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
-                                tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
-                            }
-                            return Some(found);
+                    let wide = match d.Format {
+                        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => true,
+                        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if chosen.is_none() => false,
+                        _ => continue,
+                    };
+                    let Some(index) = frame_depth_index(offset, slot, handle, snapshot, &view) else {
+                        continue;
+                    };
+                    chosen = Some((d, view, index));
+                    if wide {
+                        static WIDE: AtomicU64 = AtomicU64::new(0);
+                        if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
                         }
-                        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(found),
-                        _ => {}
+                        break;
                     }
                 }
-                plain
+                let (desc, view, index) = chosen?;
+                // This extra SRV was not prepared by the miss shader's bind.
+                readable(list, ResourceType::Srv, &view);
+                Some((desc, heap.gpu_handle(index)))
             }),
             Role::Radiance | Role::Air => image,
         };
@@ -6670,6 +6704,39 @@ mod tests {
         let stencil_mip = view(7, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1, 1);
         let depth_mip = view(7, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0, 1);
         assert!(!reflection_frame_depth_valid(&stencil_mip, &depth_mip, &scene, &reflection));
+    }
+
+    #[test]
+    fn reflection_depth_uses_the_exact_slot_within_the_private_snapshot() {
+        use super::{REFLECTION_FRAME_DEPTH, reflection_depth_descriptor_index};
+
+        let outside_static_heap = 123_000;
+        let expected = outside_static_heap + REFLECTION_FRAME_DEPTH / 8;
+        assert_eq!(
+            reflection_depth_descriptor_index(
+                REFLECTION_FRAME_DEPTH,
+                19,
+                Some((outside_static_heap, REFLECTION_FRAME_DEPTH / 8 + 1)),
+                || panic!("a captured slot must use its private descriptor"),
+            ),
+            Some(expected),
+        );
+    }
+
+    #[test]
+    fn reflection_depth_checks_the_title_view_outside_the_private_snapshot() {
+        use super::{REFLECTION_FRAME_DEPTH, reflection_depth_descriptor_index};
+
+        for snapshot in [None, Some((123_000, REFLECTION_FRAME_DEPTH / 8))] {
+            assert_eq!(
+                reflection_depth_descriptor_index(REFLECTION_FRAME_DEPTH, 19, snapshot, || true),
+                Some(19),
+            );
+            assert_eq!(
+                reflection_depth_descriptor_index(REFLECTION_FRAME_DEPTH, 19, snapshot, || false),
+                None,
+            );
+        }
     }
 
     #[test]

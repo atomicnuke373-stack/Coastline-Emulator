@@ -512,6 +512,14 @@ fn wait(p: &Arc<Pending>, frame: u64) {
     #[cfg(feature = "diagnostics")]
     let state_before = p.queue_state.load(Ordering::Relaxed);
     let started = Instant::now();
+    if shared && !screen && left >= budget / 2 && urgent_enabled()
+        && p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) == REQUESTED
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.prioritize_active_wait(p) {
+            AVAILABLE.notify_all();
+        }
+    }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut blocked = false;
@@ -549,7 +557,7 @@ fn wait(p: &Arc<Pending>, frame: u64) {
     if blocked {
         super::library::note_stall(&p.key, frame, waited);
     }
-    if blocked && !screen && exhausted_substantial_budget(left, budget, elapsed) && urgent_enabled()
+    if !shared && blocked && !screen && exhausted_substantial_budget(left, budget, elapsed) && urgent_enabled()
         && p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) == REQUESTED
         && p.second_timeout_frame(frame)
     {
@@ -787,6 +795,25 @@ impl Queue {
             return false;
         };
         self.urgent.push_back(self.requested.remove(index).expect("selected a requested pipeline"));
+        true
+    }
+
+    /// The recorder holding most of the shared wait budget is waiting now.
+    /// Move its queue entry ahead of old timeouts without adding a job or
+    /// skipping the normal urgent burst limit.
+    fn prioritize_active_wait(&mut self, p: &Arc<Pending>) -> bool {
+        let entry = if let Some(index) = self.urgent.iter().position(|waiting| Arc::ptr_eq(waiting, p)) {
+            if index == 0 {
+                return false;
+            }
+            self.urgent.remove(index)
+        } else {
+            let Some(index) = self.requested.iter().position(|waiting| Arc::ptr_eq(waiting, p)) else {
+                return false;
+            };
+            self.requested.remove(index)
+        };
+        self.urgent.push_front(entry.expect("selected a requested pipeline"));
         true
     }
 
@@ -1502,6 +1529,29 @@ mod tests {
         assert!(exhausted_substantial_budget(left, budget, Duration::from_millis(439)));
         assert!(!exhausted_substantial_budget(left, budget, Duration::from_millis(437)));
         assert!(!exhausted_substantial_budget(Duration::from_millis(249), budget, budget));
+    }
+
+    #[test]
+    fn active_recording_wait_overtakes_old_urgency_without_duplicating_work() {
+        let mut queue = Queue::new();
+        let ordinary = Arc::new(Pending::new(Vec::new(), None));
+        let old_timeout = Arc::new(Pending::new(Vec::new(), None));
+        let active = Arc::new(Pending::new(Vec::new(), None));
+        for pipeline in [&ordinary, &old_timeout, &active] {
+            queue.push_as(pipeline, REQUESTED, false);
+        }
+        assert!(queue.promote_urgent(&old_timeout));
+        assert!(queue.prioritize_active_wait(&active));
+        assert!(queue.prioritize_active_wait(&old_timeout));
+        assert!(queue.prioritize_active_wait(&active));
+        assert!(!queue.prioritize_active_wait(&active));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::Requested, 1).unwrap(), &active));
+        assert!(!queue.prioritize_active_wait(&active));
+
+        queue.urgent_streak = MAX_URGENT_BURST;
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::Requested, 1).unwrap(), &ordinary));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::Requested, 1).unwrap(), &old_timeout));
+        assert!(queue.pop(WorkerKind::Requested, 1).is_none());
     }
 
     #[test]

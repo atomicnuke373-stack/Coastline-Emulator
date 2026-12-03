@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -378,7 +378,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         selected(&keys, &completed, &bad, &early, again, used, limit)
     };
     if host_library {
-        return bounded_host_library(&dir, &keys, &all, jobs.unwrap_or(1));
+        return bounded_host_library(&dir, &keys, &all, jobs.unwrap_or(1), critical);
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -575,7 +575,7 @@ fn check_host_library_options(jobs: Option<usize>, limit: Option<usize>, used: b
     Ok(())
 }
 
-fn bounded_host_library(dir: &Path, keys: &[String], all: &[usize], jobs: usize) -> Result<()> {
+fn bounded_host_library(dir: &Path, keys: &[String], all: &[usize], jobs: usize, critical: bool) -> Result<()> {
     let jobs = jobs.min(all.len());
     println!("host pipeline library preparation: {} selected, {jobs} jobs", all.len());
     if all.is_empty() {
@@ -584,10 +584,13 @@ fn bounded_host_library(dir: &Path, keys: &[String], all: &[usize], jobs: usize)
     let began = Instant::now();
     let (confirmed, driver_only, unconfirmed) =
         (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let checkpoint = critical && jobs == 1;
+    let (checkpoint_bytes, checkpoint_stores) = (AtomicU64::new(0), AtomicU64::new(0));
     std::thread::scope(|scope| {
         for t in 0..jobs {
             let work: Vec<_> = all.iter().copied().skip(t).step_by(jobs).collect();
             let (confirmed, driver_only, unconfirmed) = (&confirmed, &driver_only, &unconfirmed);
+            let (checkpoint_bytes, checkpoint_stores) = (&checkpoint_bytes, &checkpoint_stores);
             scope.spawn(move || known::with_warm_worker(|| {
                 known::make_with_library_status(dir, &work, |index, result| {
                     if let Some((ms, result, library)) = result {
@@ -600,12 +603,28 @@ fn bounded_host_library(dir: &Path, keys: &[String], all: &[usize], jobs: usize)
                             count.fetch_add(1, Ordering::Relaxed);
                         }
                         println!("host pipeline library key {} {result:?} in {ms:.1} ms ({library:?})", keys[index]);
+                        if checkpoint_critical_pipeline(checkpoint, work.last() != Some(&index), result, library) {
+                            // The launcher can end a critical pass during its
+                            // next driver call. Save this serial build now.
+                            match known::keep_prepared_library() {
+                                Ok((bytes, stored, _)) => {
+                                    checkpoint_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                    checkpoint_stores.fetch_add(stored, Ordering::Relaxed);
+                                    if stored != 0 {
+                                        println!("host pipeline library checkpoint: {stored} stored, {bytes} bytes written");
+                                    }
+                                }
+                                Err(error) => eprintln!("host pipeline library checkpoint will retry at the next save: {error}"),
+                            }
+                        }
                     }
                 });
             }));
         }
     });
     let (bytes, stored, loaded) = known::keep_prepared_library().context("committing the prepared host pipeline library")?;
+    let bytes = bytes + checkpoint_bytes.into_inner();
+    let stored = stored + checkpoint_stores.into_inner();
     let confirmed = confirmed.into_inner();
     let driver_only = driver_only.into_inner();
     let unconfirmed = unconfirmed.into_inner();
@@ -615,6 +634,12 @@ fn bounded_host_library(dir: &Path, keys: &[String], all: &[usize], jobs: usize)
     check_host_library_results(all.len(), confirmed, driver_only, unconfirmed, stored, loaded)?;
     println!("host pipeline library ready: {confirmed} confirmed, {driver_only} driver-only");
     Ok(())
+}
+
+fn checkpoint_critical_pipeline(
+    checkpoint: bool, more: bool, result: known::Preparation, library: known::LibraryPreparation,
+) -> bool {
+    checkpoint && more && result == known::Preparation::Prepared && library == known::LibraryPreparation::Confirmed
 }
 
 fn check_host_library_results(
@@ -1855,5 +1880,17 @@ mod tests {
         assert!(check_host_library_results(12, 9, 2, 1, 0, 12).is_err());
         assert!(check_host_library_results(12, 10, 2, 0, 0, 9).is_err());
         assert!(check_host_library_results(12, 9, 2, 0, 0, 12).is_err());
+    }
+
+    #[test]
+    fn serial_critical_preflight_checkpoints_before_another_build() {
+        use known::{LibraryPreparation, Preparation};
+
+        assert!(checkpoint_critical_pipeline(true, true, Preparation::Prepared, LibraryPreparation::Confirmed));
+        assert!(!checkpoint_critical_pipeline(true, true, Preparation::Prepared, LibraryPreparation::DriverOnlyStaticSamplers));
+        assert!(!checkpoint_critical_pipeline(true, true, Preparation::Prepared, LibraryPreparation::Unconfirmed));
+        assert!(!checkpoint_critical_pipeline(true, true, Preparation::Retry, LibraryPreparation::Unconfirmed));
+        assert!(!checkpoint_critical_pipeline(true, false, Preparation::Prepared, LibraryPreparation::Confirmed));
+        assert!(!checkpoint_critical_pipeline(false, true, Preparation::Prepared, LibraryPreparation::Confirmed));
     }
 }

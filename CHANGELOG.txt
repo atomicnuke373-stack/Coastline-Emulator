@@ -1,3 +1,13 @@
+COASTLINE PREVIEW 15 - 3 DECEMBER 2026
+
+- Verify and prepare the extra scene-depth descriptor before reflection
+  fallback reads it. Keep the same depth format and resolution preference.
+- Bound reflection fallback energy by the game's existing reflection sample
+  where it supplies one. Unwritten samples can still use the fallback.
+- Prioritize the pipeline holding up the current frame over older urgent
+  requests. Save finished startup preparations before the next pipeline
+  starts so the deadline preserves completed work.
+
 COASTLINE PREVIEW 14 - 3 DECEMBER 2026
 
 - Preserve packed RGB9E5 writes in the audited lighting, reflection, sky,

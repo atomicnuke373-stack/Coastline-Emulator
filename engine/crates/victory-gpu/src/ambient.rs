@@ -223,6 +223,25 @@ bool invalid_scattering(float3 c) {
 }
 "#;
 
+const REFLECTION_BLEND: &str = r#"
+float3 blend_reflection(float3 estimate, float3 native_light, float native_share, bool limit_energy) {
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    estimate = invalid_scattering(estimate) ? 0.0 : max(estimate, 0.0);
+    native_light = invalid_scattering(native_light) ? 0.0 : max(native_light, 0.0);
+    float available = dot(native_light, luma);
+    float requested = dot(estimate, luma);
+    // The camera's radiance estimate can borrow light from an unrelated
+    // surface. Replace the color of an existing response without raising
+    // its luminance. An unwritten texel can still use the estimate itself.
+    if (limit_energy && available > 0.0 && requested > available) {
+        estimate *= available / requested;
+        requested = available;
+    }
+    native_light *= min(1.0, requested / max(available, 1e-6));
+    return lerp(estimate, native_light, native_share);
+}
+"#;
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
@@ -403,12 +422,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
-    float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    // This role uses `most` to enable the luminance limit. The diffuse
+    // raise pass uses the same root word as its estimate multiplier.
+    reflected[at.xy] = blend_reflection(found, reflected[at.xy], constant, most > 0.0);
 }
 #endif
 
@@ -542,7 +558,8 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SCATTER_FINITE}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let reflection = if part == "REFLECT" { REFLECTION_BLEND } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{SCATTER_FINITE}\n{reflection}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -746,7 +763,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    #[cfg(feature = "diagnostics")]
+    let limit_reflection = crate::ab::pick("COASTLINE_REFLECTION_ENERGY_LIMIT").unwrap_or(true);
+    #[cfg(not(feature = "diagnostics"))]
+    let limit_reflection = true;
+    words[9] = if role == Role::Miss {
+        f32::from(u8::from(limit_reflection)).to_bits()
+    } else {
+        4.0f32.to_bits()
+    };
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
@@ -883,14 +908,56 @@ mod tests {
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
     }
 
-    /// Run the production nonfinite predicate on the GPU. Finite values
-    /// retain every bit; a NaN or either infinity in any channel clears RGB.
+    fn check_pixels<const N: usize>(source: &str, inputs: &[[u32; N]]) -> Option<Vec<u32>> {
+        let Some(host) = host() else {
+            assert!(std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_none(), "required ambient fixture needs a D3D12 device");
+            return None;
+        };
+        let code = crate::host::compile(source, s!("check"), s!("cs_5_1")).expect("ambient pixel fixture compiles");
+        // SAFETY: the root signature is embedded in the compiled shader.
+        let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code) }.unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed root signature outlives pipeline creation.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // SAFETY: the description points at live objects and shader bytes.
+        let pipeline: ID3D12PipelineState = unsafe { host.device.CreateComputePipelineState(&desc) }.unwrap();
+        let bytes = (inputs.len() * 16) as u64;
+        let output = host.uav_buffer(bytes).unwrap();
+        let readback = host.read_back_buffer(bytes).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: live buffers and pipeline on an open list. Each invocation
+        // writes one disjoint 16-byte result within the output allocation.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            for words in inputs {
+                list.list.SetComputeRoot32BitConstants(0, N as u32, words.as_ptr().cast(), 0);
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&readback, 0, &output, 0, bytes);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        let mut pointer = std::ptr::null_mut();
+        // SAFETY: the GPU completed and the readback allocation holds every
+        // case. The mapping is read only and released before resources drop.
+        unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut pointer)).unwrap();
+            let actual = std::slice::from_raw_parts(pointer.cast::<u32>(), inputs.len() * 4).to_vec();
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            Some(actual)
+        }
+    }
+
+    /// A finite scattering color retains every bit. Nonfinite colors clear.
     #[test]
     fn nonfinite_scattering_is_cleared_on_the_gpu() {
-        let Some(host) = host() else {
-            assert!(std::env::var_os("COASTLINE_REQUIRE_GPU_FIXTURES").is_none(), "required scattering fixture needs a D3D12 device");
-            return;
-        };
         let cases = [
             ([0u32, 1.0f32.to_bits(), 0.5f32.to_bits()], false),
             ([(-0.0f32).to_bits(), f32::MAX.to_bits(), 1], false),
@@ -905,54 +972,48 @@ RWByteAddressBuffer result : register(u0);
 [RootSignature("RootConstants(num32BitConstants=4, b0), UAV(u0)")]
 [numthreads(1, 1, 1)]
 void check() {{
-    float3 c = asfloat(input.xyz);
-    bool invalid = invalid_scattering(c);
+    bool invalid = invalid_scattering(asfloat(input.xyz));
     result.Store4(input.w * 16u, uint4(invalid ? uint3(0, 0, 0) : input.xyz, invalid ? 1u : 0u));
 }}
 "#);
-        let code = crate::host::compile(&source, s!("check"), s!("cs_5_1")).expect("scattering predicate compiles");
-        // SAFETY: the root signature is embedded in the compiled shader.
-        let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code) }.unwrap();
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: borrowed root signature outlives pipeline creation.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-            ..Default::default()
-        };
-        // SAFETY: the description points at live objects and shader bytes.
-        let pipeline: ID3D12PipelineState = unsafe { host.device.CreateComputePipelineState(&desc) }.unwrap();
-        let bytes = (cases.len() * 16) as u64;
-        let output = host.uav_buffer(bytes).unwrap();
-        let readback = host.read_back_buffer(bytes).unwrap();
-        let list = host.new_list().unwrap();
-        // SAFETY: live buffers and pipeline on an open list. Each invocation
-        // writes one disjoint 16-byte result within the output allocation.
-        unsafe {
-            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            list.list.SetComputeRootSignature(&root);
-            list.list.SetPipelineState(&pipeline);
-            list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
-            for (i, (rgb, _)) in cases.iter().enumerate() {
-                let words = [rgb[0], rgb[1], rgb[2], i as u32];
-                list.list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
-                list.list.Dispatch(1, 1, 1);
-            }
-            list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.list.CopyBufferRegion(&readback, 0, &output, 0, bytes);
+        let inputs: Vec<_> = cases.iter().enumerate().map(|(i, (rgb, _))| [rgb[0], rgb[1], rgb[2], i as u32]).collect();
+        let Some(actual) = check_pixels(&source, &inputs) else { return };
+        for (i, (rgb, invalid)) in cases.iter().enumerate() {
+            let expected = if *invalid { [0, 0, 0, 1] } else { [rgb[0], rgb[1], rgb[2], 0] };
+            assert_eq!(actual[i * 4..i * 4 + 4], expected, "scattering case {i}");
         }
-        list.close();
-        host.execute_sync_internal(&list);
-        let mut pointer = std::ptr::null_mut();
-        // SAFETY: the GPU completed and the readback allocation holds every
-        // case. The mapping is read only and released before resources drop.
-        unsafe {
-            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut pointer)).unwrap();
-            let actual = std::slice::from_raw_parts(pointer.cast::<u32>(), cases.len() * 4);
-            for (i, (rgb, invalid)) in cases.iter().enumerate() {
-                let expected = if *invalid { [0, 0, 0, 1] } else { [rgb[0], rgb[1], rgb[2], 0] };
-                assert_eq!(actual[i * 4..i * 4 + 4], expected, "scattering case {i}");
+    }
+
+    #[test]
+    fn reflection_fallback_preserves_native_light_limits_on_the_gpu() {
+        let cases = [
+            ([9.0f32; 3], [0.75f32; 3], 0.0f32, 0.75f32),
+            ([9.0; 3], [0.75; 3], 0.5, 0.75),
+            ([9.0; 3], [0.0; 3], 0.0, 9.0),
+            ([0.25; 3], [5.0; 3], 0.5, 0.25),
+            ([0.5; 3], [f32::INFINITY; 3], 0.0, 0.5),
+            ([0.0; 3], [1.0; 3], 1.0, 0.0),
+        ];
+        let source = format!(r#"{SCATTER_FINITE}
+{REFLECTION_BLEND}
+cbuffer Input : register(b0) {{ uint4 estimate; uint4 native_light; }}
+RWByteAddressBuffer result : register(u0);
+[RootSignature("RootConstants(num32BitConstants=8, b0), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void check() {{
+    float3 c = blend_reflection(asfloat(estimate.xyz), asfloat(native_light.xyz), asfloat(estimate.w), true);
+    result.Store4(native_light.w * 16u, uint4(asuint(c), 0));
+}}
+"#);
+        let inputs: Vec<_> = cases.iter().enumerate().map(|(i, (estimate, native_light, share, _))| {
+            [estimate[0].to_bits(), estimate[1].to_bits(), estimate[2].to_bits(), share.to_bits(),
+                native_light[0].to_bits(), native_light[1].to_bits(), native_light[2].to_bits(), i as u32]
+        }).collect();
+        let Some(actual) = check_pixels(&source, &inputs) else { return };
+        for (i, (_, _, _, expected)) in cases.iter().enumerate() {
+            for channel in &actual[i * 4..i * 4 + 3] {
+                assert!((f32::from_bits(*channel) - expected).abs() < 1e-5, "reflection case {i}");
             }
-            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         }
     }
 }
