@@ -748,6 +748,22 @@ impl CompileBudget {
     }
 }
 
+pub(super) fn with_warm_worker<T>(work: impl FnOnce() -> T) -> T {
+    static OFFLINE: CompileBudget = CompileBudget::new();
+    let _permit = OFFLINE.enter(|| commit_left().map_or(1, compiles_allowed), |_| {});
+    work()
+}
+
+pub(super) fn keep_warm_worker() -> bool {
+    retain_warm_worker(commit_left(), crate::residency::process_commit())
+}
+
+fn retain_warm_worker(system_commit: Option<u64>, own_commit: Option<usize>) -> bool {
+    const PRIVATE_LIMIT: usize = 3_584 << 20;
+    system_commit.is_some_and(|bytes| compiles_allowed(bytes) > 1)
+        && own_commit.is_some_and(|bytes| bytes < PRIVATE_LIMIT)
+}
+
 /// A compiler permit, released on success, refusal, or unwinding. It is
 /// acquired inside `Pending::make_with`'s once-only initializer and dropped
 /// before that initializer returns or its panic is converted to refusal.
@@ -809,6 +825,16 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_warm_retains_workers_only_with_commit_headroom() {
+        let gib = 1u64 << 30;
+        assert!(retain_warm_worker(Some(3 * gib), Some(3_583 << 20)));
+        assert!(!retain_warm_worker(Some(3 * gib - 1), Some(1 << 20)));
+        assert!(!retain_warm_worker(Some(12 * gib), Some(3_584 << 20)));
+        assert!(!retain_warm_worker(None, Some(1 << 20)));
+        assert!(!retain_warm_worker(Some(12 * gib), None));
+    }
 
     #[test]
     fn compiles_are_held_back_when_commit_is_short() {

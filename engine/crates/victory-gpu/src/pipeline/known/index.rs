@@ -103,7 +103,7 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-struct WorkerCatalogue {
+pub struct WorkerCatalogue {
     index: File,
     pipelines: File,
     shaders: File,
@@ -112,7 +112,7 @@ struct WorkerCatalogue {
 }
 
 impl WorkerCatalogue {
-    fn open(dir: &Path, path: &Path) -> io::Result<Self> {
+    pub fn open(dir: &Path, path: &Path) -> io::Result<Self> {
         let mut index = File::open(path)?;
         let length = index.metadata()?.len();
         let mut header = [0; HEADER as usize];
@@ -214,28 +214,38 @@ pub fn make_indexed(
     dir: &Path,
     index: &Path,
     which: &[usize],
-    mut each: impl FnMut(usize, Option<(f64, Preparation)>),
+    each: impl FnMut(usize, Option<(f64, Preparation)>),
 ) -> io::Result<()> {
-    let mut catalogue = WorkerCatalogue::open(dir, index)?;
-    for &number in which {
-        let entry = catalogue.pipeline(number)?;
-        let began = std::time::Instant::now();
-        let mut read_error = None;
-        let pipeline = parse(&entry, &mut |hash| match catalogue.shader(hash) {
-            Ok(data) => data,
-            Err(error) => {
-                read_error = Some(error);
-                None
+    WorkerCatalogue::open(dir, index)?.make(which, each)
+}
+
+impl WorkerCatalogue {
+    /// Make another batch using the same validated index and catalogue files.
+    pub fn make(
+        &mut self,
+        which: &[usize],
+        mut each: impl FnMut(usize, Option<(f64, Preparation)>),
+    ) -> io::Result<()> {
+        for &number in which {
+            let entry = self.pipeline(number)?;
+            let began = std::time::Instant::now();
+            let mut read_error = None;
+            let pipeline = parse(&entry, &mut |hash| match self.shader(hash) {
+                Ok(data) => data,
+                Err(error) => {
+                    read_error = Some(error);
+                    None
+                }
+            });
+            if let Some(error) = read_error {
+                return Err(error);
             }
-        });
-        if let Some(error) = read_error {
-            return Err(error);
+            each(number, None);
+            let made = prepare(pipeline);
+            each(number, Some((began.elapsed().as_secs_f64() * 1000.0, made)));
         }
-        each(number, None);
-        let made = prepare(pipeline);
-        each(number, Some((began.elapsed().as_secs_f64() * 1000.0, made)));
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -253,6 +263,31 @@ mod tests {
         out.extend([hash; 32]);
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(body);
+    }
+
+    #[test]
+    fn persistent_warm_catalogue_validates_records_again_in_later_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut pipelines = Vec::new();
+        pipeline(&mut pipelines, 1, &[0]);
+        let next = pipelines.len();
+        pipeline(&mut pipelines, 2, &[0]);
+        std::fs::write(root.join(PIPELINES), &pipelines).unwrap();
+        File::create(root.join(SHADERS)).unwrap();
+        let path = root.join("index");
+        PreparationCatalogue::open(root).unwrap().write_worker_index(root, File::create(&path).unwrap()).unwrap();
+        let mut worker = WorkerCatalogue::open(root, &path).unwrap();
+        let mut seen = Vec::new();
+        worker.make(&[0], |index, outcome| seen.push((index, outcome.map(|(_, result)| result)))).unwrap();
+        assert_eq!(seen, [(0, None), (0, Some(Preparation::Retry))]);
+
+        // Mutate the second entry in place, while the reused worker still
+        // holds its read handle and the original catalogue offsets.
+        let mut file = File::options().write(true).open(root.join(PIPELINES)).unwrap();
+        file.seek(SeekFrom::Start((next + 4) as u64)).unwrap();
+        file.write_all(&[9]).unwrap();
+        assert!(worker.make(&[1], |_, _| panic!("changed entry must never start")).unwrap_err().to_string().contains("key changed"));
     }
 
     #[test]

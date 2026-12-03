@@ -32,7 +32,7 @@ use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
 mod index;
-pub use index::{PreparationCatalogue, make_indexed};
+pub use index::{PreparationCatalogue, WorkerCatalogue, make_indexed};
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -433,6 +433,19 @@ pub fn refusal_context() -> Option<String> {
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// Hold one of this preparation's offline compiler permits while a child
+/// owns a device and its translated shaders. Admission shares the existing
+/// commit thresholds and lets one worker progress even under pressure.
+pub fn with_warm_worker<T>(work: impl FnOnce() -> T) -> T {
+    super::make::with_warm_worker(work)
+}
+
+/// At a complete batch boundary, retire a child whose private commitment is
+/// large or whose host no longer has headroom for retained compiler state.
+pub fn keep_warm_worker() -> bool {
+    super::make::keep_warm_worker()
 }
 
 /// The translations and the host pipeline library of a run are in the cache

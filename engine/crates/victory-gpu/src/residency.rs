@@ -154,7 +154,7 @@ fn start_heap_reclaimer() {
     });
 }
 
-fn process_commit() -> Option<usize> {
+pub(crate) fn process_commit() -> Option<usize> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut info = PROCESS_MEMORY_COUNTERS {

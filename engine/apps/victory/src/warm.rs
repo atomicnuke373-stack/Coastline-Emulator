@@ -16,6 +16,10 @@ use victory_hle::known_pipelines as known;
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
+// Reuse a validated catalogue and compiler for three consecutive batches.
+const REUSE_BATCHES: usize = 3;
+const REUSE_PROCESSES: usize = 2;
+const REUSE_WORKER: &str = "COASTLINE_WARM_REUSE_WORKER";
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 const LAUNCH_STALL: Duration = Duration::from_secs(30);
@@ -205,7 +209,11 @@ fn selected(
 }
 
 fn pipeline_batches(pipelines: &[usize], workers: usize) -> Vec<&[usize]> {
-    let count = pipelines.len().div_ceil(AT_ONCE).max(workers.min(pipelines.len()));
+    pipeline_lifetimes(pipelines, workers, 1)
+}
+
+fn pipeline_lifetimes(pipelines: &[usize], workers: usize, batches_per_process: usize) -> Vec<&[usize]> {
+    let count = pipelines.len().div_ceil(AT_ONCE * batches_per_process).max(workers.min(pipelines.len()));
     if count == 0 {
         return Vec::new();
     }
@@ -273,7 +281,23 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let all = selected(&keys, &completed, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
-    let chunks = pipeline_batches(&all, jobs);
+    let requested_reuse = !launch_preparation && std::env::var_os("VICTORY_WARM_PERSISTENT").is_some_and(|v| v == "1");
+    let index_file = if all.is_empty() || std::env::var_os("VICTORY_WARM_CATALOGUE_INDEX").is_some_and(|v| v == "0") {
+        None
+    } else {
+        match worker_index(&dir, &catalogue) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                eprintln!("shader catalogue index unavailable; reading the original catalogue: {error}");
+                None
+            }
+        }
+    };
+    drop(catalogue);
+    let index_path = index_file.as_ref().map(|file| file.path());
+    let reuse = requested_reuse && index_path.is_some();
+    let jobs = if reuse { jobs.min(REUSE_PROCESSES) } else { jobs };
+    let chunks = if reuse { pipeline_lifetimes(&all, jobs, REUSE_BATCHES) } else { pipeline_batches(&all, jobs) };
     let workers = jobs.min(chunks.len());
     println!(
         "{} pipelines known, {made_before} made before ({fingerprint}, on {card}), {} bad; {} to make, {workers} processes",
@@ -288,19 +312,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     }
     println!("shader worker launch: executable={:?}; working_directory={:?}; pipeline_cache={:?}",
         launch.executable, launch.working_directory, dir);
-    let index_file = if chunks.is_empty() || std::env::var_os("VICTORY_WARM_CATALOGUE_INDEX").is_some_and(|v| v == "0") {
-        None
-    } else {
-        match worker_index(&dir, &catalogue) {
-            Ok(file) => Some(file),
-            Err(error) => {
-                eprintln!("shader catalogue index unavailable; reading the original catalogue: {error}");
-                None
-            }
-        }
-    };
-    drop(catalogue);
-    let index_path = index_file.as_ref().map(|file| file.path());
+    if reuse {
+        println!("persistent shader warming: at most {REUSE_BATCHES} batches per process, {workers} processes");
+    }
     let next = AtomicUsize::new(0);
     let worker_slots = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -365,7 +379,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
                                 }
                                 Ok(())
                             };
-                            let outcome = child(&launch, worker, batch + 1, rest, index_path, tail, context.is_some(), observed)?;
+                            let run_child = || {
+                                if stopped.load(Ordering::Relaxed) {
+                                    return Ok(None);
+                                }
+                                child(&launch, worker, batch + 1, rest, index_path, tail, context.is_some(), reuse, observed).map(Some)
+                            };
+                            let outcome = if reuse { known::with_warm_worker(run_child) } else { run_child() }?;
+                            let Some(outcome) = outcome else { break };
                             rest = &rest[outcome.completed..];
                             if outcome.deferred {
                                 let n = rest[0];
@@ -385,6 +406,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
                                         println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                                     }
                                     rest = after;
+                                }
+                                (None, Some(_)) if reuse => {
+                                    println!("shader compiler worker {worker}: recycled after {} pipelines; keeping completed work", outcome.completed);
+                                    continue;
                                 }
                                 _ => break,
                             }
@@ -517,6 +542,7 @@ impl WorkerResult {
 enum ChildEvent {
     Started,
     Completed { n: usize, ms: f64, result: WorkerResult },
+    Recycling,
 }
 
 #[derive(Debug, PartialEq)]
@@ -533,19 +559,31 @@ struct ChildProgress<'a> {
     expected: &'a [usize],
     completed: usize,
     active: Option<usize>,
+    reuse: bool,
+    recycling: bool,
 }
 
 impl<'a> ChildProgress<'a> {
     fn new(expected: &'a [usize]) -> Self {
-        Self { expected, completed: 0, active: None }
+        Self { expected, completed: 0, active: None, reuse: false, recycling: false }
     }
 
     fn line(&mut self, line: &str) -> Result<Option<ChildEvent>> {
         let mut words = line.split_ascii_whitespace();
-        let Some(kind @ ("at" | "made")) = words.next() else {
+        let Some(kind @ ("at" | "made" | "recycle")) = words.next() else {
             // The executable may also print runtime-selection diagnostics.
             return Ok(None);
         };
+        anyhow::ensure!(!self.recycling, "compiler worker reported more work after recycling");
+        if kind == "recycle" {
+            let count = words.next().and_then(|value| value.parse::<usize>().ok());
+            anyhow::ensure!(self.reuse && self.active.is_none() && count == Some(self.completed)
+                && self.completed >= AT_ONCE && self.completed.is_multiple_of(AT_ONCE)
+                && self.completed < self.expected.len() && words.next().is_none(),
+                "compiler worker reported an invalid recycle boundary");
+            self.recycling = true;
+            return Ok(Some(ChildEvent::Recycling));
+        }
         let n: usize = words.next().context("compiler worker omitted the pipeline index")?
             .parse().context("compiler worker reported an invalid pipeline index")?;
         anyhow::ensure!(self.expected.get(self.completed) == Some(&n),
@@ -578,7 +616,7 @@ impl<'a> ChildProgress<'a> {
 
     fn finish(self, success: bool, why: String) -> Result<ChildOutcome> {
         if success {
-            anyhow::ensure!(self.completed == self.expected.len() && self.active.is_none(),
+            anyhow::ensure!((self.completed == self.expected.len() || self.recycling) && self.active.is_none(),
                 "compiler worker exited successfully after reporting {} of {} pipelines", self.completed, self.expected.len());
             return Ok(ChildOutcome { completed: self.completed, crashed: None, deferred: false });
         }
@@ -614,13 +652,14 @@ impl WorkerLaunch {
 /// protocol failures propagate so the launcher does not start after a false
 /// preparation success.
 #[allow(clippy::too_many_arguments)]
-fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], index: Option<&Path>, tail: impl Fn() -> bool + Sync, probe_refusal: bool, each: impl FnMut(usize, f64, WorkerResult) -> Result<()>) -> Result<ChildOutcome> {
+fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], index: Option<&Path>, tail: impl Fn() -> bool + Sync, probe_refusal: bool, reuse: bool, each: impl FnMut(usize, f64, WorkerResult) -> Result<()>) -> Result<ChildOutcome> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let mut command = launch.command();
     command.args(["warm", "--these", &list.join(",")]);
     command.env(REFUSAL_PROBE, if probe_refusal { "1" } else { "0" });
+    command.env(REUSE_WORKER, if reuse { "1" } else { "0" });
     if let Some(path) = index {
         command.arg("--catalogue-index").arg(path);
     }
@@ -629,7 +668,7 @@ fn child(launch: &WorkerLaunch, worker: usize, batch: usize, these: &[usize], in
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(IDLE_PRIORITY_CLASS);
-    supervise_child(&mut command, these, each, LONGEST, LAUNCH_STALL, tail).with_context(|| format!(
+    supervise_child(&mut command, these, each, LONGEST, LAUNCH_STALL, tail, reuse).with_context(|| format!(
         "shader compiler worker {worker}, batch {batch}, first pipeline {:?}, {} remaining in this batch",
         these.first(), these.len()))
 }
@@ -702,7 +741,7 @@ impl Drop for ChildScope<'_> {
 
 #[cfg(test)]
 fn child_command_with_deadline(command: &mut Command, these: &[usize], each: impl FnMut(usize, f64, WorkerResult) -> Result<()>, longest: Duration) -> Result<ChildOutcome> {
-    supervise_child(command, these, each, longest, LAUNCH_STALL, || false)
+    supervise_child(command, these, each, longest, LAUNCH_STALL, || false, false)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -718,6 +757,7 @@ fn supervise_child(
     longest: Duration,
     launch_stall: Duration,
     tail: impl Fn() -> bool + Sync,
+    reuse: bool,
 ) -> Result<ChildOutcome> {
     let mut process = command.spawn().with_context(|| worker_start_error(command))?;
     let Some(out) = process.stdout.take() else {
@@ -729,6 +769,7 @@ fn supervise_child(
     let activity = Mutex::new((Instant::now(), false));
     let stopped_for = Mutex::new(None);
     let mut progress = ChildProgress::new(these);
+    progress.reuse = reuse;
     let (reported, status) = std::thread::scope(|s| {
         let (completion, completed) = mpsc::channel();
         let _cleanup = ChildScope { process: &process, completion: Some(completion) };
@@ -806,6 +847,20 @@ fn supervise_child(
     progress.finish(status.success(), why)
 }
 
+fn reused_batches(
+    these: &[usize], mut make: impl FnMut(&[usize]) -> std::io::Result<()>, mut keep: impl FnMut() -> bool,
+) -> std::io::Result<usize> {
+    let mut completed = 0;
+    for batch in these.chunks(AT_ONCE) {
+        make(batch)?;
+        completed += batch.len();
+        if completed < these.len() && !keep() {
+            break;
+        }
+    }
+    Ok(completed)
+}
+
 /// What such a process does.
 pub fn worker(these: &str, index: Option<&Path>) -> Result<()> {
     let dir = folder()?;
@@ -813,6 +868,9 @@ pub fn worker(these: &str, index: Option<&Path>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let probe = std::env::var_os(REFUSAL_PROBE).is_some_and(|value| value == "1");
+    let reuse = std::env::var_os(REUSE_WORKER).is_some_and(|value| value == "1");
+    anyhow::ensure!(!reuse || (index.is_some() && these.len() <= AT_ONCE * REUSE_BATCHES),
+        "invalid assignment for a persistent shader worker");
     let mut out = std::io::stdout();
     let mut report = |n, came| {
         let told = match came {
@@ -830,9 +888,22 @@ pub fn worker(these: &str, index: Option<&Path>) -> Result<()> {
         }
     };
     if let Some(index) = index {
-        if let Err(error) = known::make_indexed(&dir, index, &these, &mut report) {
-            let _ = writeln!(out, "shader catalogue error: {error}").and_then(|()| out.flush());
-            return Err(error.into());
+        let completed = if reuse {
+            known::WorkerCatalogue::open(&dir, index).and_then(|mut catalogue| {
+                reused_batches(&these, |batch| catalogue.make(batch, &mut report), known::keep_warm_worker)
+            })
+        } else {
+            known::make_indexed(&dir, index, &these, &mut report).map(|()| these.len())
+        };
+        match completed {
+            Ok(count) if count < these.len() => {
+                writeln!(out, "recycle {count}").and_then(|()| out.flush())?;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let _ = writeln!(out, "shader catalogue error: {error}").and_then(|()| out.flush());
+                return Err(error.into());
+            }
         }
     } else {
         known::make(&dir, &these, &mut report);
@@ -852,6 +923,55 @@ mod tests {
     const SECOND: &str = "22222222222222222222222222222222";
     const THIRD: &str = "33333333333333333333333333333333";
     const FOURTH: &str = "44444444444444444444444444444444";
+
+    #[test]
+    fn persistent_warm_keeps_order_and_checks_memory_at_batch_boundaries() {
+        let keys: Vec<usize> = (0..503).collect();
+        let assignments = pipeline_lifetimes(&keys, REUSE_PROCESSES, REUSE_BATCHES);
+        assert!(assignments.iter().all(|batch| !batch.is_empty() && batch.len() <= AT_ONCE * REUSE_BATCHES));
+        assert_eq!(assignments.concat(), keys);
+        let mut seen = Vec::new();
+        let mut checks = 0;
+        let completed = reused_batches(&keys[..2 * AT_ONCE + 1], |batch| {
+            seen.extend_from_slice(batch);
+            Ok(())
+        }, || { checks += 1; checks == 1 }).unwrap();
+        assert_eq!(completed, 2 * AT_ONCE);
+        assert_eq!(seen, keys[..completed]);
+        assert_eq!(checks, 2);
+        let completed = reused_batches(&keys[..2 * AT_ONCE + 1], |_| Ok(()), || true).unwrap();
+        assert_eq!(completed, 2 * AT_ONCE + 1);
+    }
+
+    #[test]
+    fn persistent_warm_recycle_requires_an_observed_batch_boundary_and_clean_exit() {
+        let these: Vec<usize> = (0..=AT_ONCE).collect();
+        let marker = format!("recycle {AT_ONCE}");
+        let first_batch = |reuse| {
+            let mut progress = ChildProgress::new(&these);
+            progress.reuse = reuse;
+            for &key in &these[..AT_ONCE] {
+                progress.line(&format!("at {key}")).unwrap();
+                progress.line(&format!("made {key} 1 0")).unwrap();
+            }
+            progress
+        };
+        assert!(first_batch(false).line(&marker).is_err());
+        assert!(first_batch(true).finish(true, String::new()).is_err());
+        let mut invalid = first_batch(true);
+        assert!(invalid.line("recycle 0").is_err());
+        assert!(invalid.line(&format!("{marker} extra")).is_err());
+        invalid.line(&format!("at {AT_ONCE}")).unwrap();
+        assert!(invalid.line(&marker).is_err());
+
+        let mut retired = first_batch(true);
+        assert_eq!(retired.line(&marker).unwrap(), Some(ChildEvent::Recycling));
+        assert!(retired.line(&format!("at {AT_ONCE}")).is_err());
+        assert_eq!(retired.finish(true, String::new()).unwrap().completed, AT_ONCE);
+        let mut unclean = first_batch(true);
+        unclean.line(&marker).unwrap();
+        assert!(unclean.finish(false, "bad exit".into()).is_err());
+    }
 
     #[test]
     fn pipeline_batches_balance_small_catalogues_and_bound_large_batches() {
@@ -1187,6 +1307,25 @@ mod tests {
             std::io::stdout().flush().unwrap();
             std::process::exit(0);
         }
+        if matches!(mode.as_str(), "reuse-complete" | "reuse-recycle" | "reuse-next-hangs") {
+            println!();
+            for n in 0..AT_ONCE {
+                println!("at {n}\nmade {n} 1.25 1");
+            }
+            if mode == "reuse-recycle" {
+                println!("recycle {AT_ONCE}");
+            } else {
+                println!("at {AT_ONCE}");
+                if mode == "reuse-complete" {
+                    println!("made {AT_ONCE} 2.50 0");
+                }
+            }
+            std::io::stdout().flush().unwrap();
+            if mode == "reuse-next-hangs" {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            std::process::exit(0);
+        }
         if matches!(mode.as_str(), "hang" | "closed-stdout" | "refresh" | "last-hangs") {
             println!("\nat 7");
             std::io::stdout().flush().unwrap();
@@ -1294,6 +1433,26 @@ mod tests {
     }
 
     #[test]
+    fn persistent_warm_worker_pipe_survives_batch_reuse_and_keeps_the_watchdog() {
+        let these: Vec<usize> = (0..=AT_ONCE).collect();
+        for (mode, completed, crashed) in [
+            ("reuse-complete", AT_ONCE + 1, None),
+            ("reuse-recycle", AT_ONCE, None),
+            ("reuse-next-hangs", AT_ONCE, Some("hung for 2 s")),
+        ] {
+            let mut seen = Vec::new();
+            let actual = supervise_child(&mut fixture_command(mode), &these, |key, _, _| {
+                seen.push(key);
+                Ok(())
+            }, Duration::from_secs(2), LAUNCH_STALL, || false, true).unwrap();
+            assert_eq!(seen, these[..completed]);
+            assert_eq!(actual.completed, completed);
+            assert_eq!(actual.crashed.as_deref(), crashed);
+            assert!(!actual.deferred);
+        }
+    }
+
+    #[test]
     fn worker_without_output_pipe_is_not_successful_preparation() {
         let mut command = fixture_command("silent");
         command.stdout(Stdio::null());
@@ -1343,18 +1502,18 @@ mod tests {
         let outcome = supervise_child(&mut fixture_command("last-hangs"), &[7, 11], |n, _, _| {
             observed.push(n);
             Ok(())
-        }, Duration::from_secs(5), Duration::from_millis(500), || true).unwrap();
+        }, Duration::from_secs(5), Duration::from_millis(500), || true, false).unwrap();
         assert_eq!(observed, [7]);
         assert_eq!(outcome, ChildOutcome { completed: 1, crashed: None, deferred: true });
 
         let outcome = supervise_child(&mut fixture_command("hang"), &[7, 11], |_, _, _| {
             panic!("unfinished worker reported a completion");
-        }, Duration::from_secs(2), Duration::from_millis(500), || true).unwrap();
+        }, Duration::from_secs(2), Duration::from_millis(500), || true, false).unwrap();
         assert_eq!(outcome, ChildOutcome { completed: 0, crashed: Some("hung for 2 s".to_owned()), deferred: false });
 
         let outcome = supervise_child(&mut fixture_command("hang"), &[7], |_, _, _| {
             panic!("unfinished worker reported a completion");
-        }, Duration::from_secs(2), Duration::from_millis(500), || false).unwrap();
+        }, Duration::from_secs(2), Duration::from_millis(500), || false, false).unwrap();
         assert_eq!(outcome, ChildOutcome { completed: 0, crashed: Some("hung for 2 s".to_owned()), deferred: false });
     }
 
