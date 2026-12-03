@@ -11,10 +11,13 @@ internal static class EngineProbe
     {
         if (args.Length == 1 && args[0] == "--wait") { Console.WriteLine("READY"); Console.Out.Flush(); System.Threading.Thread.Sleep(30000); return 0; }
         string phase = args.Length != 0 && (args[0] == "warm" || args[0] == "shaders") ? args[0] : null;
+        if (phase == "warm" && Array.IndexOf(args, "--host-library") >= 0) phase = "host-library";
         string trace = Environment.GetEnvironmentVariable("VICTORY_TEST_TRACE");
         if (phase != null && !String.IsNullOrEmpty(trace)) File.AppendAllText(trace, phase + ":start\n");
         string mode = phase == "warm" ? Environment.GetEnvironmentVariable("VICTORY_TEST_WARM")
+            : phase == "host-library" ? Environment.GetEnvironmentVariable("VICTORY_TEST_HOST_LIBRARY")
             : phase == "shaders" ? Environment.GetEnvironmentVariable("VICTORY_TEST_SCAN") : null;
+        if (mode == "hold") { System.Threading.Thread.Sleep(30000); return 0; }
         if (mode == "cancel")
         {
             var children = new List<Process>();
@@ -43,7 +46,7 @@ internal static class EngineProbe
                 }
             }
         }
-        if (mode == "fail") return phase == "warm" ? 7 : 9;
+        if (mode == "fail") return phase == "shaders" ? 9 : 7;
         Console.WriteLine("ARGCOUNT=" + args.Length);
         for (int i = 0; i < args.Length; i++) Console.WriteLine("ARG" + i + "=" + Encode(args[i]));
         foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())

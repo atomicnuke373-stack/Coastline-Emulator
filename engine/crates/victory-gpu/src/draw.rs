@@ -17,7 +17,7 @@ use crate::descriptor::{View, host::RecheckLook};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT};
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -27,6 +27,42 @@ use crate::pipeline::host::HostPipeline;
 #[cfg(feature = "diagnostics")]
 mod fixed_srv;
 mod heap_sweep;
+
+// The first sparse FinalGather dispatch starts a new pair of reflection
+// contribution images. Its second variant writes other tiles into the pair.
+const FINAL_GATHER_FIRST: &str = "2dc364df5d3278b8";
+const FINAL_GATHER_TABLE: u8 = 1;
+const FINAL_GATHER_CONTRIBUTIONS: [u32; 2] = [96, 104];
+
+fn final_gather_contribution(
+    view: &View,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Format != DXGI_FORMAT_R11G11B10_FLOAT
+        || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        || desc.SampleDesc.Count != 1
+        || desc.DepthOrArraySize != 1
+    {
+        return None;
+    }
+    match view {
+        View::Unordered(_, 0, None) => (),
+        View::Unordered(_, 0, Some(words))
+            if words[0] == DXGI_FORMAT_R11G11B10_FLOAT.0 as u32
+                && words[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32
+                && words[2] == 0
+                && words[3] == 0 => (),
+        _ => return None,
+    }
+    Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+        },
+    })
+}
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -590,9 +626,8 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
-    /// The tables the last bind made afresh for a program the stand-in for
-    /// the indirect light follows (`crate::ambient`): root parameter, bytes
-    /// into the view heap.
+    /// Snapshots for a pass that uses its bound tables again from the host
+    /// (ambient lighting or FinalGather): root parameter and heap byte offset.
     ambient_tables: Vec<(u8, u32)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
@@ -2155,7 +2190,7 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return None;
             }
-            if stage.shader.ambient.is_some() {
+            if stage.shader.ambient.is_some() || stage.shader.hash == FINAL_GATHER_FIRST {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -3905,6 +3940,86 @@ impl State {
         });
     }
 
+    /// The title clears its sparse dispatch counts, then the two FinalGather
+    /// variants write the tiles that have work. Tiles neither variant writes
+    /// must contribute zero when TemporalResolve samples these two images.
+    fn clear_final_gather(&self, list: &HostList) -> Option<()> {
+        let &Root::Table(table) = self.roots_ref(true).get(usize::from(FINAL_GATHER_TABLE))? else {
+            return None;
+        };
+        let heap = self.heap_of(table)?;
+        if heap.samplers() {
+            return None;
+        }
+        let heap = heap.host()?;
+        let start = self
+            .ambient_tables
+            .iter()
+            .find(|(slot, _)| *slot == FINAL_GATHER_TABLE)
+            .map_or_else(|| self.user_value(true, FINAL_GATHER_TABLE, RootType::Table, 0), |&(_, start)| start);
+        let target = |offset: u32| {
+            let view = crate::descriptor::view(table.checked_add(u64::from(offset) * 4)?)?;
+            let View::Unordered(resource, ..) = view else {
+                return None;
+            };
+            let texture = crate::resource::host_resource(resource as This)?;
+            // SAFETY: the resource is live through this recording.
+            let desc = unsafe { texture.GetDesc() };
+            let uav = final_gather_contribution(&view, &desc)?;
+            let handle = heap.gpu_handle(start.checked_add(offset * 4)? / 32);
+            Some((texture, uav, handle, (desc.Width, desc.Height)))
+        };
+        let [first, second] = FINAL_GATHER_CONTRIBUTIONS;
+        let first = target(first)?;
+        let second = target(second)?;
+        if first.0.as_raw() == second.0.as_raw() || first.3 != second.3 {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // The GPU descriptors are the actual bound views (including table
+        // snapshots). ClearUAV also requires matching CPU-only descriptors.
+        // SAFETY: the device is live and the descriptor heap description is valid.
+        let cpu: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .ok()?
+        };
+        list.keep(&cpu);
+        let targets = [first, second];
+        let barriers = targets.each_ref().map(|&(resource, ..)| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: borrow the COM pointer for the barrier without dropping it.
+                    pResource: std::mem::ManuallyDrop::new(Some(unsafe { std::ptr::read(resource) })),
+                }),
+            },
+        });
+        // SAFETY: bind put both live resources in UAV state and bound the
+        // shader-visible heap. These barriers order prior and current UAV writes.
+        unsafe {
+            let mut at = cpu.GetCPUDescriptorHandleForHeapStart();
+            let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
+            list.list.ResourceBarrier(&barriers);
+            for (texture, desc, gpu, _) in targets {
+                list.keep(texture);
+                host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&desc), at);
+                list.list.ClearUnorderedAccessViewFloat(gpu, at, texture, &[0.0; 4], &[]);
+                at.ptr += step;
+            }
+            list.list.ResourceBarrier(&barriers);
+        }
+        #[cfg(feature = "diagnostics")]
+        once!("initialized sparse FinalGather reflection contributions");
+        Some(())
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -3957,6 +4072,9 @@ impl State {
                 crate::pipeline::builder_rests("one of its dispatches could not be bound");
             }
             return;
+        }
+        if p.stages.first().is_some_and(|stage| stage.shader.hash == FINAL_GATHER_FIRST) {
+            let _ = self.clear_final_gather(list);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -5526,8 +5644,13 @@ impl State {
             let _ = reason;
             return false;
         }
+        // FinalGather's extra record is interpreted by a pipeline that adds
+        // the prefix width to the guest tile index. It cannot join the
+        // ordinary single-record clamp or execution batches.
+        let split_tail = p.split_dispatch_tail.as_ref()
+            .filter(|_| kind == DISPATCH && max == 1 && count.is_none());
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if split_tail.is_none() && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -5596,7 +5719,9 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
+                let bounded = if split_tail.is_some() {
+                    crate::indirect::bound_final_gather(list, (&args.buffer, offset), stride)
+                } else if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
@@ -5623,13 +5748,18 @@ impl State {
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
         use crate::indirect::merge;
+        let clear_contributions = kind == DISPATCH
+            && p.stages.first().is_some_and(|stage| stage.shader.hash == FINAL_GATHER_FIRST);
         let call = merge::Call {
             calls: list.title_calls(),
             rebinds: self.rebinds(),
             kind,
             pipeline: p.pso.as_raw() as usize,
             single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
+            alone: split_tail.is_some()
+                || clear_contributions
+                || crate::pipeline::is_builder(self.pipeline as This)
+                || kind == MESH && mesh_test() == 2,
             clamped,
             epoch: list.epoch(),
             buffer: bounded.as_raw() as usize,
@@ -5679,6 +5809,9 @@ impl State {
                 why("prepare failed");
                 return false;
             }
+            if clear_contributions {
+                let _ = self.clear_final_gather(list);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -5705,7 +5838,15 @@ impl State {
                         at,
                         counter.as_ref().map(|(s, _)| &s.buffer),
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    )
+                    );
+                    if let Some(tail) = split_tail {
+                        list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                        list.list.SetPipelineState(tail);
+                        list.list.ExecuteIndirect(&signature, 1, &bounded, at + u64::from(stride), None, 0);
+                        list.list.SetPipelineState(&p.pso);
+                        #[cfg(feature = "diagnostics")]
+                        once!(pipeline = p.name, "FinalGather tiles dispatched in two bounded ranges");
+                    }
                 };
                 if kind == MESH {
                     self.mesh_scissor(list, false);
@@ -6277,6 +6418,31 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_gather_clear_only_accepts_the_contribution_view() {
+        use super::*;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            DepthOrArraySize: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut words = [0; 10];
+        words[0] = DXGI_FORMAT_R11G11B10_FLOAT.0 as u32;
+        words[1] = D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32;
+        assert!(final_gather_contribution(&View::Unordered(1, 0, None), &desc).is_some());
+        assert!(final_gather_contribution(&View::Unordered(1, 0, Some(words)), &desc).is_some());
+        assert!(final_gather_contribution(&View::Unordered(1, 2, Some(words)), &desc).is_none());
+        assert!(final_gather_contribution(&View::Shader(1, None), &desc).is_none());
+        words[2] = 1;
+        assert!(final_gather_contribution(&View::Unordered(1, 0, Some(words)), &desc).is_none());
+    }
+
     #[test]
     fn tested_depth_carries_texture_reads_and_restores_the_previous_bind() {
         use super::{DEPTH_READ, DEPTH_WRITE, SHADER_RESOURCE, TestedDepth};

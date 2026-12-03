@@ -377,6 +377,9 @@ impl Stage {
 }
 
 pub(crate) struct HostPipeline {
+    /// Computes the second range of a divided 1D FinalGather dispatch,
+    /// using the same root signature and adding 65,535 to guest groupId.x.
+    pub(crate) split_dispatch_tail: Option<ID3D12PipelineState>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -416,6 +419,15 @@ impl HostPipeline {
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         Self::new_with_unsupported(shaders, g, &mut None)
+    }
+
+    pub(super) fn load_cached(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        if g.is_some_and(|g| g.topology.0 == RECTANGLES)
+            || shaders.iter().any(|shader| needs_split_dispatch(shader)) && !crate::indirect::amd(&host()?.device)
+        {
+            return None;
+        }
+        super::library::only_load(|| Self::new(shaders, g))
     }
 
     pub(super) fn new_with_unsupported(
@@ -465,7 +477,12 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        let cached_only = super::library::cache_only();
         for (s, _) in &stages {
+            if cached_only {
+                s.prepare_cached_translation()?;
+                continue;
+            }
             if let Err(error) = s.translation() {
                 if let crate::shader_cache::LoadError::Translation(victory_shader::ShaderError::Unsupported { what, .. }) = error {
                     *unsupported = Some(*what);
@@ -623,8 +640,13 @@ impl HostPipeline {
         };
         // Not from the library if it has static samplers (their places in the
         // driver's table differ between runs: `library::with_static_samplers`).
+        if cached_only && !samplers.is_empty() {
+            return None;
+        }
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
-        let dxils: Vec<Arc<Vec<u8>>> = stages.iter().map(|(s, _)| s.dxil()).collect::<Option<_>>()?;
+        let dxils: Vec<Arc<Vec<u8>>> = stages.iter().map(|(s, _)| {
+            if cached_only { s.cached_dxil() } else { s.dxil() }
+        }).collect::<Option<_>>()?;
         let code = |i: usize| {
             dxils.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -651,6 +673,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if cached_only => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
@@ -659,7 +682,10 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let split_dispatch_tail = compute.filter(|shader| needs_split_dispatch(shader) && !crate::indirect::amd(&host.device))
+                .and_then(|shader| split_dispatch_tail(&host.device, &root_blob, &desc, shader));
             return Some(HostPipeline {
+                split_dispatch_tail,
                 compute: true,
                 mesh: false,
                 pso,
@@ -704,6 +730,7 @@ impl HostPipeline {
             );
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
+                Err(_) if cached_only => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
@@ -713,6 +740,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                split_dispatch_tail: None,
                 compute: false,
                 mesh: true,
                 pso,
@@ -809,6 +837,7 @@ impl HostPipeline {
         }
         let pso = match made {
             Ok(pso) => pso,
+            Err(_) if cached_only => return None,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
@@ -828,6 +857,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+            split_dispatch_tail: None,
             compute: false,
             mesh: false,
             pso,
@@ -866,6 +896,55 @@ impl HostPipeline {
                 )
             },
         })
+    }
+}
+
+fn needs_split_dispatch(shader: &Shader) -> bool {
+    shader.stage == "compute" && matches!(shader.hash.as_str(), "2dc364df5d3278b8" | "940c2635dc1312f4")
+}
+
+fn split_dispatch_tail(
+    device: &ID3D12Device,
+    root_blob: &[u8],
+    original: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    shader: &Shader,
+) -> Option<ID3D12PipelineState> {
+    let mut tail = match victory_shader::emit::translate_indirect_dispatch_tail(&shader.container) {
+        Ok(tail) => tail,
+        Err(error) => {
+            tracing::warn!(hash = %shader.hash, %error, "indirect dispatch tail shader could not be translated");
+            return None;
+        }
+    };
+    let dxil = std::mem::take(&mut tail.dxil);
+    if tail != shader.translated()?.host {
+        tracing::warn!(hash = %shader.hash, "indirect dispatch tail changed the original compute shader bindings");
+        return None;
+    }
+    // The pipeline-state description borrows the original root signature.
+    // Copy the plain C description without cloning or releasing its pointer.
+    let mut desc = unsafe { std::ptr::read(original) };
+    desc.CS = D3D12_SHADER_BYTECODE {
+        pShaderBytecode: dxil.as_ptr().cast(),
+        BytecodeLength: dxil.len(),
+    };
+    let name = super::library::name("compute indirect tail", root_blob, &[&dxil], "");
+    match super::library::pipeline(
+        &name,
+        // SAFETY: both calls are synchronous; the original root and tail
+        // shader bytes stay live through the description's use.
+        |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+        || unsafe { device.CreateComputePipelineState(&desc) },
+    ) {
+        Ok(pipeline) => {
+            crate::host::name(&pipeline, || format!("indirect dispatch tail {shader:?}"));
+            tracing::info!(hash = %shader.hash, "host indirect dispatch tail ready");
+            Some(pipeline)
+        }
+        Err(error) => {
+            tracing::warn!(hash = %shader.hash, %error, "host indirect dispatch tail refused");
+            None
+        }
     }
 }
 

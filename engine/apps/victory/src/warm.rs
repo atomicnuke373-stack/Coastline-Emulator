@@ -20,6 +20,8 @@ const AT_ONCE: usize = 40;
 const REUSE_BATCHES: usize = 3;
 const REUSE_PROCESSES: usize = 2;
 const REUSE_WORKER: &str = "COASTLINE_WARM_REUSE_WORKER";
+const HOST_LIBRARY_LIMIT: usize = 32;
+const HOST_LIBRARY_JOBS: usize = 2;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 const LAUNCH_STALL: Duration = Duration::from_secs(30);
@@ -255,6 +257,21 @@ fn selected(
     all
 }
 
+/// Automatic preflight only spends its deadline on compatible observations.
+/// Rank the learned set before applying the cap, even without cost history.
+fn selected_critical(
+    keys: &[String], completed: &HashSet<&str>, bad: &HashSet<&str>, early: &EarlyPipelines<'_>, limit: usize,
+) -> Vec<usize> {
+    let mut all: Vec<usize> = keys.iter().enumerate().filter_map(|(n, key)| {
+        let key = key.as_str();
+        (!completed.contains(key) && !bad.contains(key)
+            && (early.stalls.contains_key(key) || early.rank.contains_key(key))).then_some(n)
+    }).collect();
+    early.prioritize(keys, &mut all, early.median_compile_ms.is_some());
+    all.truncate(limit);
+    all
+}
+
 fn pipeline_batches(pipelines: &[usize], workers: usize) -> Vec<&[usize]> {
     pipeline_lifetimes(pipelines, workers, 1)
 }
@@ -291,7 +308,10 @@ fn worker_index(dir: &Path, catalogue: &known::PreparationCatalogue) -> Result<t
     Ok(file)
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, launch_preparation: bool) -> Result<()> {
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, launch_preparation: bool, host_library: bool, critical: bool) -> Result<()> {
+    if host_library {
+        check_host_library_options(jobs, limit, used, launch_preparation)?;
+    }
     let dir = folder()?;
     // Every replacement compiler uses this run's original executable and
     // working directory. Do not depend on process-global cwd at each spawn.
@@ -299,7 +319,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    if host_library {
+        known::use_library(dir.with_file_name("shaders"));
+    } else {
+        known::use_translations(dir.with_file_name("shaders"));
+    }
     // The driver keeps what is made here by program path and card: made by
     // another copy of this program, or on the other card of a PC with two, a
     // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
@@ -312,7 +336,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         .with_context(|| format!("opening pipeline catalogue {}", dir.display()))?;
     let keys = catalogue.keys();
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let mut completed = recorded(&listed, &fingerprint);
+    // A driver warm record does not mean the profile's D3D12 library owns
+    // the pipeline. In library mode let D3D12 check actual residency on disk.
+    let mut completed = if host_library { HashSet::new() } else { recorded(&listed, &fingerprint) };
     let made_before = completed.len();
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad = recorded(&bad, &fingerprint);
@@ -331,7 +357,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let early = EarlyPipelines::read(&early, &order, &compatibility)
         .with_stalls(&stalls, context.as_deref()).with_compile_costs(&costs, &stalls, context.as_deref());
     completed.extend(unsupported.iter().copied());
-    let all = selected(&keys, &completed, &bad, &early, again, used, limit);
+    let all = if critical {
+        selected_critical(&keys, &completed, &bad, &early, limit.unwrap_or(0))
+    } else {
+        selected(&keys, &completed, &bad, &early, again, used, limit)
+    };
+    if host_library {
+        return bounded_host_library(&dir, &keys, &all, jobs.unwrap_or(1));
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let requested_reuse = !launch_preparation && std::env::var_os("VICTORY_WARM_PERSISTENT").is_some_and(|v| v == "1");
@@ -513,6 +546,49 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     if let Some(error) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(error.context("shader preparation incomplete; completed work has been kept"));
     }
+    Ok(())
+}
+
+fn check_host_library_options(jobs: Option<usize>, limit: Option<usize>, used: bool, launch_preparation: bool) -> Result<()> {
+    anyhow::ensure!(used && !launch_preparation, "--host-library requires --used and a separate, offline warm command");
+    anyhow::ensure!(
+        limit.is_some_and(|count| (1..=HOST_LIBRARY_LIMIT).contains(&count)),
+        "--host-library requires an explicit --limit from 1 to {HOST_LIBRARY_LIMIT}"
+    );
+    anyhow::ensure!(jobs.is_none_or(|count| (1..=HOST_LIBRARY_JOBS).contains(&count)),
+        "--host-library supports 1 to {HOST_LIBRARY_JOBS} jobs");
+    Ok(())
+}
+
+fn bounded_host_library(dir: &Path, keys: &[String], all: &[usize], jobs: usize) -> Result<()> {
+    let jobs = jobs.min(all.len());
+    println!("host pipeline library preparation: {} selected, {jobs} jobs", all.len());
+    if all.is_empty() {
+        return Ok(());
+    }
+    let began = Instant::now();
+    let made = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for t in 0..jobs {
+            let work: Vec<_> = all.iter().copied().skip(t).step_by(jobs).collect();
+            let made = &made;
+            scope.spawn(move || known::with_warm_worker(|| {
+                known::make(dir, &work, |index, result| {
+                    if let Some((ms, result)) = result {
+                        made.fetch_add(usize::from(result == known::Preparation::Prepared), Ordering::Relaxed);
+                        println!("host pipeline library key {} {result:?} in {ms:.1} ms", keys[index]);
+                    }
+                });
+            }));
+        }
+    });
+    let (bytes, stored, loaded) = known::keep_prepared_library().context("committing the prepared host pipeline library")?;
+    let made = made.load(Ordering::Relaxed);
+    println!("host pipeline library: {made}/{} prepared, {stored} stored, {loaded} loaded, {bytes} bytes written in {:.2} s",
+        all.len(), began.elapsed().as_secs_f64());
+    anyhow::ensure!(made == all.len(), "some selected pipelines could not be prepared for the host library");
+    anyhow::ensure!(stored + loaded >= made as u64,
+        "some prepared pipelines have no confirmed library entry ({stored} stored, {loaded} loaded for {made} prepared)");
     Ok(())
 }
 
@@ -1679,5 +1755,35 @@ mod tests {
         let notified_ms = before.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(outcome, ChildOutcome { completed: 2, crashed: None, deferred: false });
         println!("synthetic short-worker teardown: polling_reference_ms={polling_ms:.3}; notified_ms={notified_ms:.3}; no gameplay measurement");
+    }
+
+    #[test]
+    fn host_pipeline_library_requires_a_small_explicit_used_budget() {
+        assert!(check_host_library_options(None, Some(3), true, false).is_ok());
+        assert!(check_host_library_options(Some(2), Some(HOST_LIBRARY_LIMIT), true, false).is_ok());
+        assert!(check_host_library_options(Some(0), Some(3), true, false).is_err());
+        assert!(check_host_library_options(Some(HOST_LIBRARY_JOBS + 1), Some(3), true, false).is_err());
+        assert!(check_host_library_options(None, None, true, false).is_err());
+        assert!(check_host_library_options(None, Some(0), true, false).is_err());
+        assert!(check_host_library_options(None, Some(HOST_LIBRARY_LIMIT + 1), true, false).is_err());
+        assert!(check_host_library_options(None, Some(3), false, false).is_err());
+        assert!(check_host_library_options(None, Some(3), true, true).is_err());
+    }
+
+    #[test]
+    fn critical_library_selects_compatible_blockers_before_the_cap() {
+        let (first, ignored, high, refused) = (
+            "00000000000000000000000000000001", "00000000000000000000000000000002",
+            "00000000000000000000000000000003", "00000000000000000000000000000004",
+        );
+        let keys = [first, ignored, high, refused].map(str::to_owned);
+        let used = format!("{first}\n{ignored}\n{high}\n{refused}\n");
+        let order = format!("{FIRST_USE_FORMAT} compatible\n{first}\n");
+        let stalls = format!("{} compatible\n{high} 8 500 3\n{refused} 9 500 1\n", known::STALL_HINT_FORMAT);
+        let early = EarlyPipelines::read(&used, &order, "compatible").with_stalls(&stalls, Some("compatible"));
+        assert_eq!(selected_critical(&keys, &HashSet::from([refused]), &HashSet::new(), &early, 1), vec![2]);
+        assert_eq!(selected_critical(&keys, &HashSet::from([refused]), &HashSet::new(), &early, 3), vec![2, 0]);
+        let stale = EarlyPipelines::read(&used, &order, "stale").with_stalls(&stalls, Some("stale"));
+        assert!(selected_critical(&keys, &HashSet::new(), &HashSet::new(), &stale, 3).is_empty());
     }
 }

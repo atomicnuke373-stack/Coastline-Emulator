@@ -471,6 +471,12 @@ pub fn keep_library() {
     super::library::save(true);
 }
 
+/// Publish an offline preparation batch without writing gameplay hints.
+/// Returns the bytes written and the pipelines stored and loaded by this process.
+pub fn keep_prepared_library() -> std::io::Result<(u64, u64, u64)> {
+    super::library::save_prepared()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preparation {
     Prepared,
@@ -505,7 +511,11 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = prepare(parse(entry, &mut read));
+        let made = if let Some(key) = entry.first_chunk::<16>() {
+            super::library::record_prepared(key, || prepare(parse(entry, &mut read)))
+        } else {
+            Preparation::Retry
+        };
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }

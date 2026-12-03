@@ -1,4 +1,4 @@
-COASTLINE PREVIEW 10 | GAME TESTS
+COASTLINE PREVIEW 11 | GAME TESTS
 
 Use Settings > Game tests to open game-tests.ini. Uncomment the options for
 one comparison and save. Changes apply at the next launch. A commented or
@@ -34,12 +34,22 @@ JASON'S HOUSE
 
 PIPELINES AND LOAD TIME
 
+Play checks up to 12 learned scene pipelines before the normal shader pass.
+This uses the active profile's D3D12 pipeline library and has a six-second
+deadline. Set HostLibraryPreflight=0 to restore the previous launch order.
+Verified disk loads and repeated-timeout priority are active during normal
+play. Use the controls below to isolate changes during troubleshooting.
+
 - Compare ReserveRequestedWorker=0 and 1 with PipelineWorkers=2 in both.
   Keep PrioritizeDemandPermits=0 for this comparison. Next compare
   PrioritizeDemandPermits=0 and 1 with the same reservation setting.
   TracePipelineStages=1 records how long a pipeline spends waiting to be
   claimed, waiting for commit and compiling. Compare tail frame times and
   pending draws at the same checkpoint. Both controls retain commit limits.
+- Compare PrioritizeRepeatedTimeouts=0 and 1 with the same worker count and
+  memory settings. The switch moves a draw's pipeline forward after two
+  separate full-frame wait timeouts. Capture the same view with pipeline
+  stage tracing on and count which promoted pipelines actually complete.
 - With WarmByCompileCost=1, run the opening until the same slow pipelines
   have both stalled and finished compiling. This collects timing estimates
   on the current adapter and driver. Use a copy of that learned profile

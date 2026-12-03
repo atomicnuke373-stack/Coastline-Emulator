@@ -1,4 +1,10 @@
-COASTLINE EMULATOR — PREVIEW 10
+COASTLINE EMULATOR — PREVIEW 11
+
+FinalGather uses two bounded dispatches on NVIDIA and Intel when a 1440p
+tile list exceeds the host dispatch limit. The first gather pass initializes
+its two contribution targets before the room is lit. Normal Play prepares
+compatible learned pipelines, and verified cache hits use a separate load
+queue from compilation. Repeated draw blockers gain priority automatically.
 
 Use Settings > Game tests to open game-tests.ini. The options take effect on
 the next launch. See GAME-TESTS.txt for same-save comparisons for in-game

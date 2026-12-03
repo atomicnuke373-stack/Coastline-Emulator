@@ -73,6 +73,48 @@ internal static class LauncherTests
         info.EnvironmentVariables["VICTORY_TEST_TRACE"] = trace;
         return info;
     }
+    private static void CheckCriticalLibraryPreparation(string probe, Preferences p, string root)
+    {
+        string fixture = Path.Combine(root, "critical-library");
+        string trace = Path.Combine(fixture, "stages.txt");
+        var start = DeepProbe(probe,p,fixture,trace);
+        string pipelines = Path.Combine(start.EnvironmentVariables["VICTORY_CACHE_DIR"], "pipelines");
+        Directory.CreateDirectory(pipelines);
+        File.WriteAllText(Path.Combine(pipelines,"known-pipelines.bin"), "synthetic fixture");
+        File.WriteAllText(Path.Combine(pipelines,"early-pipelines.txt"), "synthetic fixture");
+        string log = Path.Combine(fixture,"no-scene-hint.log");
+        Engine.PrepareForPlayAsync(start,p,false,log,null,CancellationToken.None).GetAwaiter().GetResult();
+        Check(File.ReadAllLines(trace).SequenceEqual(new [] { "warm:start", "warm:end" }), "unlearned profile ran a library pass");
+
+        File.WriteAllText(Path.Combine(pipelines,"early-pipeline-stalls.txt"), "synthetic fixture");
+        File.Delete(trace);
+        log = Path.Combine(fixture,"learned.log");
+        Engine.PrepareForPlayAsync(DeepProbe(probe,p,fixture,trace),p,false,log,null,CancellationToken.None).GetAwaiter().GetResult();
+        var args = DecodeProbe(File.ReadAllText(log + ".critical-library.log"));
+        Check(args["ARGCOUNT"] == "8" && args["ARG0"] == "warm" && args["ARG1"] == "--host-library"
+            && args["ARG2"] == "--critical" && args["ARG3"] == "--used" && args["ARG4"] == "--limit" && args["ARG5"] == "12"
+            && args["ARG6"] == "--jobs" && args["ARG7"] == "1", "library pass was not bounded and learned-only");
+        Check(args["VICTORY_CACHE_DIR"] == start.EnvironmentVariables["VICTORY_CACHE_DIR"]
+            && args["VICTORY_SHADER_CACHE_DIR"] == start.EnvironmentVariables["VICTORY_SHADER_CACHE_DIR"], "library pass selected a different cache");
+        Check(File.ReadAllLines(trace).SequenceEqual(new [] { "host-library:start", "host-library:end", "warm:start", "warm:end" }), "ordinary driver warming did not follow library preparation");
+
+        foreach (string mode in new [] { "fail", "hold" })
+        {
+            File.Delete(trace);
+            var unavailable = DeepProbe(probe,p,fixture,trace);
+            unavailable.EnvironmentVariables["VICTORY_TEST_HOST_LIBRARY"] = mode;
+            var timer = Stopwatch.StartNew();
+            Engine.PrepareForPlayAsync(unavailable,p,false,Path.Combine(fixture,mode + ".log"),null,CancellationToken.None).GetAwaiter().GetResult();
+            Check(File.ReadAllLines(trace).SequenceEqual(new [] { "host-library:start", "warm:start", "warm:end" }), "partial or stalled library stopped normal preparation");
+            if (mode == "hold") Check(timer.ElapsedMilliseconds < 16000, "the six-second library deadline did not stop the stalled host");
+        }
+
+        File.Delete(trace);
+        var disabled = DeepProbe(probe,p,fixture,trace);
+        disabled.EnvironmentVariables["VICTORY_HOST_LIBRARY_PREFLIGHT"] = "0";
+        Engine.PrepareForPlayAsync(disabled,p,false,Path.Combine(fixture,"disabled.log"),null,CancellationToken.None).GetAwaiter().GetResult();
+        Check(File.ReadAllLines(trace).SequenceEqual(new [] { "warm:start", "warm:end" }), "library rollback switch was ignored");
+    }
     private static void CheckPreparationDiagnostics(string probe, Preferences p, string root)
     {
         string fixture = Path.Combine(root, "worker launch diagnostics Ω");
@@ -476,6 +518,7 @@ internal static class LauncherTests
                 CheckCancelledChildren(task,cancel,pidFile);
             }
             CheckPreparationDiagnostics(probe,p,root);
+            CheckCriticalLibraryPreparation(probe,p,root);
             CheckDeepPreparation(probe,p,root,gameDir);
             CheckMenuSettings(probe,p,root);
             CheckRestartHandoff(probe,p,root);
@@ -552,11 +595,12 @@ internal static class LauncherTests
                 Check(File.Exists(bindingsFile), "disabling input removed the custom bindings");
                 string testFile = GameTests.CreateOrOpenPath(root);
                 Check(!Engine.BuildStart(probe,p,root,true).EnvironmentVariables.ContainsKey("VICTORY_PIPELINE_DEMAND_PERMIT"), "the sample enables experiments by default");
-                File.WriteAllText(testFile, "PrioritizeDemandPermits=1\nWarmLimit=16\nMemoryCheckpoints=1\nScreenshots=1\nEarlyDepth=0\nPopWatch=60-66\n");
+                File.WriteAllText(testFile, "PrioritizeDemandPermits=1\nPrioritizeRepeatedTimeouts=1\nWarmLimit=16\nMemoryCheckpoints=1\nScreenshots=1\nEarlyDepth=0\nPopWatch=60-66\n");
                 var testStart = Engine.BuildStart(probe,p,root,true);
                 Check(GameTests.WarmLimitArgument(testStart) == " --limit 16", "test warm budget not forwarded");
                 values = ReadProbe(testStart);
                 Check(values["VICTORY_PIPELINE_DEMAND_PERMIT"] == "1" && values["VICTORY_DEPTH_PLANE_EARLY"] == "0", "test switches not forwarded");
+                Check(values["VICTORY_PIPELINE_URGENT"] == "1", "urgent pipeline queue switch not forwarded");
                 Check(values["VICTORY_MEMORY_CHECKPOINT_FILE"] == Path.Combine(root,"logs","memory-checkpoint.txt"), "memory checkpoint escaped the run folder");
                 Check(Directory.Exists(values["VICTORY_CAPTURE"]) && values["VICTORY_CAPTURE_ON_DEMAND"] == "1", "manual screenshot folder not created");
                 Check(Directory.Exists(values["VICTORY_POP_FOLDER"]) && values["VICTORY_POP_WATCH"] == "60-66", "pop watch not forwarded");

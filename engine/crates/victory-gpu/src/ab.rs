@@ -53,6 +53,7 @@ struct Phase {
     drawn: u64,
     frames: Vec<f32>,
     draws: u64,
+    capture_requested: bool,
 }
 
 /// The frames' mean, median and nine tenths.
@@ -84,6 +85,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         drawn,
         frames: Vec::new(),
         draws: 0,
+        capture_requested: false,
     });
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
@@ -92,6 +94,17 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     (p.last, p.drawn) = (now, drawn);
     let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
     if number == p.number {
+        // Request a frame well into the phase so its material history has
+        // time to settle. This reads back one frame per phase only when asked.
+        static CAPTURE: OnceLock<bool> = OnceLock::new();
+        if *CAPTURE.get_or_init(|| std::env::var_os("VICTORY_AB_CAPTURE").is_some_and(|value| value == "1"))
+            && !p.capture_requested
+            && (now - p.began).as_secs_f64() >= asked.seconds * 0.75
+            && crate::request_screenshot()
+        {
+            p.capture_requested = true;
+            tracing::info!(phase = p.number, bits = BITS.load(Relaxed), after_presents = crate::queue::presented(), "A/B capture requested");
+        }
         return;
     }
     let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
@@ -110,6 +123,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     }
     BITS.store(will, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
+    p.capture_requested = false;
     p.frames.clear();
 }
 

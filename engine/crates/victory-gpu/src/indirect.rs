@@ -50,9 +50,8 @@ cbuffer Record : register(b0) {
     uint stride;
     uint records;
     uint args_offset;
-    // Bit 0: a count buffer bounds the records. Bit 1: the records are a
-    // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing.
+    // Bit 0: a count buffer bounds the records. Bit 1: clamp a window ahead
+    // of its draws. Bit 2: write two dispatch records for wide FinalGather.
     uint has_count;
     uint count_offset;
 };
@@ -83,6 +82,7 @@ groupshared uint all_asked;
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
+    bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
@@ -118,8 +118,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
-        // Up to WIDEST groups in x run as asked (`widest`).
-        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        // FinalGather's linear tile list has up to 115,200 groups at 1440p.
+        // Bounded records outside the two-dispatch domain keep the safe cap.
+        uint bound = split ? (g.y == 1u && g.z == 1u && g.x <= 131070u ? 131070u : 65535u)
+                           : (g.x <= WIDEST ? WIDEST : 65535u);
+        g = min(g, uint3(bound, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
@@ -224,7 +227,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             groups = uint3(0, 0, 0);
         }
-        dst_args.Store3(dst_at, groups);
+        if (split) {
+            dst_args.Store3(dst_at, uint3(min(groups.x, 65535u), groups.yz));
+            dst_args.Store3(dst_at + stride, uint3(groups.x - min(groups.x, 65535u), 1u, 1u));
+        } else {
+            dst_args.Store3(dst_at, groups);
+        }
         for (uint off = 12; off < stride; off += 4) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
         }
@@ -423,6 +431,26 @@ pub(crate) fn bound_ahead(
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
+/// Scratch contains two valid D3D12 dispatch records a stride apart. The
+/// second pipeline re-bases guest group IDs by 65,535. Both records are
+/// zeroed together if their combined work exceeds the list's budget.
+pub(crate) fn bound_final_gather(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+) -> Option<ID3D12Resource> {
+    let spec = (2, stride, 1);
+    let bytes = validate_layout(spec, src.1, None)?.checked_mul(2)?;
+    let bytes = u64::from(u32::try_from(bytes).ok()?);
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let before = list.indirect_state(&dst);
+    if !record_clamp_mode(c, &list.list, (&dst, before), budget, src, None, spec, 4) {
+        return None;
+    }
+    list.indirect_readable(&dst);
+    Some(dst)
+}
+
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
 /// indirect arguments.
@@ -461,6 +489,24 @@ fn record_clamp_as(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    record_clamp_mode(c, l, (dst, before), budget, (src, src_offset), count,
+        (kind, stride, records), u32::from(ahead) << 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_mode(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    mode: u32,
+) -> bool {
+    if mode == 4 && (kind != 2 || records != 1 || count.is_some() || stride > u32::MAX / 2) {
+        return false;
+    }
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,
@@ -504,7 +550,7 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | mode, count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -614,7 +660,7 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -2601,6 +2647,43 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             assert_eq!(out[i * 4..i * 4 + 4], [count, count.min(1), 7, 9], "record {i}");
         }
         assert_eq!(left, 50);
+    }
+
+    #[test]
+    fn final_gather_keeps_the_tail_of_a_wide_tile_list() {
+        let mut gpu = WarpHarness::new().expect("FinalGather readback requires a WARP device");
+        let cases = [
+            ([67_440u32, 1, 1], 0, [65_535, 1, 1, 1_905, 1, 1]),
+            ([115_200, 1, 1], 0, [65_535, 1, 1, 49_665, 1, 1]),
+            ([65_535, 1, 1], 0, [65_535, 1, 1, 0, 1, 1]),
+            ([67_440, 2, 1], 0, [65_535, 2, 1, 0, 1, 1]),
+            ([131_071, 1, 1], 0, [65_535, 1, 1, 0, 1, 1]),
+            ([67_440, 1, 1], (1 << 27) - 1, [0, 0, 0, 0, 1, 1]),
+        ];
+        for (input, spent, expected) in cases {
+            let (src, src_cpu, _) = gpu.shared_buffer(12);
+            let (_budget, budget_cpu, budget_gpu) = gpu.shared_buffer(256);
+            let (output, output_cpu, _) = gpu.shared_buffer(24);
+            let dst = gpu.default_uav(24);
+            // SAFETY: buffers have enough mapped storage for the record and counters.
+            unsafe {
+                std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), src_cpu, 12);
+                std::ptr::write_bytes(budget_cpu, 0, 256);
+                budget_cpu.cast::<u32>().write(spent);
+            }
+            assert!(record_clamp_mode(&gpu.clamp, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu, (&src, 0), None, (2, 12, 1), 4));
+            // SAFETY: the clamp wrote two records; both resources outlive the copy.
+            unsafe {
+                gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                gpu.list.CopyBufferRegion(&output, 0, &dst, 0, 24);
+            }
+            gpu.submit_and_wait();
+            // SAFETY: the copy finished and the mapped output holds exactly six words.
+            let actual = unsafe { std::slice::from_raw_parts(output_cpu.cast::<u32>(), 6) };
+            assert_eq!(actual, expected, "FinalGather input {input:?} with {spent} charged");
+        }
     }
 
     /// Draws of 100, 250, 50 and 100 with 300 left of the budget: what is

@@ -1,3 +1,12 @@
+COASTLINE PREVIEW 11 - 3 DECEMBER 2026
+
+- Split wide FinalGather tile lists into valid prefix and tail dispatches
+  with the original guest tile indices. Initialize gather contribution
+  targets before reuse so old scene color cannot remain in skipped tiles.
+- Prepare learned scene-critical pipelines during normal Play. Dispatch
+  verified cache loads through a bounded queue ahead of compilation and
+  promote requested pipelines after repeated full-frame stalls.
+
 COASTLINE PREVIEW 10 - 3 DECEMBER 2026
 
 - Add a game test profile for individual scheduling, preparation, depth,

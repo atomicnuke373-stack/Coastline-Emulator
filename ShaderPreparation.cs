@@ -12,6 +12,9 @@ namespace Coastline
 {
     public static class ShaderPreparation
     {
+        private const int StartupLibraryLimit = 12;
+        private const int StartupLibraryDeadlineMs = 6000;
+
         public static string DescribeProgress(string line)
         {
             var scan = Regex.Match(line, @"^shader scan: files=(\d+) ready=(\d+) translated=(\d+) cached=(\d+) failed=(\d+) unreadable=(\d+) oversized=(\d+)(?: corrupt=(\d+))?(?: indexed=(\d+))?(?: bytes_read=(\d+))?(?: large_records=(\d+))?");
@@ -46,6 +49,34 @@ namespace Coastline
             string cache = start.EnvironmentVariables["VICTORY_CACHE_DIR"];
             return !String.IsNullOrEmpty(cache) && File.Exists(Path.Combine(cache, "pipelines", "known-pipelines.bin"))
                 && (allDiscovered || File.Exists(Path.Combine(cache, "pipelines", "early-pipelines.txt")));
+        }
+
+        public static async Task PrepareCriticalLibraryAsync(ProcessStartInfo start, string log, IProgress<string> progress, CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (start.EnvironmentVariables["VICTORY_HOST_LIBRARY_PREFLIGHT"] == "0" || !HasCachedPipelines(start)) return;
+            string pipelines = Path.Combine(start.EnvironmentVariables["VICTORY_CACHE_DIR"], "pipelines");
+            if (!File.Exists(Path.Combine(pipelines, "early-pipeline-stalls.txt")) && !File.Exists(Path.Combine(pipelines, "early-pipeline-order.txt"))) return;
+
+            if (progress != null) progress.Report("Preparing critical scene pipelines…");
+            // A separate process verifies saved host entries with this profile's
+            // adapter and can be stopped before it delays an ordinary launch.
+            using (var limited = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+            {
+                limited.CancelAfter(StartupLibraryDeadlineMs);
+                try
+                {
+                    int exit = await RunCommandAsync(start, "warm --host-library --critical --used --limit " + StartupLibraryLimit.ToString(CultureInfo.InvariantCulture) + " --jobs 1",
+                        log + ".critical-library.log", progress, limited.Token).ConfigureAwait(false);
+                    if (exit != 0 && progress != null) progress.Report("Continuing with the available pipeline cache…");
+                }
+                catch (OperationCanceledException)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    if (progress != null) progress.Report("Continuing after the critical preparation deadline…");
+                }
+            }
+            cancel.ThrowIfCancellationRequested();
         }
 
         // Reuse precisely the game's executable path, cache and shader options.

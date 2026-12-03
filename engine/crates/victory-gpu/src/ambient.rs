@@ -157,6 +157,10 @@ fn parse_specular(set: &str) -> Option<Specular> {
 }
 
 fn specular() -> Option<Specular> {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_AMBIENT_SPECULAR") == Some(false) {
+        return None;
+    }
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }

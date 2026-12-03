@@ -35,6 +35,11 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    /// A matching offline library entry is waiting on the cache-only worker.
+    cache_queued: AtomicBool,
+    /// First full-budget timeout frame, encoded as frame + 1. MAX means a
+    /// later frame already nominated this pipeline for promotion.
+    urgency_timeout: AtomicU64,
     /// A draw or a required scene pass asked for this pipeline. It can have
     /// been claimed speculatively and still be waiting for commit.
     requested: AtomicBool,
@@ -151,6 +156,17 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
+                // The captured screen-tile argument, FinalGather and temporal
+                // producers. Waiting until indirect execution can leave a
+                // whole room using an old lighting contribution.
+                | "3e7c51f5a390d0f0"
+                | "bad01f53f53248e5"
+                | "2dc364df5d3278b8"
+                | "940c2635dc1312f4"
+                | "3811b0734e389cd6"
+                | "34fb51b8a0312e82"
+                | "71883e40620a567a"
+                | "b2b1ea29bc3987db"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
@@ -181,6 +197,8 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            cache_queued: AtomicBool::new(false),
+            urgency_timeout: AtomicU64::new(0),
             requested: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             requested_at: OnceLock::new(),
@@ -199,14 +217,27 @@ impl Pending {
         &self.key
     }
 
+    fn second_timeout_frame(&self, frame: u64) -> bool {
+        let encoded = frame.saturating_add(1).min(u64::MAX - 1);
+        self.urgency_timeout.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+            if previous == 0 {
+                Some(encoded)
+            } else if previous < encoded {
+                Some(u64::MAX)
+            } else {
+                None
+            }
+        }).is_ok_and(|previous| previous != 0)
+    }
+
     fn request(&self) {
         #[cfg(feature = "diagnostics")]
         if stage_trace() {
             self.requested_at.get_or_init(Instant::now);
         }
-        if demand_permits()
-            && !self.requested.load(Ordering::Relaxed)
+        if !self.requested.load(Ordering::Relaxed)
             && !self.requested.swap(true, Ordering::AcqRel)
+            && demand_permits()
             && self.queue_state.load(Ordering::Acquire) == MAKING
         {
             // Existing waiters are notified with the budget mutex held.
@@ -450,7 +481,7 @@ fn shared_budget() -> bool {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
@@ -515,6 +546,17 @@ fn wait(p: &Pending, frame: u64) {
     if blocked {
         super::library::note_stall(&p.key, frame, waited);
     }
+    if blocked && !screen && left == budget && elapsed >= left && urgent_enabled()
+        && p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) == REQUESTED
+        && p.second_timeout_frame(frame)
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.promote_urgent(p) {
+            AVAILABLE.notify_all();
+            drop(queue);
+            tracing::info!(frame, key = %p.key, "pipeline promoted after repeated frame timeouts");
+        }
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
@@ -551,7 +593,17 @@ fn stage_trace() -> bool {
 
 fn demand_permits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_DEMAND_PERMIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_DEMAND_PERMIT").is_none_or(|v| v != "0"))
+}
+
+fn urgent_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_URGENT").is_none_or(|v| v != "0"))
+}
+
+fn cache_lane_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_CACHE_LANE").is_none_or(|v| v != "0"))
 }
 
 /// How many workers may make pipelines at once that are known to take long
@@ -584,6 +636,9 @@ enum WorkerKind {
     Screen,
 }
 
+const MAX_URGENT_BURST: u8 = 4;
+const MAX_CACHE_QUEUE: usize = 32;
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -594,6 +649,13 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested work that timed out in multiple title frames. A promotion
+    /// transfers its existing queue entry and keeps its requested state.
+    urgent: VecDeque<Arc<Pending>>,
+    urgent_streak: u8,
+    /// At most one worker reads verified library entries. It cannot compile.
+    cached: VecDeque<Arc<Pending>>,
+    cached_streak: u8,
 }
 
 impl Queue {
@@ -604,7 +666,58 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            urgent: VecDeque::new(),
+            urgent_streak: 0,
+            cached: VecDeque::new(),
+            cached_streak: 0,
         }
+    }
+
+    fn push_with_cache(&mut self, p: &Arc<Pending>, priority: u8, candidate: bool) -> Option<bool> {
+        let previous = p.queue_state.load(Ordering::Relaxed);
+        if previous >= priority {
+            return None;
+        }
+        if p.cache_queued.load(Ordering::Relaxed) {
+            p.queue_state.store(priority, Ordering::Relaxed);
+            return Some(false);
+        }
+        if candidate && previous == NOT_QUEUED && self.cached.len() < MAX_CACHE_QUEUE {
+            p.cache_queued.store(true, Ordering::Relaxed);
+            p.queue_state.store(priority, Ordering::Relaxed);
+            self.cached.push_back(p.clone());
+            return Some(true);
+        }
+        self.push(p, priority)
+    }
+
+    fn pop_cached(&mut self) -> Option<Arc<Pending>> {
+        let early = self.cached.iter().position(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+        let requested = self.cached.iter().position(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        let index = if self.cached_streak >= MAX_URGENT_BURST {
+            early.or(requested)
+        } else {
+            requested.or(early)
+        }?;
+        let p = self.cached.remove(index)?;
+        self.cached_streak = if Some(index) == requested && early.is_some() {
+            self.cached_streak.saturating_add(1)
+        } else { 0 };
+        p.cache_queued.store(false, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if stage_trace() {
+            p.claimed_at.get_or_init(Instant::now);
+        }
+        p.queue_state.store(MAKING, Ordering::Release);
+        Some(p)
+    }
+
+    fn retry_cached(&mut self, p: &Arc<Pending>) {
+        // The pipeline was claimed under this queue lock, so a request
+        // received during the probe could only set `requested`, not enqueue.
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        let priority = if p.requested.load(Ordering::Acquire) { REQUESTED } else { EARLY };
+        let _ = self.push(p, priority);
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -638,7 +751,7 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && kind != WorkerKind::Screen {
-            p = self.requested.pop_front();
+            p = self.pop_requested();
         }
         if p.is_none() && kind == WorkerKind::General {
             p = unclaimed(&mut self.early);
@@ -658,10 +771,35 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
     }
+
+    fn promote_urgent(&mut self, p: &Arc<Pending>) -> bool {
+        let Some(index) = self.requested.iter().position(|waiting| Arc::ptr_eq(waiting, p)) else {
+            // It is already urgent, has been claimed, or belongs to the screen queue.
+            return false;
+        };
+        self.urgent.push_back(self.requested.remove(index).expect("selected a requested pipeline"));
+        true
+    }
+
+    fn pop_requested(&mut self) -> Option<Arc<Pending>> {
+        if (self.requested.is_empty() || self.urgent_streak < MAX_URGENT_BURST)
+            && let Some(p) = self.urgent.pop_front()
+        {
+            if self.requested.is_empty() {
+                self.urgent_streak = 0;
+            } else {
+                self.urgent_streak += 1;
+            }
+            return Some(p);
+        }
+        self.urgent_streak = 0;
+        self.requested.pop_front()
+    }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static CACHE_WORKER: AtomicBool = AtomicBool::new(false);
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -678,8 +816,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    let candidate = CACHE_WORKER.load(Ordering::Relaxed) && !p.screen
+        && super::library::prepared_keys().contains(&p.key);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    if let Some(new) = queue.push_with_cache(p, priority, candidate) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
@@ -699,6 +839,51 @@ fn next(kind: WorkerKind) -> Arc<Pending> {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn cached_work() {
+    loop {
+        let p = {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(p) = queue.pop_cached() { break p; }
+                queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let cached = if p.made.get().is_none() {
+            catch_unwind(AssertUnwindSafe(|| HostPipeline::load_cached(&p.shaders, p.graphics.as_deref())))
+                .ok().flatten()
+        } else { None };
+        if let Some(pipeline) = cached {
+            p.make_with(|| Some(pipeline));
+            #[cfg(feature = "diagnostics")]
+            tracing::info!(key = %p.key, "pipeline activated on the cached worker");
+            complete_work(&p, false);
+            continue;
+        }
+        if p.made.get().is_some() {
+            complete_work(&p, false);
+            continue;
+        }
+        // Keep the same outstanding-work reference. A native cache miss
+        // never marks the pipeline refused or starts a compile in this lane.
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.retry_cached(&p);
+        AVAILABLE.notify_all();
+    }
+}
+
+fn complete_work(p: &Pending, save: bool) {
+    if p.was_slow.load(Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now -= 1;
+        AVAILABLE.notify_all();
+    }
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained(save);
+    } else if save {
+        super::library::save(false);
     }
 }
 
@@ -741,7 +926,7 @@ fn workers() -> bool {
         // This costs speculative throughput, so test it on matched scenes.
         let reserve_requested = workers >= 2
             && std::env::var_os("VICTORY_PIPELINE_REQUEST_WORKER").is_some_and(|v| v == "1");
-        tracing::info!(workers, reserve_requested, slow_prewarm_limit = slow_limit(), demand_permits = demand_permits(), "pipeline workers");
+        tracing::info!(workers, reserve_requested, slow_prewarm_limit = slow_limit(), demand_permits = demand_permits(), urgent = urgent_enabled(), "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let kind = if i >= workers {
@@ -768,22 +953,19 @@ fn workers() -> bool {
                     loop {
                         let p = next(kind);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
+                        complete_work(&p, true);
                     }
                 });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "no pipeline worker");
             } else if kind == WorkerKind::General {
                 running = true;
+            }
+        }
+        if running && cache_lane_enabled() && !super::library::prepared_keys().is_empty() {
+            match std::thread::Builder::new().name("coastline-cached-pipelines".into()).spawn(cached_work) {
+                Ok(_) => CACHE_WORKER.store(true, Ordering::Relaxed),
+                Err(error) => tracing::warn!(%error, "cached pipeline worker could not start"),
             }
         }
         running
@@ -973,7 +1155,7 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
 /// the cache saved (at most every 20 s).
-fn drained() {
+fn drained(save: bool) {
     use super::library::{EARLY, LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::info!(
@@ -983,7 +1165,9 @@ fn drained() {
             "host pipelines all made"
         );
     }
-    super::library::save(false);
+    if save {
+        super::library::save(false);
+    }
 }
 
 #[cfg(test)]
@@ -1274,6 +1458,75 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &earlier));
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
+    }
+
+    #[test]
+    fn urgent_request_uses_two_distinct_timeout_frames_and_claims_once() {
+        let hot = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        let ordinary: Vec<_> = (0..100).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        for p in &ordinary {
+            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
+        }
+        assert_eq!(queue.push_as(&hot, REQUESTED, false), Some(true));
+        assert!(!hot.second_timeout_frame(10));
+        assert!(!hot.second_timeout_frame(10));
+        assert!(!hot.second_timeout_frame(9));
+        assert!(hot.second_timeout_frame(11));
+        assert!(queue.promote_urgent(&hot));
+        assert!(!hot.second_timeout_frame(12));
+        assert!(!queue.promote_urgent(&hot));
+        assert_eq!(queue.push_as(&hot, REQUESTED, false), None);
+        assert!(queue.pop(WorkerKind::Screen, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::Requested, 1).unwrap(), &hot));
+        assert!(!queue.promote_urgent(&hot));
+        for p in &ordinary {
+            assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), p));
+        }
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
+    }
+
+    #[test]
+    fn cached_request_recovers_from_a_miss_without_an_extra_queue_entry() {
+        let cached = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_with_cache(&cached, EARLY, true), Some(true));
+        assert_eq!(queue.push_with_cache(&cached, REQUESTED, true), Some(false));
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop_cached().unwrap(), &cached));
+        assert!(queue.pop_cached().is_none());
+        assert!(!cached.cache_queued.load(Ordering::Relaxed));
+        cached.requested.store(true, Ordering::Release);
+        queue.retry_cached(&cached);
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::Requested, 1).unwrap(), &cached));
+        assert!(queue.pop(WorkerKind::General, 1).is_none());
+        assert!(queue.pop_cached().is_none());
+    }
+
+    #[test]
+    fn urgent_requests_preserve_screen_priority_and_bound_the_burst() {
+        let mut queue = Queue::new();
+        let older = Arc::new(Pending::new(Vec::new(), None));
+        let newer = Arc::new(Pending::new(Vec::new(), None));
+        queue.push_as(&older, REQUESTED, false);
+        queue.push_as(&newer, REQUESTED, false);
+        let hot: Vec<_> = (0..=MAX_URGENT_BURST).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        for p in &hot {
+            queue.push_as(p, REQUESTED, false);
+            assert!(queue.promote_urgent(p));
+        }
+        let screen = Arc::new(Pending::new(Vec::new(), None));
+        screen.queue_state.store(REQUESTED, Ordering::Relaxed);
+        queue.screen.push_back(Arc::clone(&screen));
+        assert!(!queue.promote_urgent(&screen));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &screen));
+        for p in &hot[..usize::from(MAX_URGENT_BURST)] {
+            assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), p));
+        }
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &older));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), hot.last().unwrap()));
+        assert!(Arc::ptr_eq(&queue.pop(WorkerKind::General, 1).unwrap(), &newer));
         assert!(queue.pop(WorkerKind::General, 1).is_none());
     }
 

@@ -260,6 +260,72 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VERIFIED_PSO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const VERIFIED_FILE: &str = "host-pipeline-keys-v1.txt";
+const VERIFIED_LIMIT: usize = 2048;
+static PREPARED_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn verified_keys(dir: &std::path::Path) -> Vec<String> {
+    let file = dir.join(VERIFIED_FILE);
+    if std::fs::metadata(&file).map_or(true, |info| info.len() > (VERIFIED_LIMIT * 34) as u64) {
+        return Vec::new();
+    }
+    std::fs::read_to_string(file).unwrap_or_default().lines()
+        .filter(|key| key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .take(VERIFIED_LIMIT)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn prepared_keys() -> &'static HashSet<String> {
+    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    let Some(dir) = DIR.get() else {
+        static EMPTY: OnceLock<HashSet<String>> = OnceLock::new();
+        return EMPTY.get_or_init(HashSet::new);
+    };
+    KEYS.get_or_init(|| verified_keys(dir).into_iter().collect())
+}
+
+/// Recording a candidate is only a scheduling hint. Loading it again
+/// still requires the matching description and a driver-validated library.
+pub(super) fn record_prepared<T>(key: &[u8; 16], work: impl FnOnce() -> T) -> T {
+    VERIFIED_PSO.set(false);
+    let result = work();
+    if VERIFIED_PSO.replace(false) {
+        let key = key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let mut keys = PREPARED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if keys.len() < VERIFIED_LIMIT && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    result
+}
+
+fn save_prepared_keys(dir: &std::path::Path) -> std::io::Result<()> {
+    let recent = PREPARED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if recent.is_empty() {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    let keys = recent.iter().rev().cloned().chain(verified_keys(dir))
+        .filter(|key| seen.insert(key.clone())).take(VERIFIED_LIMIT).collect::<Vec<_>>();
+    write_atomically(&dir.join(VERIFIED_FILE), keys.join("\n").as_bytes())
+}
+
+pub(super) fn cache_only() -> bool {
+    CACHE_ONLY.get()
+}
+
+pub(super) fn only_load<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { CACHE_ONLY.set(self.0); }
+    }
+    let _restore = Restore(CACHE_ONLY.replace(true));
+    work()
 }
 
 /// The pipelines this thread makes while the guard lives have static
@@ -596,6 +662,9 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        if cache_only() {
+            return Err(windows::core::Error::empty());
+        }
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -611,6 +680,7 @@ pub(crate) fn pipeline(
     TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
+            VERIFIED_PSO.set(true);
             LOADED.fetch_add(1, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
@@ -620,6 +690,9 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    if cache_only() {
+        return Err(refused);
+    }
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
@@ -639,9 +712,38 @@ pub(crate) fn pipeline(
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+        VERIFIED_PSO.set(true);
         library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)
+}
+
+/// Save an offline batch without writing the runtime's stall and early hints.
+/// Returns the bytes written and the pipelines stored and loaded by this process.
+pub(super) fn save_prepared() -> std::io::Result<(u64, u64, u64)> {
+    let (Some(dir), Some(library)) = (DIR.get(), library()) else {
+        return Err(std::io::Error::other("no host pipeline library for this profile and adapter"));
+    };
+    let loaded = LOADED.load(Ordering::Relaxed);
+    let _all = one_call();
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    let added = library.added.load(Ordering::Relaxed);
+    if added == 0 {
+        save_prepared_keys(dir)?;
+        return Ok((0, 0, loaded));
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("host-pipelines-offline-{}.tmp", std::process::id()));
+    // SAFETY: all builds have joined and no store can race with the size query.
+    let size = unsafe { library.library.GetSerializedSize() };
+    if let Err(error) = serialise(&library.library, &tmp, size).and_then(|()| replace_library(dir, &tmp)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    library.added.store(0, Ordering::Relaxed);
+    SAVED.store(size as u64, Ordering::Relaxed);
+    save_prepared_keys(dir)?;
+    Ok((size as u64, added, loaded))
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -1190,6 +1292,17 @@ mod tests {
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+    }
+
+    #[test]
+    fn cache_only_miss_never_creates_a_pipeline() {
+        let result = only_load(|| pipeline(
+            "cache-lane-miss-test",
+            |_, _| Err(windows::core::Error::empty()),
+            || panic!("the cache lane must never call CreatePipelineState"),
+        ));
+        assert!(result.is_err());
+        assert!(!cache_only());
     }
 
     /// A mapped file reads as the file's bytes, a file written through a

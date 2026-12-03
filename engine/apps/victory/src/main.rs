@@ -295,6 +295,12 @@ enum Command {
         /// Allow a stalled final pipeline in each worker batch to be retried later.
         #[arg(long)]
         launch_preparation: bool,
+        /// Populate the profile's D3D12 pipeline library while the game is closed.
+        #[arg(long, requires_all = ["used", "limit"], conflicts_with_all = ["launch_preparation", "these"])]
+        host_library: bool,
+        /// Restrict library preparation to compatible learned scene priorities.
+        #[arg(long, requires = "host_library", conflicts_with = "again")]
+        critical: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -498,11 +504,11 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, full_scan } => translate::precompile(paths, jobs, full_scan),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, launch_preparation, these, catalogue_index } => {
+        Command::Warm { jobs, limit, again, used, launch_preparation, host_library, critical, these, catalogue_index } => {
             if let Some(these) = these {
                 return warm::worker(&these, catalogue_index.as_deref());
             }
-            warm::run(jobs, limit, again, used, launch_preparation)
+            warm::run(jobs, limit, again, used, launch_preparation, host_library, critical)
         }
         #[cfg(windows)]
         Command::Preload { paths, jobs } => {
@@ -515,7 +521,7 @@ fn main() -> Result<()> {
             }
             play::explain_preload();
             translate::precompile(paths, jobs, false)?;
-            warm::run(jobs, None, false, false, false)?;
+            warm::run(jobs, None, false, false, false, false, false)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]

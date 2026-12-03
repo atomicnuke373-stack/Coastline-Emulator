@@ -179,6 +179,28 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, LoadError> {
     load(container, Persistence::BestEffort).map(|(shader, _)| shader)
 }
 
+/// Read a validated existing translation without taking a fill lock,
+/// publishing an entry, or invoking the compiler on a miss.
+#[cfg(windows)]
+pub(crate) fn cached_host_shader(container: &[u8]) -> Option<HostShader> {
+    use std::io::Read;
+    const MAX_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+    let cache = CACHE.get()?;
+    let key = entry_key(&build(), container);
+    let read = |cache: &Cache| {
+        let file = std::fs::File::open(cache.path_for(&key)).ok()?;
+        if file.metadata().ok()?.len() > MAX_PROBE_BYTES { return None; }
+        let mut bytes = Vec::new();
+        file.take(MAX_PROBE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_PROBE_BYTES { return None; }
+        decode(&key, &bytes)
+    };
+    let shader = read(&cache.primary).or_else(|| read(cache.legacy.as_ref()?))?;
+    HITS.fetch_add(1, Ordering::Relaxed);
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Some(shader)
+}
+
 fn load(container: &[u8], persistence: Persistence) -> Result<(HostShader, bool), LoadError> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(LoadError::Translation);
     let (shader, fresh) = match (CACHE.get(), persistence) {

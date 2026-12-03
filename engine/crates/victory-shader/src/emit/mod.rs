@@ -503,6 +503,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// The second launch of a divided D3D12 compute dispatch starts here in
+/// the guest's X dimension. Its host X dimension is still within D3D12's
+/// limit. Invocations outside this launch belong to the original PSO.
+pub const INDIRECT_DISPATCH_TAIL_BASE_X: u32 = 65_535;
+
+/// Translate a compute variant for the second launch of a divided,
+/// one-dimensional dispatch. Only the guest X group number changes.
+pub fn translate_indirect_dispatch_tail(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let translated = lower::with_group_base_x(INDIRECT_DISPATCH_TAIL_BASE_X, || translate(container))?;
+    if translated.stage != HwStage::Cs {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a split indirect dispatch with a non-compute shader" });
+    }
+    Ok(translated)
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c

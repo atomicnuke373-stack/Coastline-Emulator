@@ -12,6 +12,8 @@ namespace Coastline
         {
             { "ReserveRequestedWorker", "VICTORY_PIPELINE_REQUEST_WORKER" },
             { "PrioritizeDemandPermits", "VICTORY_PIPELINE_DEMAND_PERMIT" },
+            { "PrioritizeRepeatedTimeouts", "VICTORY_PIPELINE_URGENT" },
+            { "HostLibraryPreflight", "VICTORY_HOST_LIBRARY_PREFLIGHT" },
             { "TracePipelineStages", "VICTORY_PIPELINE_STAGE_TRACE" },
             { "WarmByCompileCost", "VICTORY_WARM_STALL_COST" },
             { "PersistentWarmWorkers", "VICTORY_WARM_PERSISTENT" },
@@ -37,6 +39,8 @@ namespace Coastline
 # Uncomment a setting to apply it. 1 enables it. 0 disables it.
 # ReserveRequestedWorker=1
 # PrioritizeDemandPermits=1
+# PrioritizeRepeatedTimeouts=1
+# HostLibraryPreflight=0
 # TracePipelineStages=1
 # PipelineWorkers=2
 # WarmByCompileCost=1

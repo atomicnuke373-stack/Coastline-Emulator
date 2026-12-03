@@ -1618,6 +1618,35 @@ thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GROUP_BASE_X: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Translate one dispatch variant whose host X group IDs start later in
+/// the guest's one-dimensional grid. Other ID components are untouched.
+pub(super) fn with_group_base_x<T>(base: u32, translate: impl FnOnce() -> T) -> T {
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) { GROUP_BASE_X.set(self.0); }
+    }
+    let _restore = Restore(GROUP_BASE_X.replace(base));
+    translate()
+}
+
+fn group_id_base(opcode: u32, component: u8) -> u32 {
+    if opcode == 94 && component == 0 { GROUP_BASE_X.get() } else { 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn split_dispatch_tail_adjusts_only_the_x_group_and_restores_normal_ids() {
+    assert_eq!(group_id_base(94, 0), 0);
+    with_group_base_x(super::INDIRECT_DISPATCH_TAIL_BASE_X, || {
+        assert_eq!(group_id_base(94, 0), 65_535);
+        assert_eq!(group_id_base(94, 1), 0);
+        assert_eq!(group_id_base(94, 2), 0);
+        assert_eq!(group_id_base(95, 0), 0);
+    });
+    assert_eq!(group_id_base(94, 0), 0);
 }
 
 /// Runs `translate` with first halves of interpolations evaluated as the
@@ -3164,11 +3193,13 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
-        let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
-        Val::I32(
-            self.s
-                .op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[c]),
-        )
+        let entry = self.s.entry;
+        let component = self.s.m.i32(u32::from(c));
+        let value = self.s.op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[component]);
+        let base = group_id_base(opcode, c);
+        if base == 0 { return Val::I32(value); }
+        let base = self.s.m.i32(base);
+        Val::I32(self.s.m.bin(entry, Bin::Add, value, base))
     }
 
     fn find_input(&self, row: u8, channel: u8) -> Option<(usize, u8)> {

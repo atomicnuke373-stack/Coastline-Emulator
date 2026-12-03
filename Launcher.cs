@@ -372,6 +372,7 @@ namespace Coastline
             env["VICTORY_FPS_LINE"] = p.ShowFps ? "1" : "0";
             env["VICTORY_PANEL"] = p.ShowStats ? "1" : "0";
             env["VICTORY_LOG"] = "warn";
+            env["VICTORY_WARM_STALL_COST"] = "1";
             string session = "engine-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
             env["VICTORY_LOG_FILE"] = Path.Combine(logs, session + ".log");
             env["VICTORY_FRAME_LOG"] = Path.Combine(logs, session + "-frames.csv");
@@ -406,6 +407,7 @@ namespace Coastline
             bool all = forceAll || preferences.PrepareAllShaders;
             if (ShaderPreparation.HasCachedPipelines(start, all))
             {
+                if (!forceAll) await ShaderPreparation.PrepareCriticalLibraryAsync(start, log, progress, cancellation);
                 int exit = await ShaderPreparation.RunAsync(start, log, progress, cancellation, all, preferences.ShaderWorkers, launchPreparation: !forceAll);
                 cancellation.ThrowIfCancellationRequested();
                 if (exit != 0) throw new IOException("Shader preparation stopped (code " + exit + "). Open Settings → Open logs for details.");
@@ -494,7 +496,7 @@ namespace Coastline
                 catch (Exception ex) { Text("SettingsStatus", ex.Message); }
             };
             Control<Button>("About").Click += delegate {
-                MessageBox.Show(window, "Coastline — Preview 10\n\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(window, "Coastline — Preview 11\n\nBuild details are in BUILD-INFO.txt and package-manifest.json.\n\nGameplay validation is still required.\nMultiplayer is not implemented.\nNo game files are included.\n\nLicences, credits and corresponding source are included in the package.", "About Coastline", MessageBoxButton.OK, MessageBoxImage.Information);
             };
             window.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
                 if (busy) { e.Cancel = true; Text("SettingsStatus", shaderCancellation == null ? "Please wait for the current operation to finish." : "Cancel preparation first, then close Coastline."); Text("SetupStatus", "Wait for the current operation, or cancel the installer download first."); }

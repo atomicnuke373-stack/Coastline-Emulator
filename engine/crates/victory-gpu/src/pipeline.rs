@@ -215,6 +215,27 @@ impl Shader {
         self.translated()?.code.get(|| crate::shader_cache::host_shader(&self.container).ok().map(|s| s.dxil))
     }
 
+    /// Populate the existing shader metadata from disk if it is available
+    /// for this exact translation. A miss never initializes the OnceLock.
+    fn prepare_cached_translation(&self) -> Option<()> {
+        if self.translated.get().is_none() {
+            let done = translate_with(&self.container, |container| {
+                crate::shader_cache::cached_host_shader(container)
+                    .ok_or_else(|| crate::shader_cache::LoadError::Cache("no matching shader cache entry".to_owned()))
+            }).ok()?;
+            if self.translated.set(Ok(done)).is_ok() {
+                KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.translated.get()?.as_ref().ok().map(|_| ())
+    }
+
+    fn cached_dxil(&self) -> Option<Arc<Vec<u8>>> {
+        self.translated.get()?.as_ref().ok()?.code.get(|| {
+            crate::shader_cache::cached_host_shader(&self.container).map(|shader| shader.dxil)
+        })
+    }
+
     pub(crate) fn release_dxil(&self) {
         if drop_dxil() && let Some(Ok(t)) = self.translated.get() {
             t.code.release();
@@ -281,6 +302,14 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, crate::shader_cache::LoadError> {
+    translate_with(container, crate::shader_cache::host_shader)
+}
+
+#[cfg(windows)]
+fn translate_with(
+    container: &[u8],
+    load: impl FnOnce(&[u8]) -> Result<victory_shader::emit::HostShader, crate::shader_cache::LoadError>,
+) -> Result<Translated, crate::shader_cache::LoadError> {
     use crate::shader_cache::LoadError;
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
@@ -290,7 +319,7 @@ fn translate(container: &[u8]) -> Result<Translated, crate::shader_cache::LoadEr
         Some(part) => victory_shader::native_programs(part.data).map_err(LoadError::Translation)?,
         None => Vec::new(),
     };
-    let mut host = crate::shader_cache::host_shader(container)?;
+    let mut host = load(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
